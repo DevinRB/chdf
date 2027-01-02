@@ -2902,16 +2902,21 @@ async function refineEdgeBudgetFromParquetFooters(
   const needsBytes = maxBytes !== undefined && scan.estimatedBytes > maxBytes;
   const needsRows = maxRows !== undefined && scan.estimatedRows > maxRows;
   if (!needsBytes && !needsRows) return;
-  if (!scan.normalizedFilter && !options.columns && options.rowEnd === undefined) return;
 
   const hasDeletes = scan.deleteEntries.length > 0;
   const rowStart = options.rowStart ?? 0;
   const rowEnd = options.rowEnd ?? Infinity;
   const canSliceRowGroups =
     !hasDeletes && !scan.normalizedFilter && Number.isFinite(rowEnd) && rowStart >= 0 && rowEnd >= rowStart;
+  const hasColumnProjection = Boolean(options.columns && options.columns.length > 0);
+  const canRefineRows = Boolean(scan.normalizedFilter) || canSliceRowGroups;
+  const canRefineBytes = Boolean(scan.normalizedFilter) || canSliceRowGroups || hasColumnProjection;
+  // When deletes prevent row-group slicing, row counts cannot shrink without a filter,
+  // and bytes cannot shrink without either a filter or column projection.
+  if (needsRows && !canRefineRows) return;
+  if (!canRefineBytes && !canRefineRows) return;
 
-  const neededLogicalCols =
-    options.columns && options.columns.length > 0 ? new Set<string>(options.columns) : undefined;
+  const neededLogicalCols = hasColumnProjection ? new Set<string>(options.columns!) : undefined;
   if (neededLogicalCols && scan.normalizedFilter) {
     collectFilterTopColumns(scan.normalizedFilter, neededLogicalCols);
   }
@@ -2921,10 +2926,30 @@ async function refineEdgeBudgetFromParquetFooters(
   let globalRowCursor = 0;
 
   try {
-    for (const entry of scan.retainedDataEntries) {
+    const entries = scan.retainedDataEntries;
+    const metas = new Array<FileMetaData>(entries.length);
+    const maxConc = options.rowGroupConcurrency !== undefined
+      ? Math.max(1, Math.min(6, Math.trunc(options.rowGroupConcurrency)))
+      : 6;
+    const concurrency = Math.min(entries.length, maxConc);
+    let nextIdx = 0;
+    const fetchWorker = async (): Promise<void> => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= entries.length) return;
+        const entry = entries[idx]!;
+        const fileSize = Number(entry.data_file.file_size_in_bytes ?? 0);
+        const { meta } = await getCachedParquetMetadata(scan, entry.data_file.file_path, fileSize);
+        metas[idx] = meta;
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => fetchWorker()));
+
+    const fetchSize = scan.ctx.initialFetchSize ?? DEFAULT_FOOTER_FETCH_BYTES;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const meta = metas[i]!;
       const fileSize = Number(entry.data_file.file_size_in_bytes ?? 0);
-      const { meta } = await getCachedParquetMetadata(scan, entry.data_file.file_path, fileSize);
-      const fetchSize = scan.ctx.initialFetchSize ?? DEFAULT_FOOTER_FETCH_BYTES;
       const tree = parquetSchema(meta);
       const physicalColumns: string[] = [];
       const elementsByPath: Record<string, SchemaElement> = Object.create(null) as Record<string, SchemaElement>;

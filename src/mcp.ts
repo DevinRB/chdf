@@ -1745,6 +1745,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     prevHash: receipt.prevHash,
     payloadHash: receipt.payloadHash,
     algorithm: receipt.algorithm,
+    signed: receipt.signature !== undefined,
     issuedAt: receipt.issuedAt,
     ...(receipt.keyId !== undefined ? { keyId: receipt.keyId } : {}),
     ...(receipt.signature !== undefined ? { signature: receipt.signature } : {}),

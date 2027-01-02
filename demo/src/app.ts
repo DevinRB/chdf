@@ -709,11 +709,40 @@ function tintCodeSnippet(text: string, lang: "ts" | "json"): string {
 // ---- Sealed Client Code Snippet Builder -------------------------------------
 
 function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames: readonly string[]): string {
-  const endpoint = target === "direct" ? "https://your-clickhouse.example.com" : "https://api.example.com";
   const paramsObj =
     paramNames.length > 0
       ? `, {\n  ${paramNames.map((p) => `${p}: /* bound value */`).join(",\n  ")}\n}`
       : "";
+  if (target === "static") {
+    return [
+      `// Zero-backend static browser client (${CHDF_SEALED_GZIP_KB} gzipped, SHA-256 verified)`,
+      `import { createStaticSealedClient } from "@chdf/chdf/sealed";`,
+      `import bundle from "./static-bundle.json" with { type: "json" };`,
+      ``,
+      `const client = createStaticSealedClient(bundle, {`,
+      `  baseUrl: "https://cdn.example.com/chdf-static/", // optional when datasets are baked inline`,
+      `});`,
+      ``,
+      `const table = await client.run(${JSON.stringify(alias)}${paramsObj});`,
+      `for (const row of table.rows()) console.log(row);`,
+    ].join("\n");
+  }
+  if (target === "mv") {
+    return [
+      `// Apply server artifacts mv.sql (and backfill.sql) to ClickHouse first,`,
+      `// then query the MV-backed manifest directly via @chdf/chdf/sealed (${CHDF_SEALED_GZIP_KB} gzipped)`,
+      `import { createSealedClient } from "@chdf/chdf/sealed";`,
+      `import manifest from "./manifest.json" with { type: "json" };`,
+      ``,
+      `const client = createSealedClient(manifest, {`,
+      `  url: "https://your-clickhouse.example.com",`,
+      `});`,
+      ``,
+      `const table = await client.run(${JSON.stringify(alias)}${paramsObj});`,
+      `for (const row of table.rows()) console.log(row);`,
+    ].join("\n");
+  }
+  const endpoint = target === "direct" ? "https://your-clickhouse.example.com" : "https://api.example.com";
   return [
     `// Compiler-free browser client (${CHDF_SEALED_GZIP_KB} gzipped, zero SQL in browser bundle)`,
     `import { createSealedClient } from "@chdf/chdf/sealed";`,
@@ -1005,7 +1034,7 @@ class PlaygroundApp {
     const docsExternal = docsHref.startsWith("https://") ? ' target="_blank" rel="noopener noreferrer"' : "";
     this.#root.innerHTML = `
       <header class="topbar" id="topbar">
-        <button class="btn btn-ghost icon-btn" id="rail-toggle-btn" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+        <button type="button" class="btn btn-ghost icon-btn" id="rail-toggle-btn" title="Toggle sidebar" aria-label="Toggle sidebar" aria-expanded="true">☰</button>
         <a class="brand" href="${escHtml(docsHref)}"${docsExternal} title="chdf documentation">
           <span class="brand-name">chdf</span>
           <span class="brand-version">${CHDF_VERSION}</span>
@@ -1101,19 +1130,19 @@ class PlaygroundApp {
           </div>
 
           <div class="output-tabs" id="output-tabs" role="tablist">
-            <button type="button" class="output-tab" role="tab" data-tab="results" data-testid="tab-results" aria-selected="false">Results</button>
-            <button type="button" class="output-tab" role="tab" data-tab="sql" data-testid="tab-sql" aria-selected="true">SQL</button>
-            <button type="button" class="output-tab" role="tab" data-tab="provenance" data-testid="tab-provenance" aria-selected="false">Provenance</button>
-            <button type="button" class="output-tab" role="tab" data-tab="console" data-testid="tab-console" aria-selected="false">Console</button>
-            <button type="button" class="output-tab" role="tab" data-tab="seal" data-testid="tab-seal" aria-selected="false">Seal</button>
+            <button type="button" class="output-tab" role="tab" id="tab-results" data-tab="results" data-testid="tab-results" aria-selected="false">Results</button>
+            <button type="button" class="output-tab" role="tab" id="tab-sql" data-tab="sql" data-testid="tab-sql" aria-selected="true">SQL</button>
+            <button type="button" class="output-tab" role="tab" id="tab-provenance" data-tab="provenance" data-testid="tab-provenance" aria-selected="false">Provenance</button>
+            <button type="button" class="output-tab" role="tab" id="tab-console" data-tab="console" data-testid="tab-console" aria-selected="false">Console</button>
+            <button type="button" class="output-tab" role="tab" id="tab-seal" data-tab="seal" data-testid="tab-seal" aria-selected="false">Seal</button>
           </div>
 
           <div class="output-body">
-            <section class="panel" data-testid="panel-results" id="panel-results"></section>
-            <section class="panel active" data-testid="panel-sql" id="panel-sql"></section>
-            <section class="panel" data-testid="panel-provenance" id="panel-provenance"></section>
-            <section class="panel" data-testid="panel-console" id="panel-console"></section>
-            <section class="panel" data-testid="panel-seal" id="panel-seal"></section>
+            <section class="panel" role="tabpanel" aria-labelledby="tab-results" data-testid="panel-results" id="panel-results"></section>
+            <section class="panel active" role="tabpanel" aria-labelledby="tab-sql" data-testid="panel-sql" id="panel-sql"></section>
+            <section class="panel" role="tabpanel" aria-labelledby="tab-provenance" data-testid="panel-provenance" id="panel-provenance"></section>
+            <section class="panel" role="tabpanel" aria-labelledby="tab-console" data-testid="panel-console" id="panel-console"></section>
+            <section class="panel" role="tabpanel" aria-labelledby="tab-seal" data-testid="panel-seal" id="panel-seal"></section>
           </div>
         </main>
       </div>
@@ -1272,9 +1301,11 @@ class PlaygroundApp {
   }
 
   #wireTopbarEvents(): void {
-    this.#elTopbar.querySelector("#rail-toggle-btn")!.addEventListener("click", () => {
+    const railToggleBtn = this.#elTopbar.querySelector<HTMLButtonElement>("#rail-toggle-btn")!;
+    railToggleBtn.addEventListener("click", () => {
       this.#railCollapsed = !this.#railCollapsed;
       this.#elRail.classList.toggle("collapsed", this.#railCollapsed);
+      railToggleBtn.setAttribute("aria-expanded", String(!this.#railCollapsed));
       window.setTimeout(() => this.#editor.layout(), 20);
     });
 
@@ -2297,8 +2328,8 @@ class PlaygroundApp {
     if (this.#mode === "walkthrough") {
       this.#elRailHeader.innerHTML = `
         <div class="rail-subtabs" role="tablist">
-          <button type="button" class="rail-subtab" data-subtab="guide" aria-selected="${this.#railSubTab === "guide"}">Guide</button>
-          <button type="button" class="rail-subtab" data-subtab="schema" aria-selected="${this.#railSubTab === "schema"}">Schema</button>
+          <button type="button" role="tab" class="rail-subtab" data-subtab="guide" aria-selected="${this.#railSubTab === "guide"}">Guide</button>
+          <button type="button" role="tab" class="rail-subtab" data-subtab="schema" aria-selected="${this.#railSubTab === "schema"}">Schema</button>
         </div>
         <span class="rail-progress">${doneCount} / ${LESSONS.length}</span>
       `;
@@ -3761,7 +3792,7 @@ class PlaygroundApp {
         ? `${outcome.primaryTable.table}_query`
         : "query";
 
-    const targets: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
+    const targets: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct", "mv", "static"];
     const targetSwitchHtml = `
       <div class="inline-switch" role="group" aria-label="Seal target">
         ${targets
@@ -3805,6 +3836,7 @@ class PlaygroundApp {
         serverArtifact,
         clientSnippet,
         out.manifest.target,
+        out.manifest.sealVersion,
       );
     } else if (frame) {
       const res = sealFramePreview(frame, { alias, target: this.#sealTarget });
@@ -3834,6 +3866,7 @@ class PlaygroundApp {
           serverArtifact,
           clientSnippet,
           this.#sealTarget,
+          out.manifest.sealVersion,
         );
       } else {
         bodyHtml = `<div class="error-box"><div class="error-head"><span class="error-code">SEAL</span></div><div class="error-msg">${escHtml(res.error ?? "Unable to seal frame.")}</div></div>`;
@@ -3897,6 +3930,7 @@ class PlaygroundApp {
     serverArtifact: string,
     clientSnippet: string,
     target: SealTarget,
+    sealVersion: string,
   ): string {
     const warnHtml = warnings.length
       ? `<div class="error-box budget" style="margin:0"><div class="error-msg">${warnings.map(escHtml).join("\n")}</div></div>`
@@ -3912,7 +3946,7 @@ class PlaygroundApp {
       </div>
       <div class="sub-section">
         <div class="sub-title">
-          <span>Manifest JSON (sealVersion 1.0)</span>
+          <span>Manifest JSON (sealVersion ${escHtml(sealVersion)})</span>
           <button type="button" class="btn btn-sm" id="copy-manifest-btn">Copy manifest</button>
         </div>
         <pre class="code-block">${tintCodeSnippet(manifestJson, "json")}</pre>
@@ -4171,8 +4205,10 @@ class PlaygroundApp {
           group: "Filter & Shape",
           items: [
             { label: ".filter((r) => ...)", insert: ".filter((r) => r.)", desc: "Keep rows matching typed predicates (eq, ge, isIn, contains)" },
-            { label: ".select(...cols)", insert: '.select("")', desc: "Pick output columns or rename via { alias: 'col' }" },
+            { label: ".select(...cols)", insert: '.select("")', desc: "Pick output columns, rename via { alias: 'col' }, or pass cols.* selectors (cols.numeric(), cols.exclude(...))" },
             { label: ".assign((r) => ({ ... }))", insert: ".assign((r) => ({  }))", desc: "Add computed columns while keeping existing ones" },
+            { label: ".nest(name, { by, select })", insert: '.nest("items", { by: "", select: [""] })', desc: "Collapse detail columns into a grouped Array(Tuple(...)) column" },
+            { label: ".joinLocal(rows, on)", insert: '.joinLocal([{ id: 1, label: "A" }], "id")', desc: "Join a server Frame with local JS rows or an externalTable() payload" },
             { label: ".sortBy(desc(...))", insert: '.sortBy(desc(""))', desc: "Order rows explicitly with deterministic nulls" },
             { label: ".after(cursor)", insert: ".after(cursor)", desc: "Parameterized keyset pagination aligned to .sortBy() (pair with encodeCursor / decodeCursor)" },
             { label: ".limit(n)", insert: ".limit(20)", desc: "Cap returned rows" },
@@ -4194,7 +4230,7 @@ class PlaygroundApp {
           group: "Time Series, Discovery, Cursors & Safety",
           items: [
             { label: ".resample('1y', { on, tz })", insert: '.resample("1y", { on: "", tz: "UTC" })', desc: "Bucket timestamps into calendar or fixed windows" },
-            { label: "ts.rollingStats({ on, by, value, window })", insert: '.pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))', desc: "Causal rolling mean, std, min, and max" },
+            { label: "ts.rollingStats({ on, by, value, window })", insert: '.pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))', desc: "Causal rolling mean, std, min, and max (also ts.ewma)" },
             { label: ".values('col', { limit: 10 })", insert: '.values("", { limit: 10 })', desc: "Bounded distinct value counts with completeness metadata" },
             { label: ".describe({ columns, top: 3 })", insert: '.describe({ columns: [""], top: 3 })', desc: "Bounded column profile (nulls, distinct, min, max, top)" },
             { label: ".expect(law.unique(...))", insert: '.expect(law.unique(""))', desc: "Prove or check uniqueness, non-null, and causal laws" },
@@ -4214,15 +4250,37 @@ class PlaygroundApp {
             { label: "futures.crackSpread({ preset: '3:2:1', ... })", insert: 'futures.crackSpread({ preset: "3:2:1", crude: r.crude, gasoline: r.rbob, distillate: r.ho })', desc: "CME refinery crack margin in $/bbl (also futures.rollYield, futures.soybeanCrush, futures.oilshare, futures.cattleCrush)" },
             { label: "futures.cheapestToDeliver({ contract, bondId, ... })", insert: '.pipe(futures.cheapestToDeliver({ contract: "contract", bondId: "bond_id", cleanPrice: "clean", futuresPrice: "fut_px", conversionFactor: "cf", daysToDelivery: "days", repoRate: "repo", bondDv01: "dv01" }))', desc: "CME Treasury futures delivery basis & deterministic CTD bond selection (also futures.sofrFutures, futures.continuousReturns, futures.cotIndex)" },
             { label: "otel.redMetrics({ by })", insert: '.pipe(otel.redMetrics({ by: ["ServiceName"] }))', desc: "OpenTelemetry Rate, Errors & Duration (avg/p50/p95/p99 ms) from trace spans" },
-            { label: "otel.counterRate({ value, on, by })", insert: '.pipe(otel.counterRate({ value: "value", on: "timestamp", by: "service", per: "second" }))', desc: "Reset-aware cumulative counter increase & rate (also otel.histogramQuantiles, otel.sloSummary, otel.serviceDependencies)" },
+            { label: "otel.counterRate({ value, on, by })", insert: '.pipe(otel.counterRate({ value: "value", on: "timestamp", by: "service", per: "second" }))', desc: "Reset-aware cumulative counter increase & rate (also otel.histogramQuantiles, otel.sloSummary, otel.burnRateAlert, otel.serviceDependencies)" },
             { label: "otel.histogramQuantiles({ ... })", insert: '.pipe(otel.histogramQuantiles({ bounds: "bounds", counts: "counts", quantiles: [0.5, 0.95, 0.99] }))', desc: "Exact bucketed OTel histogram quantile estimation (also otel.apdex, otel.traceSummary)" },
             { label: "analytics.funnel({ steps, window })", insert: '.pipe(analytics.funnel({ steps: ["view", "cart", "buy"], window: "1h", by: "channel" }))', desc: "Multi-step conversion funnel via ClickHouse windowFunnel (also analytics.retention, analytics.dauMau, analytics.sessionize)" },
             { label: "analytics.userPaths({ maxSteps, topN })", insert: ".pipe(analytics.userPaths({ maxSteps: 3, topN: 10 }))", desc: "Deterministic top-N ordered user journey paths (also analytics.cohortLtv, analytics.attribution, analytics.abTest)" },
             { label: "analytics.cohortLtv({ ... })", insert: '.pipe(analytics.cohortLtv({ value: "revenue", unit: "week", maxPeriods: 8 }))', desc: "Cumulative N-period cohort lifetime value & ARPU curves" },
             { label: "genai.costAttribution(spans, pricing)", insert: 'genai.costAttribution(spans, pricing, { currency: "USD", summarize: true })', desc: "Causal backward asofJoin LLM cost & cache savings attribution (also genai.withGenAiAttrs, genai.tokenUsage, genai.latencyMetrics, genai.evalSummary, genai.agentTraceTree)" },
             { label: "genai.conversationSummary({ on })", insert: '.pipe(genai.conversationSummary({ on: "timestamp" }))', desc: "Multi-turn conversation turns, duration, token growth, and cost (also genai.retrievalMetrics for RAG recall/latency)" },
-            { label: "ops.partHealth({ warnParts: 300 })", insert: ".pipe(ops.partHealth({ warnParts: 300 }))", desc: "ClickHouse MergeTree part health & compression audit (also ops.queryLogSummary, ops.slowQueries, ops.fullScanQueries, ops.stuckMutations, ops.activeMerges)" },
+            { label: "ops.partHealth({ warnParts: 300 })", insert: ".pipe(ops.partHealth({ warnParts: 300 }))", desc: "ClickHouse MergeTree part health & compression audit (also ops.queryLogSummary, ops.slowQueries, ops.fullScanQueries, ops.liveQueries, ops.queryErrors, ops.sealedQueryStats, ops.stuckMutations, ops.activeMerges)" },
             { label: "ops.replicaHealth() / diskCacheHealth() / dictionaryHealth()", insert: ".pipe(ops.replicaHealth())", desc: "Replication lag & queue health, filesystem cache hit rates, and dictionary memory/load status" },
+          ],
+        },
+        {
+          group: "Spatial Analytics, H3 & GeoParquet (geo.* & @chdf/chdf/geo)",
+          items: [
+            { label: "geo.haversineM(lon1, lat1, lon2, lat2)", insert: "geo.haversineM(r.lon, r.lat, -122.4194, 37.7749)", desc: "44 typed ClickHouse geo.* & H3 expression builders (haversineM, toH3, pointInPolygon, polygonAreaSpherical, ...)" },
+            { label: "guardCoords(lon, lat) / safeToH3(lon, lat, res)", insert: "guardCoords(r.lon, r.lat)", desc: "WGS 84 coordinate & H3 hygiene guards (also guardH3, h3Index, geoBboxFilter)" },
+            { label: "spatialJoin(left, right, opts) / nearestNeighbors(...)", insert: 'spatialJoin(left, right, { leftLon: "lon", leftLat: "lat", rightLon: "lon", rightLat: "lat", maxDistanceM: 1000 })', desc: "H3-indexed distance spatial joins, k-NN, and fanout-safe geoCrosswalk" },
+            { label: "spatialAccessibility / hotspotsGetisOrd / mvtTileQuery", insert: "lonLatToTile(-122.4194, 37.7749, 12)", desc: "2SFCA accessibility, weightedCentroid, spatialDensity, Getis-Ord Gi* hotspots, distanceDecay/idwWeight/compWeighting, and slippy/MVT tiles" },
+            { label: "toWkb / parseWkb / toWkt / parseWkt / toGeoJsonGeometry", insert: 'toWkt({ type: "Point", coordinates: [-122.4194, 37.7749] })', desc: "Pure-JS ISO WKB/EWKB, WKT, and GeoJSON codecs (plus GeoParquet 1.1 bbox via writeParquet)" },
+          ],
+        },
+        {
+          group: "Lakehouse, Contracts, Audience, Receipts & Incrementalization",
+          items: [
+            { label: "cols.numeric() / cols.exclude(...)", insert: "cols.numeric()", desc: "Declarative schema-aware column selectors for select(), groupBy(), and agg()" },
+            { label: "externalTable(name, rows) / camelCasePlugin() / tenantRlsPlugin()", insert: 'externalTable("weights", [{ id: 1, w: 0.5 }])', desc: "Named local lookup tables for joinLocal() and composable connection plugins (.withPlugin(...))" },
+            { label: "writeParquet / readParquet / parquetToLocal / openIcebergTable", insert: "writeParquet([{ id: 1, px: 42.5 }])", desc: "Pure-JS Parquet reader/writer (@chdf/chdf/parquet) & Iceberg REST + adaptiveExecute (@chdf/chdf/lake)" },
+            { label: "toOdcs / fromOdcs / compileDataChecks / toOssie / fromOssie", insert: "toOdcs(model)", desc: "ODCS v3.2 data contracts (@chdf/chdf/contracts) & Apache Ossie semantic model interchange (@chdf/chdf/ossie)" },
+            { label: "defineAudienceView / renderAudienceHtml / createHybridPreaggConnector", insert: "defineAudienceView({ id: 'brief', title: 'Brief', frame })", desc: "Provenance-linked Audience Views (@chdf/chdf/audience) & Mosaic hybrid pre-agg rollups (@chdf/chdf/mosaic)" },
+            { label: "createReceipt / verifyReceipt / createReceiptLedger", insert: "createReceipt({ planHash, sql, rows })", desc: "SHA-256 cryptographic execution receipts & tamper-evident ledgers (@chdf/chdf/receipt)" },
+            { label: "planIncrementalization / emitFelderaSql / synthesizeMv", insert: 'planIncrementalization(frame, { viewName: "mv_live", lateness: "5 MINUTE" })', desc: "Route frames across ClickHouse incremental MV, RMV, and L8-quoted Feldera/DBSP SQL (@chdf/chdf/seal)" },
           ],
         },
         {

@@ -7,7 +7,7 @@
 // Usage:
 //   node site/generate.ts
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import ts from "ts-floor";
 import { runCli } from "../src/cli.ts";
@@ -127,7 +127,7 @@ const PACK_META: Readonly<
     title: "OpenTelemetry Traces & Logs (otel)",
     subtitle: "@chdf/chdf/packs/otel",
     intro:
-      "RED metrics, latency quantiles, slow/error span queries, SLO error budgets & Apdex, trace summaries, service dependency call graphs, trace-correlated logs, cumulative `counterRate`, and `histogramQuantiles` over ClickHouse OpenTelemetry schemas.",
+      "RED metrics, latency quantiles, slow/error span queries, SLO error budgets, `burnRateAlert` & Apdex, trace summaries, service dependency call graphs, trace-correlated logs, cumulative `counterRate`, and `histogramQuantiles` over ClickHouse OpenTelemetry schemas.",
   },
   analytics: {
     title: "Product & Event Analytics (analytics)",
@@ -145,7 +145,7 @@ const PACK_META: Readonly<
     title: "ClickHouse Operational Diagnostics (ops)",
     subtitle: "@chdf/chdf/packs/ops",
     intro:
-      "Operational health and query diagnostics over system.query_log, system.parts, system.columns, system.mutations, system.merges, system.replicas (`replicaHealth`), disk caches (`diskCacheHealth`), and dictionaries (`dictionaryHealth`) — also powering `chdf top` and `chdf audit`.",
+      "Operational health and query diagnostics over system.query_log (`queryLogSummary`, `slowQueries`, `fullScanQueries`, `queryErrors`, `sealedQueryStats`), system.processes (`liveQueries`), system.parts, system.columns, system.mutations, system.merges, system.replicas (`replicaHealth`), disk caches (`diskCacheHealth`), and dictionaries (`dictionaryHealth`) — also powering `chdf top` and `chdf audit`.",
   },
 };
 
@@ -620,13 +620,101 @@ function adaptRepoMarkdown(rawMd: string, repoSourceFile: string): string {
   return out.join("\n");
 }
 
-function getCliHelp(args: readonly string[]): string {
+const cliHelpCache = new Map<string, string>();
+
+export async function getCliHelp(args: readonly string[]): Promise<string> {
+  const key = args.join("\0");
+  const cached = cliHelpCache.get(key);
+  if (cached !== undefined) return cached;
   const lines: string[] = [];
-  void runCli(args, {
+  await runCli(args, {
     stdout: (t) => lines.push(t),
     stderr: (t) => lines.push(t),
   });
-  return lines.join("\n").trimEnd();
+  const out = lines.join("\n").trimEnd();
+  cliHelpCache.set(key, out);
+  return out;
+}
+
+function collectFilesRecursive(dir: string, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = resolve(dir, entry.name);
+    if (entry.isDirectory()) collectFilesRecursive(abs, out);
+    else if (entry.isFile()) out.push(abs);
+  }
+  return out;
+}
+
+/**
+ * Return true when any required `dist/*.d.ts` file is missing or older than
+ * `src/**`, `spec/contracts.ts`, `spec/data/subpaths.json`, `tools/build.ts`, or `package.json`.
+ */
+export function isDistStaleForDocs(
+  exportEntries: readonly (readonly [string, { readonly types: string }])[],
+  rootDir = ROOT,
+): boolean {
+  const required = [
+    ...exportEntries.map(([, target]) => resolve(rootDir, target.types)),
+    resolve(rootDir, "dist/contracts.d.ts"),
+  ];
+  let oldestDistMs = Number.POSITIVE_INFINITY;
+  for (const abs of required) {
+    if (!existsSync(abs)) return true;
+    const mtimeMs = statSync(abs).mtimeMs;
+    if (mtimeMs < oldestDistMs) oldestDistMs = mtimeMs;
+  }
+  const inputs: string[] = [
+    ...collectFilesRecursive(resolve(rootDir, "src")),
+    resolve(rootDir, "spec/contracts.ts"),
+    resolve(rootDir, "spec/data/subpaths.json"),
+    resolve(rootDir, "tools/build.ts"),
+    resolve(rootDir, "package.json"),
+  ];
+  for (const abs of inputs) {
+    if (!existsSync(abs)) continue;
+    if (statSync(abs).mtimeMs > oldestDistMs) return true;
+  }
+  return false;
+}
+
+function unwrapArrayInitializer(node: ts.Expression | undefined): ts.ArrayLiteralExpression | undefined {
+  let cur = node;
+  while (cur) {
+    if (ts.isArrayLiteralExpression(cur)) return cur;
+    if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    break;
+  }
+  return undefined;
+}
+
+/**
+ * Parse `demo/src/lessons.ts` via TypeScript AST (without runtime-importing gitignored
+ * `demo/src/generated-libs.ts`) to count exported `LESSONS` and `RECIPES` dynamically.
+ */
+export function countPlaygroundContent(lessonsTsPath = resolve(ROOT, "demo/src/lessons.ts")): {
+  readonly lessons: number;
+  readonly recipes: number;
+} {
+  const text = readFileSync(lessonsTsPath, "utf8");
+  const sf = ts.createSourceFile(lessonsTsPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  let lessons = 0;
+  let recipes = 0;
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name)) continue;
+      if (decl.name.text === "LESSONS") {
+        lessons = unwrapArrayInitializer(decl.initializer)?.elements.length ?? lessons;
+      } else if (decl.name.text === "RECIPES") {
+        recipes = unwrapArrayInitializer(decl.initializer)?.elements.length ?? recipes;
+      }
+    }
+  }
+  return { lessons, recipes };
 }
 
 interface ExtractedSymbol {
@@ -816,11 +904,32 @@ export async function generateDocs(): Promise<{
   const pkg = readJson<PackageJson>("package.json");
   const exportEntries = Object.entries(pkg.exports);
 
-  // Ensure built dist/*.d.ts files exist before generating API reference.
-  const missingDts = exportEntries.some(([, target]) => !existsSync(resolve(ROOT, target.types))) || !existsSync(resolve(ROOT, "dist/contracts.d.ts"));
-  if (missingDts) {
+  // Ensure built dist/*.d.ts files exist and are fresher than src/**, contracts, subpaths, build.ts, and package.json.
+  if (isDistStaleForDocs(exportEntries)) {
     await buildDist();
   }
+
+  const playgroundCounts = countPlaygroundContent();
+  const lessonCount = playgroundCounts.lessons;
+  const recipeCount = playgroundCounts.recipes;
+  const exampleSidebarItems = [
+    { text: "Overview", link: "/examples/" },
+    { text: "Node.js Quickstart", link: "/examples/node-quickstart" },
+    { text: "Guardrailed MCP Analytics Agent", link: "/examples/mcp-analytics-agent" },
+    { text: "Schema-as-Code DDL & Writes", link: "/examples/ddl-and-writes" },
+    { text: "Sealed REST, Cursors & React", link: "/examples/react-sealed-cursors" },
+    { text: "S3, R2, S3 Tables & Iceberg", link: "/examples/object-storage" },
+    { text: "Edge Lakehouse, Parquet & Contracts", link: "/examples/edge-lakehouse-parquet" },
+    { text: "Audience Views, Mosaic & MCP Apps", link: "/examples/audience-and-mcp-apps" },
+    { text: "Receipts & Feldera/DBSP", link: "/examples/receipts-and-incremental" },
+    { text: "Spatial, H3 & GeoParquet 1.1", link: "/examples/geo-spatial" },
+    { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
+    { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
+    { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },
+    { text: "Arrow IPC to Python", link: "/examples/arrow-python" },
+    { text: "Grafana & dbt", link: "/examples/grafana-and-dbt" },
+  ] as const;
+  const exampleCount = exampleSidebarItems.filter((it) => it.link !== "/examples/").length;
 
   const budgetsMd = readFileSync(resolve(ROOT, "BUDGETS.md"), "utf8");
   const budgetBytes = parseBudgetBytes(budgetsMd);
@@ -1028,7 +1137,7 @@ ${readmeQuickstart}
 
 - Browse all [${subpaths.length} subpath API references](/api/) generated from \`dist/*.d.ts\`
 - Read the [Narrative Guides](/guide/concepts) covering [Auto-Hydration](/guide/auto-hydration), [Guardrailed AI & MCP Apps](/guide/mcp-and-ai), [Writes & Refreshable MVs](/guide/writes-and-materialized-views), [Schema-as-Code DDL](/guide/ddl-and-migrations), [Sealed REST, Streaming & React](/guide/sealed-rest-streaming-react), and [Lakehouse, Contracts & Audience Views](/guide/lakehouse-and-audience)
-- Explore runnable [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`, Edge Lakehouse & Parquet, Audience Views & MCP Apps)
+- Explore all ${exampleCount} runnable [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`, Edge Lakehouse & Parquet, Audience Views & MCP Apps, Receipts & Feldera/DBSP, Spatial / H3 / GeoParquet 1.1)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
 - Give AI coding agents a concise index via [\`llms.txt\`](/chdf/llms.txt){target=_self} or the complete single-read reference [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self}
 - Launch the [Interactive Playground](/chdf/play/){target=_self} directly in your browser (zero install)
@@ -1499,7 +1608,7 @@ Pass \`--model ./model.ts\`, \`--manifest ./manifest.json\`, \`--local\`, or \`-
 
 Point coding agents, documentation indexers, or prompt contexts directly at the generated plain-text agent files:
 
-- [\`llms.txt\`](/chdf/llms.txt){target=_self} (\`https://devinrb.github.io/chdf/llms.txt\`) — concise llmstxt.org index covering core guarantees (\`L8\`, \`L10\`, \`L11\`, \`L12\`, \`L15\`), quick CLI commands, all narrative guides, all ${subpaths.length} subpaths, all 12 examples, the error catalog, and the Interactive Playground.
+- [\`llms.txt\`](/chdf/llms.txt){target=_self} (\`https://devinrb.github.io/chdf/llms.txt\`) — concise llmstxt.org index covering core guarantees (\`L8\`, \`L10\`, \`L11\`, \`L12\`, \`L15\`), quick CLI commands, all narrative guides, all ${subpaths.length} subpaths, all ${exampleCount} examples, the error catalog, and the Interactive Playground.
 - [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self} (\`https://devinrb.github.io/chdf/llms-full.txt\`) — complete single-read agent reference combining subpath summaries, all CLI commands, and the full \`guide()\` reference with all 7 domain packs pre-loaded (the same DSL reference surfaced via MCP resource \`chdf://guide/summary\`).
 
 - See runnable offline examples: [Guardrailed MCP Analytics Agent](/examples/mcp-analytics-agent) and [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps).
@@ -1882,7 +1991,7 @@ Select or transform groups of columns cleanly with \`cols.numeric()\`, \`cols.ma
 
 ## 5. Provenance-Linked Audience Views (\`@chdf/chdf/audience\`)
 
-Render self-contained, zero-CDN, SHA-256 CSP-strict (zero \`'unsafe-inline'\`) HTML reports with embedded provenance JSON using \`defineAudienceView()\`, \`renderAudienceHtml()\`, or \`npx @chdf/chdf audience build\`. Embed interactive Shadow-DOM exploration with zero \`innerHTML\` via \`defineChdfExploreElement()\` (\`<chdf-explore>\`).
+Render self-contained, zero-CDN, SHA-256 CSP-strict (zero \`'unsafe-inline'\`) HTML reports with embedded provenance JSON using \`defineAudienceView()\`, \`renderAudienceHtml()\`, \`renderAudienceHtmlAsync()\`, or \`npx @chdf/chdf audience build\`. Embed interactive Shadow-DOM exploration with zero \`innerHTML\` via \`defineChdfExploreElement()\` (\`<chdf-explore>\`).
 
 ## 6. Cryptographic Analytical Receipts (\`@chdf/chdf/receipt\`)
 
@@ -1929,9 +2038,13 @@ Use native ClickHouse geo types (\`t.Point\`–\`t.MultiPolygon\`, \`t.H3Index\`
     "doctor",
     "guide",
   ] as const;
-  const globalHelp = getCliHelp(["--help"]);
+  const globalHelp = await getCliHelp(["--help"]);
+  const cmdHelpMap = new Map<string, string>();
+  for (const cmd of cliCommands) {
+    cmdHelpMap.set(cmd, await getCliHelp([cmd, "--help"]));
+  }
   const cmdSections = cliCommands.map((cmd) => {
-    const usage = getCliHelp([cmd, "--help"]);
+    const usage = cmdHelpMap.get(cmd) ?? "";
     return `## \`chdf ${cmd}\`\n\n\`\`\`text\n${usage}\n\`\`\`\n`;
   });
   write(
@@ -2179,6 +2292,7 @@ ${renderDocTable(docsFile.helpers)}
       t: "t.*",
       law: "law.*",
       build: "build.*",
+      geo: "geo.*",
       fn: "fn.* / aggFn.*",
       aggFn: "fn.* / aggFn.*",
     };
@@ -2769,23 +2883,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     {
       text: "Examples & Integrations",
       collapsed: false,
-      items: [
-        { text: "Overview", link: "/examples/" },
-        { text: "Node.js Quickstart", link: "/examples/node-quickstart" },
-        { text: "Guardrailed MCP Analytics Agent", link: "/examples/mcp-analytics-agent" },
-        { text: "Schema-as-Code DDL & Writes", link: "/examples/ddl-and-writes" },
-        { text: "Sealed REST, Cursors & React", link: "/examples/react-sealed-cursors" },
-        { text: "S3, R2, S3 Tables & Iceberg", link: "/examples/object-storage" },
-        { text: "Edge Lakehouse, Parquet & Contracts", link: "/examples/edge-lakehouse-parquet" },
-        { text: "Audience Views, Mosaic & MCP Apps", link: "/examples/audience-and-mcp-apps" },
-        { text: "Receipts & Feldera/DBSP", link: "/examples/receipts-and-incremental" },
-        { text: "Spatial, H3 & GeoParquet 1.1", link: "/examples/geo-spatial" },
-        { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
-        { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
-        { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },
-        { text: "Arrow IPC to Python", link: "/examples/arrow-python" },
-        { text: "Grafana & dbt", link: "/examples/grafana-and-dbt" },
-      ],
+      items: [...exampleSidebarItems],
     },
     {
       text: "Domain Packs",
@@ -2855,6 +2953,8 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     "npx @chdf/chdf dev --ddl ./schema.sql --queries ./queries.ts --mcp       # local watch loop + embedded chdb proxy",
     "npx @chdf/chdf explore --local                                           # zero-CDN Tufte-slate interactive explorer",
     "npx @chdf/chdf audience build ./view.ts --data ./bundle.json --out ./report.html",
+    "npx @chdf/chdf incremental ./queries.ts --format feldera                 # route to ClickHouse MV or Feldera/DBSP SQL",
+    "npx @chdf/chdf verify-receipt ./audit.ndjson --hmac-key-env RECEIPT_KEY  # verify cryptographic receipt chains offline",
     "npx @chdf/chdf mcp --url https://play.clickhouse.com --user play         # guardrailed MCP JSON-RPC 2.0 + SEP-1865 Apps",
     "npx @chdf/chdf migrate --from prev.json --to next.json [--apply]         # L8-quoted DDL migration plan / apply",
     "npx @chdf/chdf seed --catalog catalog.json --local                       # seed empty local chdb or dev twins",
@@ -2871,7 +2971,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     "## Full Agent Reference & Playground",
     "",
     `- [Complete Single-Read Reference (llms-full.txt)](${BASE_URL}/llms-full.txt): All ${subpaths.length} subpath summaries, all ${cliCommands.length} CLI commands, and the full \`guide()\` reference with all ${packNames.length} domain packs included.`,
-    `- [Interactive Playground](${BASE_URL}/play/): Zero-install browser Playground with Monaco TypeScript autocomplete, 11 lessons, 34 standalone recipes, local file import (including \`.parquet\`), and DevTools Console REPL.`,
+    `- [Interactive Playground](${BASE_URL}/play/): Zero-install browser Playground with Monaco TypeScript autocomplete, ${lessonCount} lessons, ${recipeCount} standalone recipes, local file import (including \`.parquet\`), and DevTools Console REPL.`,
     "",
     "## Narrative Guides",
     "",
@@ -2936,7 +3036,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
       `### chdf ${cmd}`,
       "",
       "```text",
-      getCliHelp([cmd, "--help"]),
+      cmdHelpMap.get(cmd) ?? "",
       "```",
       "",
     ]),

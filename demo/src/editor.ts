@@ -115,17 +115,30 @@ export const SANDBOX_ENV_DTS = `import type {
   tenantRlsPlugin as _tenantRlsPlugin,
 } from "chdf";
 import type {
+  compWeighting as _compWeighting,
   distanceDecay as _distanceDecay,
+  fromGeoJsonGeometry as _fromGeoJsonGeometry,
   geoBboxFilter as _geoBboxFilter,
   geoCrosswalk as _geoCrosswalk,
   guardCoords as _guardCoords,
+  guardH3 as _guardH3,
+  h3Index as _h3Index,
+  hotspotsGetisOrd as _hotspotsGetisOrd,
+  idwWeight as _idwWeight,
+  lonLatToTile as _lonLatToTile,
+  mvtTileQuery as _mvtTileQuery,
   nearestNeighbors as _nearestNeighbors,
   parseWkb as _parseWkb,
   parseWkt as _parseWkt,
   safeToH3 as _safeToH3,
+  slippyTileBbox as _slippyTileBbox,
+  spatialAccessibility as _spatialAccessibility,
+  spatialDensity as _spatialDensity,
   spatialJoin as _spatialJoin,
+  toGeoJsonGeometry as _toGeoJsonGeometry,
   toWkb as _toWkb,
   toWkt as _toWkt,
+  weightedCentroid as _weightedCentroid,
 } from "chdf/geo";
 import type {
   defineTable as _defineTable,
@@ -521,6 +534,10 @@ declare global {
   const geo: typeof _geo;
   /** Guard valid finite WGS 84 lon/lat coordinates (\`chdf/geo\`). */
   const guardCoords: typeof _guardCoords;
+  /** Guard valid non-zero H3 cell index (\`chdf/geo\`). */
+  const guardH3: typeof _guardH3;
+  /** Validate and brand a canonical H3 cell index literal (\`chdf/geo\`). */
+  const h3Index: typeof _h3Index;
   /** Version-safe H3 cell index expression (\`chdf/geo\`). */
   const safeToH3: typeof _safeToH3;
   /** Distance-based spatial join (\`chdf/geo\`). */
@@ -531,6 +548,28 @@ declare global {
   const geoCrosswalk: typeof _geoCrosswalk;
   /** Distance-decay kernel weight (\`chdf/geo\`). */
   const distanceDecay: typeof _distanceDecay;
+  /** Inverse-distance weighting expression (\`chdf/geo\`). */
+  const idwWeight: typeof _idwWeight;
+  /** Comparable-sales distance & attribute similarity weight (\`chdf/geo\`). */
+  const compWeighting: typeof _compWeighting;
+  /** 2SFCA / E2SFCA spatial accessibility rollup (\`chdf/geo\`). */
+  const spatialAccessibility: typeof _spatialAccessibility;
+  /** Weighted geographic centroid aggregation (\`chdf/geo\`). */
+  const weightedCentroid: typeof _weightedCentroid;
+  /** Kernel spatial density estimation (\`chdf/geo\`). */
+  const spatialDensity: typeof _spatialDensity;
+  /** Getis-Ord Gi* spatial hotspot detection (\`chdf/geo\`). */
+  const hotspotsGetisOrd: typeof _hotspotsGetisOrd;
+  /** Convert WGS 84 lon/lat to slippy-map XYZ tile coordinates (\`chdf/geo\`). */
+  const lonLatToTile: typeof _lonLatToTile;
+  /** Compute WGS 84 bounding box for a slippy-map XYZ tile (\`chdf/geo\`). */
+  const slippyTileBbox: typeof _slippyTileBbox;
+  /** Compile a ClickHouse Mapbox Vector Tile (MVT) query (\`chdf/geo\`). */
+  const mvtTileQuery: typeof _mvtTileQuery;
+  /** Convert ClickHouse ring/tuple coordinates to GeoJSON Geometry (\`chdf/geo\`). */
+  const toGeoJsonGeometry: typeof _toGeoJsonGeometry;
+  /** Convert GeoJSON Geometry to ClickHouse coordinate arrays (\`chdf/geo\`). */
+  const fromGeoJsonGeometry: typeof _fromGeoJsonGeometry;
   /** Decode ISO WKB / PostGIS EWKB geometry bytes (\`chdf/geo\`). */
   const parseWkb: typeof _parseWkb;
   /** Encode GeoJSON geometry to ISO WKB or EWKB bytes (\`chdf/geo\`). */
@@ -747,7 +786,7 @@ function registerCleanHoverProvider(): void {
           const linePrefix = model.getLineContent(startPosForWord.lineNumber).slice(0, startPosForWord.column - 1);
           const dottedPrefix = /([A-Za-z_]\w*)\.$/.exec(linePrefix)?.[1];
           const lookupKey =
-            dottedPrefix && ["str", "bytes", "dt", "arr", "map", "t", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics", "genai", "ops"].includes(dottedPrefix)
+            dottedPrefix && ["str", "bytes", "dt", "arr", "map", "geo", "cols", "t", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics", "genai", "ops"].includes(dottedPrefix)
               ? `${dottedPrefix}.${hoveredText}`
               : hoveredText;
           const fallback = pickGuideDoc(lookupKey, rawDisplay);
@@ -968,11 +1007,24 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "emitFelderaSql",
   "geo",
   "guardCoords",
+  "guardH3",
+  "h3Index",
   "safeToH3",
   "spatialJoin",
   "nearestNeighbors",
   "geoCrosswalk",
   "distanceDecay",
+  "idwWeight",
+  "compWeighting",
+  "spatialAccessibility",
+  "weightedCentroid",
+  "spatialDensity",
+  "hotspotsGetisOrd",
+  "lonLatToTile",
+  "slippyTileBbox",
+  "mvtTileQuery",
+  "toGeoJsonGeometry",
+  "fromGeoJsonGeometry",
   "parseWkb",
   "toWkb",
   "parseWkt",

@@ -83,7 +83,7 @@
       }
     },
     "builtin-dotted": {
-      "match": "\\b(str|dt|arr|bytes|map|fn)(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "match": "\\b(str|dt|arr|bytes|map|geo|fn)(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
       "captures": {
         "1": { "name": "support.class.namespace.chdf" },
         "2": { "name": "punctuation.accessor.chdf" },

@@ -140,10 +140,9 @@ export function buildExternalTable(name: string | undefined, raw: unknown, schem
   const names = info.map((c) => c.name);
 
   let tbl: ResultTable;
-  let arrs: readonly unknown[][];
+  let arrs: readonly unknown[][] | undefined;
   if (isTbl) {
     tbl = src;
-    arrs = names.map((n) => { const ch = tbl.col(n as never); return Array.from({ length: rawLen }, (_, r) => ch.get(r)); });
   } else {
     const lbl = name ?? "ext";
     const p = validateAndPackRows(src, { table: lbl, label: name ?? "externalTable()", sqlName: quote(lbl), schemaCols: info }, names);
@@ -153,7 +152,14 @@ export function buildExternalTable(name: string | undefined, raw: unknown, schem
 
   const useRowBinary = needsRowBinaryExternal(tbl, info);
   const format = useRowBinary ? "RowBinary" : "JSONEachRow";
-  const body = useRowBinary ? encodeRowBinary(tbl) : encodeJsonEachRow(names, arrs, rawLen, info.map((c) => c.dtype));
+  const body = useRowBinary
+    ? encodeRowBinary(tbl)
+    : encodeJsonEachRow(
+        names,
+        arrs ?? names.map((n) => { const ch = tbl.col(n as never); return Array.from({ length: rawLen }, (_, r) => ch.get(r)); }),
+        rawLen,
+        info.map((c) => c.dtype),
+      );
   const structure = info.map((c) => `${quote(c.name)} ${c.typeText}`).join(", ");
   const hdr = ENC.encode(`${structure}\0${useRowBinary ? "RowBinary\0" : ""}`);
   const buf = new Uint8Array(hdr.byteLength + body.byteLength);
@@ -190,10 +196,26 @@ export function dispatchJoinLocal<T extends { join: Function; semiJoin: Function
   resolveRight: (data: unknown, opts: Record<string, unknown>) => unknown,
 ): unknown {
   const o = rawOpts === undefined ? {} : given(rawOpts, "joinLocal", ...JOIN_LOCAL_OPTS.split(" "));
-  const right = resolveRight(localData, o);
   const { how, kind, schema: _s, name: _n, maxExternalBytes: _b, maxExternalRows: _r, ...rest } = o;
-  if (kind === "asof") return target.asofJoin(right, { ...rest, on, how: how ?? "left" });
-  const h = kind ?? how ?? "left";
+  if (kind !== undefined && kind !== "asof" && how !== undefined && kind !== how) {
+    fail("E-TYPE", `joinLocal() cannot combine conflicting \`kind\` (${JSON.stringify(kind)}) and \`how\` (${JSON.stringify(how)}).`, {
+      suggestion: "Pass either `kind` or `how` (only `kind: \"asof\"` pairs with `how: \"left\" | \"inner\"`).",
+    });
+  }
+  const h = kind === "asof" ? "asof" : (kind ?? how ?? "left");
+  if (h === "cross") {
+    const isEmptyOn =
+      on === undefined ||
+      (Array.isArray(on) && on.length === 0) ||
+      (isPlainObject(on) && Object.keys(on).length === 0);
+    if (!isEmptyOn) {
+      fail("E-TYPE", "joinLocal() cross join does not accept non-empty join keys in `on`.", {
+        suggestion: "Pass `[]` as `on` for a cross join, or omit `kind: \"cross\"`/`how: \"cross\"` when joining on keys.",
+      });
+    }
+  }
+  const right = resolveRight(localData, o);
+  if (h === "asof") return target.asofJoin(right, { ...rest, on, how: how ?? "left" });
   return h === "semi" ? target.semiJoin(right, { ...rest, on })
     : h === "anti" ? target.antiJoin(right, { ...rest, on })
     : h === "cross" ? target.crossJoin(right, rest)

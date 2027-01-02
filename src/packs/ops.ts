@@ -2410,7 +2410,7 @@ export const replicaHealth: {
           const delay = r[delayCol]!.cast(t.Float64);
           const tot = r[totalCol]!.cast(t.Float64);
           const act = r[activeCol]!.cast(t.Float64);
-          const isDegraded = act.lt(tot).fillNull(false);
+          const isDegraded = tot.le(0).or(act.lt(tot)).fillNull(false);
           const isLagging = delay.gt(maxDelaySeconds).fillNull(false);
           const isQueueHigh = q.gt(maxQueueSize).fillNull(false);
           const hasZkExc = zkExcCol !== undefined

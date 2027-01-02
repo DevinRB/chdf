@@ -34,7 +34,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { dualFrame, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr, nonAdditiveRole, resolvePackOrder, withOptionalRoles } from "../_shared.ts";
+import { asFloatExpr, assertNoOnAndOrderBy, nonAdditiveRole, resolvePackOrder, withOptionalRoles } from "../_shared.ts";
 import { clampExpr, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
 
 // Volatility surface, term-structure, regime & sizing analytics (decision 0115).
@@ -349,6 +349,7 @@ export const volRegime: {
     const Prefix extends string = "",
   >(opts: VolRegimeOptions<S, K, Prefix>): FrameFn<S, VolRegimeSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volRegime() takes an options record.");
+    assertNoOnAndOrderBy("qf.volRegime", opts.on, opts.orderBy);
     const priceCol = ident(opts.price);
     const rows = opts.rows ?? 20;
     if (!Number.isSafeInteger(rows) || rows < 2) {
@@ -492,6 +493,7 @@ export const parkinsonVol: {
   ): FrameFn<S, ParkinsonVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.parkinsonVol() takes an options record.");
     rejectWindowAndRows(opts, "qf.parkinsonVol");
+    assertNoOnAndOrderBy("qf.parkinsonVol", opts.on, opts.orderBy);
     const highCol = ident(opts.high);
     const lowCol = ident(opts.low);
     const outCol = ident(opts.as ?? "parkinson_vol");

@@ -30,6 +30,17 @@ const OPS_MIXIN_NAMES = /* @__PURE__ */ new Set([
   "unknown",
 ]);
 
+const GEO_KIND_NAMES = /* @__PURE__ */ new Set([
+  "Point",
+  "Ring",
+  "LineString",
+  "MultiPoint",
+  "MultiLineString",
+  "Polygon",
+  "MultiPolygon",
+  "Geometry",
+]);
+
 /** Find the matching `>` for a `<` at `openIdx`, respecting quotes, escapes, and `=>` arrows. */
 export function findMatchingAngle(text: string, openIdx: number): number {
   let depth = 0;
@@ -341,6 +352,11 @@ export function cleanChdfTypeAtoms(
     return stripped ? `Tuple(${cleanChdfTypeAtoms(stripped, options)})` : "Tuple";
   });
 
+  s = replaceGeneric(s, "TGeo", ([kind]) => {
+    const k = (kind ?? "").trim().replace(/^["']|["']$/g, "");
+    return GEO_KIND_NAMES.has(k) ? k : "Geo";
+  });
+
   s = replaceGeneric(s, "TInvalid", ([msg]) => (msg ? `Invalid(${msg})` : "Invalid"));
   s = replaceGeneric(s, "Suggest", ([hint]) => (hint ? `${summarizeUnion(hint)} | string` : "string"));
 
@@ -357,6 +373,8 @@ export function cleanChdfTypeAtoms(
     .replace(/\bTIp\b/g, "IP")
     .replace(/\bTJson\b/g, "JSON")
     .replace(/\bTTuple\b/g, "Tuple")
+    .replace(/\bTGeo\b/g, "Geo")
+    .replace(/\bTH3Index\b/g, "H3Index")
     .replace(/\bTOpaque\b/g, "Opaque")
     .replace(/\bTAny\b/g, "Any")
     .replace(/\s*\|\s*\(string\s*&\s*\{\}\)/g, " | string");
@@ -566,8 +584,8 @@ export function pickGuideDoc<D extends GuideDocCandidate>(
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
-    /^(?:str|dt|arr|bytes|map|t|ts|exact|law|build|fn|aggFn|param|qf|macro|futures|otel|analytics|genai|ops)\./.test(symbolName) ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
+    /^(?:str|dt|arr|bytes|map|geo|cols|t|ts|exact|law|build|fn|aggFn|param|qf|macro|futures|otel|analytics|genai|ops)\./.test(symbolName) ||
+    /\b(geo|cols|ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
   if (!looksCallable) return null;
 
   const hits = lookup(symbolName);

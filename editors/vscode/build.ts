@@ -18,6 +18,8 @@ const PLUGIN_STAGE = resolve(EXT_ROOT, "node_modules/chdf-ts-plugin");
 
 const TS_PLUGIN_WATCHED_SOURCES = [
   "src/ts-plugin.ts",
+  "src/hover-format.ts",
+  "src/geo-ops.ts",
   "src/guide.ts",
   "src/guide-packs.ts",
   "src/guide-registry.ts",

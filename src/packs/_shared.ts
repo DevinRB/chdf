@@ -530,8 +530,16 @@ function sortItemCol(item: unknown): string | undefined {
   return undefined;
 }
 
+/** Reject passing both `on` and `orderBy` simultaneously (`E-TYPE`), matching `ts` and `futures`. */
+export function assertNoOnAndOrderBy(caller: string, on: unknown, orderBy: unknown): void {
+  if (on !== undefined && orderBy !== undefined) {
+    fail("E-TYPE", `${caller}() accepts at most one of \`on\` or \`orderBy\`, not both.`);
+  }
+}
+
 /**
  * Resolve pack `orderBy` / `on` ordering while honoring `roles.tieBreakSeq` with zero top-level side effects.
+ * Rejects passing both `on` and `orderBy` simultaneously (`E-TYPE`).
  * Appends `asc(tieBreakSeq)` to single-key explicit `orderBy` or `on`/`fallbackPrimary` when distinct; leaves multi-key arrays untouched.
  */
 export function resolvePackOrder(
@@ -539,7 +547,11 @@ export function resolvePackOrder(
   explicitOrderBy: unknown,
   explicitOn?: string,
   fallbackPrimary?: string,
+  caller?: string,
 ): C.OrderSpec | undefined {
+  if (explicitOn !== undefined && explicitOrderBy !== undefined) {
+    fail("E-TYPE", `${caller ?? "pack transform"}() accepts at most one of \`on\` or \`orderBy\`, not both.`);
+  }
   const tieBreak = safeRoles(frame)?.roles.tieBreakSeq;
   if (explicitOrderBy !== undefined) {
     if (tieBreak === undefined) return explicitOrderBy as C.OrderSpec;

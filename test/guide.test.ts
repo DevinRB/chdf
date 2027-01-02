@@ -922,7 +922,7 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
 
   // 6. Every public runtime export across documented core/runtime subpaths resolves in lookupDoc()
   const subpaths = file<{ subpaths: readonly { subpath: string; importPath: string; src: string; kind: string }[] }>("subpaths.json")
-    .subpaths.filter((sp) => sp.kind !== "pack" && sp.subpath !== "./ts-plugin" && sp.subpath !== "./parquet")
+    .subpaths.filter((sp) => sp.kind !== "pack" && sp.subpath !== "./ts-plugin")
     .map((sp) => [sp.importPath, `../${sp.src}`] as const);
   for (const [label, specPath] of subpaths) {
     const mod = (await import(specPath)) as Record<string, unknown>;

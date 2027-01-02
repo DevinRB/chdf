@@ -52,6 +52,7 @@ import { dualFrame, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
 import {
   additiveRole,
   asFloatExpr,
+  assertNoOnAndOrderBy,
   byListOf,
   byScopeOf,
   frameColsOf,
@@ -1371,6 +1372,7 @@ export const macroSurprise: {
     opts: MacroSurpriseOptions<S, A, E, Prefix>,
   ): FrameFn<S, MacroSurpriseSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.macroSurprise() takes an options record.");
+    assertNoOnAndOrderBy("macro.macroSurprise", opts.on, opts.orderBy);
     const actualCol = ident(opts.actual);
     const expectedCol = opts.expected !== undefined ? ident(opts.expected) : undefined;
     const rows = opts.rows ?? 12;

@@ -13,19 +13,21 @@ import { causalCheckOptions } from "./causal.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { ident } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
+import { cols } from "./cols.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
 import { executeDdlStatements, planMigration, seedCatalog, snapshotToDdl } from "./ddl.ts";
 import { buildAudienceReportFile } from "./audience-cli.ts";
 import { startDevServer } from "./dev.ts";
 import { startExploreServer } from "./explore.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
-import { Ex, ago, agoDate, all, any, ascSpec as asc, coalesce, concat, concatWs, count, descSpec as desc, greatest, least, literal as lit, now, nthValue, param, ranking, when, windowFunnel, windowSpec as window } from "./expr.ts";
+import { Ex, ago, agoDate, all, any, ascSpec as asc, coalesce, concat, concatWs, count, descSpec as desc, dictGetImpl as dictGet, geo, greatest, law, least, literal as lit, now, nthValue, param, ranking, subqueryImpl as subquery, when, windowFunnel, windowSpec as window } from "./expr.ts";
+import { externalTable } from "./external.ts";
 import { INSPECT, attachCompiledDisplay, formatHumanCount, formatSql, formatTablePreview } from "./format.ts";
-import { Fr, frameFromNode, isFrame, tableRef } from "./frame.ts";
+import { Fr, execOf, frameFromNode, isFrame, tableRef } from "./frame.ts";
 import "./guide-packs.ts";
 import { functionDocs, guide, help, lookupDoc, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
-import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson } from "./io.ts";
+import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson, toTsv } from "./io.ts";
 import { toLocal } from "./local.ts";
 import { evaluateVerifiedQueries, serveMcpStdio, type VerifiedQueryEntry } from "./mcp.ts";
 import { partHealth, queryLogSummary, sealedQueryStats, stuckMutations } from "./packs/ops.ts";
@@ -36,7 +38,7 @@ import { verifyReceiptChainAsync, type VerifyReceiptChainAsyncOptions } from "./
 import { emitFelderaSql, planIncrementalization, pruneHashes, seal, sealedTypesOf, type IncrementalizationPreference, type SealableQuery } from "./seal.ts";
 import { signManifestAsync } from "./sealed.ts";
 import { deltaLakeExpr, detectFileFormat, fileExpr, icebergExpr, openSource, pullIcebergRestCatalog, r2Expr, s3Expr, snapshotFromSource, sqliteExpr, urlExpr, type SourceDescriptor } from "./sources.ts";
-import { COMPILER_VERSION } from "./sql.ts";
+import { COMPILER_VERSION, quote } from "./sql.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
 import { ANY, t } from "./types.ts";
 import { canonical } from "./value.ts";
@@ -170,12 +172,12 @@ const BOOLEAN_FLAGS = new Set([
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
 
 const AUTH_FLAGS = ["user", "password", "password-stdin", "key", "token", "token-stdin"] as const;
-const SOURCE_FLAGS = ["file", "sqlite-table", "format", "compression"] as const;
+const SOURCE_FLAGS = ["file", "sqlite-table", "file-format", "format", "compression"] as const;
 const REMOTE_PULL_FLAGS = ["s3", "r2", "gcs", "iceberg", "delta-lake", "source-url", "named-collection", "nosign"] as const;
 
 const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   init: ["help", "dir", "url", "db", "databases", "type-name", "pull", "skills", "agent", "force", "dry-run", "now", "json", ...AUTH_FLAGS],
-  eval: ["help", "snapshot", "model", "require-causal", "allow-safe-plans", "allow-functions", "json"],
+  eval: ["help", "snapshot", "model", "require-causal", "allow-functions", "json"],
   guide: ["help", "search", "json"],
   doctor: ["help", "url", "local", "path", "json", ...AUTH_FLAGS],
   info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
@@ -188,13 +190,13 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", "arrow", ...AUTH_FLAGS],
-  query: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", "param", "limit", "max-width", "now", "sql", "json", "csv", "ndjson", ...AUTH_FLAGS],
+  query: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", "param", "limit", "max-width", "now", "sql", "json", "csv", "ndjson", "arrow", ...AUTH_FLAGS],
   repl: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", ...AUTH_FLAGS],
   mcp: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "model", "manifest", "allow-safe-plans", "max-scan-rows", "max-scan-bytes", "max-rows", "require-causal", ...AUTH_FLAGS],
   explain: ["help", "export", "mode", "indexes", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "now", "json", ...AUTH_FLAGS],
   top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "sealed", "max-width", "json", ...AUTH_FLAGS],
   audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
-  dev: ["help", "port", "host", "url", "path", "ddl", "seed", "queries", "snapshot", "mcp", "no-watch", "guard", ...AUTH_FLAGS],
+  dev: ["help", "port", "host", "url", "local", "path", "ddl", "seed", "queries", "snapshot", "mcp", "no-watch", "guard", ...AUTH_FLAGS],
   explore: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "key-env", "verify-key", "public-key", "public-key-file", "key-id", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
   studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "key-env", "verify-key", "public-key", "public-key-file", "key-id", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
   audience: ["help", "data", "out", "title", "strict", "generated-at", "verify-bundle", "key", "key-env", "public-key", "public-key-file", "key-id", "require-signature", "receipt-hmac-key", "receipt-hmac-key-env", "receipt-public-key", "receipt-public-key-file", "require-receipt-signature", "json"],
@@ -214,7 +216,7 @@ const SHORT_FLAGS: Readonly<Record<string, string>> = {
 };
 
 const isFlagBoundary = (tok: string | undefined): boolean =>
-  tok !== undefined && (tok.startsWith("--") || tok in SHORT_FLAGS || (tok.length > 3 && tok[0] === "-" && tok[2] === "=" && tok.slice(0, 2) in SHORT_FLAGS));
+  tok !== undefined && (tok.startsWith("--") || tok in SHORT_FLAGS || (tok.length >= 3 && tok[0] === "-" && tok[2] === "=" && tok.slice(0, 2) in SHORT_FLAGS));
 
 type ParsedFlags = Record<string, string | boolean>;
 type MultiFlags = Record<string, string[]>;
@@ -271,7 +273,7 @@ function parseFlags(args: readonly string[]): {
           missingValues.push(key);
         }
       }
-    } else if (a.length > 3 && a[0] === "-" && a[2] === "=" && a.slice(0, 2) in SHORT_FLAGS) {
+    } else if (a.length >= 3 && a[0] === "-" && a[2] === "=" && a.slice(0, 2) in SHORT_FLAGS) {
       applyKeyValue(SHORT_FLAGS[a.slice(0, 2)]!, a.slice(3));
     } else if (a.startsWith("--")) {
       const eq = a.indexOf("=");
@@ -661,11 +663,24 @@ export function parseParamEntries(entries: readonly string[], unbound?: readonly
   return out;
 }
 
-function formatTableOutput(table: Table, flags: ParsedFlags, maxColWidth: number): string {
-  if (flags["json"] === true) return toJson(table, { pretty: true });
-  if (flags["csv"] === true) return toCsv(table);
-  if (flags["ndjson"] === true) return toNdjson(table);
+function formatTableOutput(table: Table, flags: ParsedFlags, maxColWidth: number, outFmt?: string): string {
+  const fmt =
+    outFmt ??
+    (flags["json"] === true ? "json" : flags["csv"] === true ? "csv" : flags["ndjson"] === true ? "ndjson" : "table");
+  if (fmt === "json") return toJson(table, { pretty: true });
+  if (fmt === "csv") return toCsv(table);
+  if (fmt === "tsv") return toTsv(table);
+  if (fmt === "ndjson") return toNdjson(table);
+  if (fmt === "markdown") return table.toMarkdown();
   return formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth });
+}
+
+function writeArrowOutput(table: Table, io: CliIo): void {
+  const codec = getArrowCodec();
+  if (!codec) fail("E-CAPABILITY", "ArrowStream encoding requires @chdf/chdf/arrow to be registered.");
+  const bytes = codec.encode(table);
+  if (io.stdoutBytes) io.stdoutBytes(bytes);
+  else process.stdout.write(bytes);
 }
 
 function isTableLike(v: unknown): v is Table {
@@ -1114,30 +1129,131 @@ function freezeRelativeTime(value: unknown, nowNs: bigint): unknown {
   return changed ? out : value;
 }
 
-function chdbPathFromFlags(flags: ParsedFlags, url?: string): string {
-  const explicit = strFlag(flags, "path");
-  if (explicit) return explicit;
-  if (url?.startsWith("chdb://")) {
-    const rest = url.slice("chdb://".length);
-    return !rest || rest === "memory" || rest === ":memory:" ? ":memory:" : rest;
+export interface ResolvedConnectionTarget {
+  readonly mode: "local" | "remote" | "none";
+  readonly path: string;
+  readonly url?: string;
+  readonly source: "flag" | "env" | "none";
+  readonly explicit: boolean;
+}
+
+/** Parse a `chdb://` URL into a local chDB path (`":memory:"`, absolute, or relative path). */
+export function parseChdbUrl(rawUrl: string): string | undefined {
+  if (!/^chdb:\/\//i.test(rawUrl)) return undefined;
+  let rest = rawUrl.slice("chdb://".length);
+  if (/%[0-9A-Fa-f]{2}/.test(rest)) {
+    try {
+      rest = decodeURIComponent(rest);
+    } catch {
+      // Keep raw path when percent-decoding fails.
+    }
   }
-  return ":memory:";
+  return !rest || rest === "memory" || rest === ":memory:" || rest === "/:memory:" ? ":memory:" : rest;
 }
 
-function isLocalTarget(flags: ParsedFlags, url?: string): boolean {
-  return flags["local"] === true || Boolean(url?.startsWith("chdb://"));
+/**
+ * Resolve connection target consistently across all CLI commands:
+ * - Rejects contradictory `--local` + `--url` or `--path` + `--url` (`E-TYPE`).
+ * - `--local` or `--path` forces embedded `connectLocal()` and ignores `CHDF_URL`.
+ * - `--url` and `CHDF_URL` parse `chdb://...` into embedded local mode (`mode: "local"`).
+ * - Falls back to `CHDF_URL` only when neither `--local`, `--path`, nor `--url` was passed (unless `ignoreEnv` is true).
+ */
+export function resolveConnectionTarget(
+  flags: ParsedFlags,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { readonly ignoreEnv?: boolean } = {},
+): ResolvedConnectionTarget {
+  const rawUrlFlag = strFlag(flags, "url");
+  const explicitLocalFlag = flags["local"] === true;
+  const explicitPath = strFlag(flags, "path");
+
+  if (explicitLocalFlag && rawUrlFlag !== undefined) {
+    fail("E-TYPE", "Cannot combine --local with --url.");
+  }
+  if (explicitPath !== undefined && rawUrlFlag !== undefined) {
+    fail("E-TYPE", "Cannot combine --path with --url.");
+  }
+
+  if (explicitLocalFlag || explicitPath !== undefined) {
+    return {
+      mode: "local",
+      path: explicitPath ?? ":memory:",
+      source: "flag",
+      explicit: true,
+    };
+  }
+
+  if (rawUrlFlag !== undefined) {
+    const trimmed = rawUrlFlag.trim();
+    const chdbPath = parseChdbUrl(trimmed);
+    if (chdbPath !== undefined) {
+      return {
+        mode: "local",
+        path: chdbPath,
+        url: trimmed,
+        source: "flag",
+        explicit: true,
+      };
+    }
+    return {
+      mode: "remote",
+      path: ":memory:",
+      url: trimmed,
+      source: "flag",
+      explicit: true,
+    };
+  }
+
+  if (!options.ignoreEnv) {
+    const envUrl = env["CHDF_URL"]?.trim();
+    if (envUrl) {
+      const chdbPath = parseChdbUrl(envUrl);
+      if (chdbPath !== undefined) {
+        return {
+          mode: "local",
+          path: chdbPath,
+          url: envUrl,
+          source: "env",
+          explicit: false,
+        };
+      }
+      return {
+        mode: "remote",
+        path: ":memory:",
+        url: envUrl,
+        source: "env",
+        explicit: false,
+      };
+    }
+  }
+
+  return {
+    mode: "none",
+    path: ":memory:",
+    source: "none",
+    explicit: false,
+  };
 }
 
-function fileSourceFromFlags(flags: ParsedFlags): {
+function fileSourceFromFlags(
+  flags: ParsedFlags,
+  options: { readonly allowLegacyFormat?: boolean } = {},
+): {
   readonly descriptor: SourceDescriptor;
   readonly defaultTable: string;
   readonly label: string;
+  readonly fileFormat?: string;
 } {
   const rawFile = strFlag(flags, "file");
   if (!rawFile) fail("E-TYPE", "--file requires a path.");
   const absPath = resolve(rawFile);
   const sqliteTable = strFlag(flags, "sqlite-table");
-  const format = strFlag(flags, "format");
+  const explicitFileFormat = strFlag(flags, "file-format");
+  const legacyFormat = options.allowLegacyFormat !== false ? strFlag(flags, "format") : undefined;
+  if (explicitFileFormat !== undefined && legacyFormat !== undefined) {
+    fail("E-TYPE", "Cannot combine --file-format and --format for the same input source.");
+  }
+  const format = explicitFileFormat ?? legacyFormat;
   const compression = strFlag(flags, "compression");
   const descriptor = sqliteTable
     ? sqliteExpr(absPath, sqliteTable)
@@ -1148,7 +1264,12 @@ function fileSourceFromFlags(flags: ParsedFlags): {
   const base = basename(absPath).replace(/(\.(gz|gzip|zst|zstd|bz2|xz|lz4|br))?(\.[^.]+)?$/i, "");
   const clean = (sqliteTable ?? base).replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "data";
   const defaultTable = /^[A-Za-z_]/.test(clean) ? clean : `t_${clean}`;
-  return { descriptor, defaultTable, label: sqliteTable ? `${basename(absPath)}:${sqliteTable}` : basename(absPath) };
+  return {
+    descriptor,
+    defaultTable,
+    label: sqliteTable ? `${basename(absPath)}:${sqliteTable}` : basename(absPath),
+    ...(format !== undefined ? { fileFormat: format } : {}),
+  };
 }
 
 function defaultTypesPath(outPath: string): string {
@@ -1184,7 +1305,12 @@ function remoteSourceFromFlags(flags: ParsedFlags): {
   }
   const [flagName, rawVal] = present[0]!;
   const target = rawVal!;
-  const format = strFlag(flags, "format");
+  const explicitFileFormat = strFlag(flags, "file-format");
+  const legacyFormat = strFlag(flags, "format");
+  if (explicitFileFormat !== undefined && legacyFormat !== undefined) {
+    fail("E-TYPE", "Cannot combine --file-format and --format for the same input source.");
+  }
+  const format = explicitFileFormat ?? legacyFormat;
   const compression = strFlag(flags, "compression");
   const namedCollection = strFlag(flags, "named-collection");
   const nosign = flags["nosign"] === true;
@@ -1506,7 +1632,7 @@ function buildStarterExampleTs(options: {
       `  .sortBy(desc("sales"))`,
       `  .limit(10);`,
       ``,
-      `if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {`,
+      `if (process.argv[1] && (process.platform === "win32" ? import.meta.url.toLowerCase() === pathToFileURL(resolve(process.argv[1])).href.toLowerCase() : import.meta.url === pathToFileURL(resolve(process.argv[1])).href)) {`,
       `  // Pure offline SQL preview (zero I/O):`,
       `  console.log(topTowns.sql().format());`,
       ``,
@@ -1536,7 +1662,7 @@ function buildStarterExampleTs(options: {
     `export const sampleRows = db[${JSON.stringify(dbProp)}][${JSON.stringify(tableProp)}]`,
     `  .limit(10);`,
     ``,
-    `if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {`,
+    `if (process.argv[1] && (process.platform === "win32" ? import.meta.url.toLowerCase() === pathToFileURL(resolve(process.argv[1])).href.toLowerCase() : import.meta.url === pathToFileURL(resolve(process.argv[1])).href)) {`,
     `  // Pure offline SQL preview (zero I/O):`,
     `  console.log(sampleRows.sql().format());`,
     ``,
@@ -1560,9 +1686,10 @@ async function pullServerSnapshot(options: {
   readonly multiFlags: MultiFlags;
   readonly url?: string;
   readonly local: boolean;
+  readonly chdbPath?: string;
   readonly auth?: Auth;
 }): Promise<{ readonly snapshot: CatalogSnapshot; readonly warnings: readonly string[] }> {
-  const { flags, multiFlags, url, local, auth } = options;
+  const { flags, multiFlags, url, local, chdbPath, auth } = options;
   const profile = flags["profile"] === true;
   let profileRows: number | undefined;
   if (flags["profile-rows"] !== undefined) {
@@ -1587,7 +1714,7 @@ async function pullServerSnapshot(options: {
       : undefined;
 
   const transport = local
-    ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+    ? createChdbTransport({ path: chdbPath ?? ":memory:" })
     : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
   try {
     const warnings: string[] = [];
@@ -1767,7 +1894,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf eval ./eval/queries.ts --require-causal --json",
   ].join("\n"),
   pull: [
-    "Usage: chdf pull (--url <url> | --local [--path <dir>] | --ddl <schema.sql> | --file <path> | --iceberg-rest <url> [--warehouse <w>] [--token <t> | --env <VAR>] [--namespace <ns>] [--prefix <p>] | --s3 <url> | --r2 <url|r2://...> | --gcs <url|gs://...> | --iceberg <url> | --delta-lake <url> | --source-url <url>) [--format <fmt>] [--compression <c>] [--sqlite-table <t>] [--named-collection <name> | --nosign] [--db <d1,d2>] [--table <pat1,pat2>] [--exclude <pat1,pat2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs] [--merge] [--watch [ms]] [--check] [--json]",
+    "Usage: chdf pull (--url <url> | --local [--path <dir>] | --ddl <schema.sql> | --file <path> | --iceberg-rest <url> [--warehouse <w>] [--token <t> | --env <VAR>] [--namespace <ns>] [--prefix <p>] | --s3 <url> | --r2 <url|r2://...> | --gcs <url|gs://...> | --iceberg <url> | --delta-lake <url> | --source-url <url>) [--file-format <fmt>] [--compression <c>] [--sqlite-table <t>] [--named-collection <name> | --nosign] [--db <d1,d2>] [--table <pat1,pat2>] [--exclude <pat1,pat2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs] [--merge] [--watch [ms]] [--check] [--json]",
     "",
     "Pull table schemas, domains, constraints, dictionaries, parameterized views, and optional",
     "bounded column observations into a `CatalogSnapshot` (`catalog.json`) and static `.d.ts`",
@@ -1830,7 +1957,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf doctor --local --json",
   ].join("\n"),
   info: [
-    "Usage: chdf info [--snapshot <catalog.json> | --url <url> | --local [--path <dir>] | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
+    "Usage: chdf info [--snapshot <catalog.json> | --url <url> | --local [--path <dir>] | --file <path> [--file-format <fmt>]] [--db <d1,d2>] [--table <db.table>] [--json]",
     "",
     "Inspect databases, tables, columns, inferred roles, and declared domains from a",
     "snapshot (auto-discovers ./catalog.json or CHDF_SNAPSHOT), live server, local chDB, or local data file.",
@@ -1840,7 +1967,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf info --snapshot ./catalog.json --table default.uk_price_paid --json",
   ].join("\n"),
   describe: [
-    "Usage: chdf describe (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
+    "Usage: chdf describe (--url <url> | --local [--path <dir>] | --file <path> [--file-format <fmt>]) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
     "",
     "Profile columns with bounded row sampling or a time window (nulls, distincts,",
     "min/max, and top observed values).",
@@ -1850,7 +1977,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf describe --file ./trades.parquet --json",
   ].join("\n"),
   head: [
-    "Usage: chdf head (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+    "Usage: chdf head (--url <url> | --local [--path <dir>] | --file <path> [--file-format <fmt>]) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
     "",
     "Preview sample rows from a ClickHouse table, local chDB, or local Parquet/CSV/JSON file.",
     "",
@@ -1859,11 +1986,12 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf head --url https://play.clickhouse.com --user play --table default.uk_price_paid --limit 5 --json",
   ].join("\n"),
   run: [
-    "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson | --arrow | --format arrow]",
+    "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path> [--file-format <fmt>]] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson | --arrow | --format <table|json|ndjson|csv|tsv|markdown|arrow>]",
     "",
     "Execute (or inspect with `--sql` / `--dry-run`) an exported `Frame`, `LocalFrame`,",
     "or `Table` from a TypeScript or JavaScript module. `--arrow` / `--format arrow` writes",
     "raw binary ArrowStream bytes directly to stdout with no banner or trailing newline.",
+    "Use `--file-format <fmt>` to override ClickHouse's input format for `--file`.",
     "",
     "Examples:",
     "  chdf run ./chdf.example.ts topTowns --sql",
@@ -1872,7 +2000,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf run ./queries.ts filtered --local --arrow > data.arrows",
   ].join("\n"),
   explain: [
-    "Usage: chdf explain <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
+    "Usage: chdf explain <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local [--path <dir>] | --file <path> [--file-format <fmt>]] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
     "",
     "Compile an exported `Frame` query and run ClickHouse `EXPLAIN PLAN` / `PIPELINE` /",
     "`AST` / `SYNTAX` / `ESTIMATE` against a live server or embedded chDB.",
@@ -1895,15 +2023,16 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf top --url http://127.0.0.1:8123 --chdf-only --by chdf --json",
   ].join("\n"),
   dev: [
-    "Usage: chdf dev [--port 8124] [--host 127.0.0.1] [--url <remote>] [--path <dir>] [--ddl <schema.sql>] [--seed <catalog.json|schema.sql>] [--queries <queries.ts>] [--snapshot <catalog.json>] [--mcp] [--no-watch] [--guard]",
+    "Usage: chdf dev [--port 8124] [--host 127.0.0.1] [--local [--path <dir>] | --url <remote>] [--ddl <schema.sql>] [--seed <catalog.json|schema.sql>] [--queries <queries.ts>] [--snapshot <catalog.json>] [--mcp] [--no-watch] [--guard]",
     "",
     "Run a local watch loop and localhost HTTP proxy backed by embedded `connectLocal()`",
-    "(when `--url` is omitted) or a remote ClickHouse server (`--url`). Applies DDL and",
-    "seed schemas, hot-reloads sealed `/q/*` endpoints, serves `/health` and `/__chdf/status`,",
+    "(with `--local`, `--path`, or when `--url` and `CHDF_URL` are omitted) or a remote",
+    "ClickHouse server (`--url` or `CHDF_URL`). Applies DDL and seed schemas when modified,",
+    "hot-reloads sealed `/q/*` endpoints, serves `/health` and `/__chdf/status`,",
     "optionally mounts `/mcp`, and checks MV latency guards with `--guard`.",
     "",
     "Examples:",
-    "  chdf dev --ddl ./schema.sql --queries ./queries.ts --guard",
+    "  chdf dev --local --ddl ./schema.sql --queries ./queries.ts --guard",
     "  chdf dev --url http://127.0.0.1:8123 --queries ./queries.ts --mcp --port 8124",
   ].join("\n"),
   audit: [
@@ -1928,28 +2057,29 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf guide --search \"rolling quantile\" --json",
   ].join("\n"),
   query: [
-    "Usage: chdf query <expr|module> [export] [--file <path> | --url <url> | --local [--path <dir>]] [--catalog <catalog.json> | --snapshot <catalog.json>] [--format <table|markdown|csv|json|sql>] [--param <k=v> ...] [--limit <n>] [--max-width <n>] [--now <iso>]",
+    "Usage: chdf query <expr|module> [export] [--file <path> [--file-format <fmt>] | --url <url> | --local [--path <dir>]] [--catalog <catalog.json> | --snapshot <catalog.json>] [--format <table|markdown|csv|tsv|json|ndjson|arrow|sql>] [--param <k=v> ...] [--limit <n>] [--max-width <n>] [--now <iso>]",
     "",
     "Evaluate a chdf JavaScript expression (or module export) against a local file,",
-    "catalog snapshot, embedded chDB, or ClickHouse server. Preloads `t`, `col`, `lit`,",
-    "`param`, `fromRows`, `fromCsv`, `toLocal`, `formatSql`, core builders, plus `db`,",
-    "`conn`, `table`, and `df` when connected or given `--file`.",
+    "catalog snapshot, embedded chDB, or ClickHouse server. Preloads `t`, `col`, `cols`,",
+    "`lit`, `param`, `geo`, `law`, `dictGet`, `subquery`, `externalTable`, `fromRows`,",
+    "`fromCsv`, `toLocal`, `formatSql`, core builders, plus `db`, `conn`, `table`, and `df`.",
     "",
     "Examples:",
     "  chdf query --file data.csv \"df.filter(col('price').gt(10))\" --format markdown",
+    "  chdf query --file trades.parquet \"df.limit(5)\" --format json",
     "  chdf query --catalog catalog.json \"db.chdf.runs.limit(5)\" --format sql",
     "  chdf query \"fromRows([{ a: 1 }, { a: 2 }])\" --format json",
   ].join("\n"),
   repl: [
-    "Usage: chdf repl [--file <path> | --url <url> | --local [--path <dir>]] [--catalog <catalog.json> | --snapshot <catalog.json>] [--db <d1,d2>]",
+    "Usage: chdf repl [--file <path> [--file-format <fmt>] | --url <url> | --local [--path <dir>]] [--catalog <catalog.json> | --snapshot <catalog.json>] [--db <d1,d2>]",
     "",
-    "Start an interactive chdf REPL preloaded with `t`, `col`, `lit`, `param`,",
-    "`fromRows`, `fromCsv`, `toLocal`, `formatSql`, core builders, and optional",
-    "catalog/connection/file bindings (`cat`, `db`, `conn`, `table`, `df`).",
+    "Start an interactive chdf REPL preloaded with `t`, `col`, `cols`, `lit`, `param`,",
+    "`geo`, `law`, `dictGet`, `subquery`, `externalTable`, `fromRows`, `fromCsv`, `toLocal`,",
+    "`formatSql`, core builders, and optional catalog/connection/file bindings (`cat`, `db`, `conn`, `table`, `df`).",
     "Supports `.help`, `.tables`, `.sql <expr>`, and `.exit`.",
   ].join("\n"),
   mcp: [
-    "Usage: chdf mcp [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--db <d1,d2>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
+    "Usage: chdf mcp [--url <url> | --local [--path <dir>] | --file <path> [--file-format <fmt>]] [--snapshot <catalog.json>] [--db <d1,d2>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
     "",
     "Start a guardrailed Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.",
     "Exposes catalog discovery, bounded column profiling, guide search, semantic model",
@@ -2049,10 +2179,10 @@ const USAGE = [
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
   "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
   "  head     (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
-  "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson | --arrow]",
-  "  query    <expr|module> [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--format <table|markdown|csv|json|sql>] [--param <k=v> ...] [--limit <n>] [--now <iso>]",
+  "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson | --arrow | --format <fmt>]",
+  "  query    <expr|module> [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--format <table|markdown|csv|tsv|json|ndjson|arrow|sql>] [--param <k=v> ...] [--limit <n>] [--now <iso>]",
   "  repl     [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--db <d1,d2>]",
-  "  dev      [--port 8124] [--host 127.0.0.1] [--url <remote>] [--ddl <schema.sql>] [--seed <file>] [--queries <queries.ts>] [--mcp] [--no-watch] [--guard]",
+  "  dev      [--port 8124] [--host 127.0.0.1] [--local [--path <dir>] | --url <remote>] [--ddl <schema.sql>] [--seed <file>] [--queries <queries.ts>] [--mcp] [--no-watch] [--guard]",
   "  explore  [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <tab>]",
   "  studio   [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>]",
   "  audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--json]",
@@ -2462,14 +2592,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
 
     if (cmd === "doctor") {
-      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
-      const local = isLocalTarget(flags, url);
-      if (!local && !url) fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL) or --local.");
+      const target = resolveConnectionTarget(flags);
+      if (target.mode === "none") fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL) or --local.");
       const asJson = flags["json"] === true;
       const auth = await authFromFlags(flags, io);
-      const transport = local
-        ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-        : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+      const transport =
+        target.mode === "local"
+          ? createChdbTransport({ path: target.path })
+          : createDirectTransport({ url: target.url!, ...(auth ? { auth } : {}) });
       try {
         const { capabilities } = await transport.probe();
         const report = buildDoctorReport(capabilities);
@@ -2484,10 +2614,13 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const explicitSnap = strFlag(flags, "snapshot");
       const fileFlag = strFlag(flags, "file");
       const explicitUrl = strFlag(flags, "url");
-      const hasExplicitLive = Boolean(explicitUrl || fileFlag || flags["local"] === true);
+      const hasExplicitLive = Boolean(explicitUrl !== undefined || fileFlag || flags["local"] === true || strFlag(flags, "path") !== undefined);
       const envSnap = !explicitSnap && !hasExplicitLive ? process.env["CHDF_SNAPSHOT"]?.trim() || undefined : undefined;
-      const url = explicitUrl ?? (!explicitSnap && !envSnap && !fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
-      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
+      const target = resolveConnectionTarget(flags, process.env, {
+        ignoreEnv: Boolean(explicitSnap || envSnap || fileFlag),
+      });
+      const local = target.mode === "local" || (Boolean(fileFlag) && target.mode === "none");
+      const url = target.mode === "remote" ? target.url : undefined;
       const autoSnapResolved =
         !explicitSnap && !envSnap && !url && !local && !fileFlag
           ? resolveCliSnapshot(flags, { allowEnv: false, allowAuto: true })
@@ -2523,7 +2656,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const auth = await authFromFlags(flags, io);
       const conn = local
-        ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) })
+        ? await connectLocal({ path: target.path, ...(databases?.length ? { databases } : {}) })
         : await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
       try {
         if (fileFlag) {
@@ -2552,9 +2685,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     if (cmd === "describe") {
       const fileFlag = strFlag(flags, "file");
-      const explicitUrl = strFlag(flags, "url");
-      const url = explicitUrl ?? (!fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
-      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
+      const target = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag) });
+      const local = target.mode === "local" || (Boolean(fileFlag) && target.mode === "none");
+      const url = target.mode === "remote" ? target.url : undefined;
       if (!local && !url && !fileFlag) fail("E-TYPE", "chdf describe requires --url <url> (or CHDF_URL), --local, or --file <path>.");
       const tableArg = strFlag(flags, "table") ?? positional[0];
       if (!fileFlag && !tableArg) fail("E-TYPE", "chdf describe requires --table <db.table> (or positional <db.table>).");
@@ -2577,7 +2710,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
       const databases = dbListFromFlags(multiFlags) ?? inferredDb ?? envDatabaseList();
       const defaultDb = databases?.[0];
-      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && flags["local"] !== true }) : undefined;
+      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !target.explicit }) : undefined;
       const loadedSnap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const snap =
         loadedSnap && (resolvedSnap!.source !== "auto" || (tableArg !== undefined && snapshotContainsTable(loadedSnap, tableArg, defaultDb)))
@@ -2585,9 +2718,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           : undefined;
       let conn;
       if (snap) {
-        conn = await openSnapshotConnection(snap, local, chdbPathFromFlags(flags, url), url, auth);
+        conn = await openSnapshotConnection(snap, local, target.path, url, auth);
       } else if (local) {
-        conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
+        conn = await connectLocal({ path: target.path, ...(databases?.length ? { databases } : {}) });
       } else {
         conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
       }
@@ -2662,8 +2795,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (flags["profile"] === true || flags["profile-rows"] !== undefined || flags["no-stats"] === true) {
           fail("E-TYPE", "chdf pull --ddl does not support --profile, --profile-rows, or --no-stats.");
         }
-        if (flags["format"] !== undefined || flags["compression"] !== undefined || flags["sqlite-table"] !== undefined || flags["named-collection"] !== undefined || flags["nosign"] === true) {
-          fail("E-TYPE", "chdf pull --ddl does not support --format, --compression, --sqlite-table, --named-collection, or --nosign.");
+        if (flags["file-format"] !== undefined || flags["format"] !== undefined || flags["compression"] !== undefined || flags["sqlite-table"] !== undefined || flags["named-collection"] !== undefined || flags["nosign"] === true) {
+          fail("E-TYPE", "chdf pull --ddl does not support --file-format, --format, --compression, --sqlite-table, --named-collection, or --nosign.");
         }
       }
       if (icebergRestFlag) {
@@ -2674,8 +2807,13 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           fail("E-TYPE", "chdf pull --iceberg-rest cannot combine --token and --env.");
         }
       }
-      const url = explicitUrl ?? (!fileFlag && !ddlFlag && !icebergRestFlag && !explicitLocal ? process.env["CHDF_URL"] : undefined);
-      const local = !ddlFlag && !icebergRestFlag && (isLocalTarget(flags, url) || (Boolean(fileFlag || remoteSource) && !url));
+      const target =
+        ddlFlag || icebergRestFlag
+          ? { mode: "none" as const, path: ":memory:", source: "none" as const, explicit: false }
+          : resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag || remoteSource) });
+      const url = target.mode === "remote" ? target.url : undefined;
+      const local = !ddlFlag && !icebergRestFlag && (target.mode === "local" || (Boolean(fileFlag || remoteSource) && target.mode === "none"));
+      const chdbPath = target.path;
       if (!ddlFlag && !icebergRestFlag && !local && !url && !fileFlag && !remoteSource) {
         fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL), --local, --ddl <schema.sql>, --file <path>, --iceberg-rest <url>, or a remote source flag (--s3, --r2, --gcs, --iceberg, --delta-lake, --source-url).");
       }
@@ -2948,7 +3086,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           if (tableValues.length > 1) {
             fail("E-TYPE", "chdf pull --file accepts a single --table name, not multiple tables.");
           }
-          const { descriptor, defaultTable } = fileSourceFromFlags(flags);
+          const { descriptor, defaultTable, fileFormat } = fileSourceFromFlags(flags);
           const dbName = dbList?.[0] ?? envDatabaseList()?.[0] ?? "local";
           const tableName = tableValues[0] ?? defaultTable;
 
@@ -2956,7 +3094,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             const snapshot = snapshotFromLocalFile(fileFlag, {
               database: dbName,
               table: tableName,
-              ...(strFlag(flags, "format") ? { format: strFlag(flags, "format")! } : {}),
+              ...(fileFormat ? { format: fileFormat } : {}),
               ...(strFlag(flags, "compression") ? { compression: strFlag(flags, "compression")! } : {}),
               pulledAt,
               ...(overlay ? { overlay } : {}),
@@ -2978,7 +3116,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           let conn: Connection | undefined;
           try {
             conn = local
-              ? await connectLocal({ path: chdbPathFromFlags(flags, url) })
+              ? await connectLocal({ path: chdbPath })
               : await connect({ url: url!, ...(auth ? { auth } : {}) });
             const rawSnapshot = await snapshotFromSource(conn, descriptor, {
               database: dbName,
@@ -3027,7 +3165,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           let conn: Connection | undefined;
           try {
             conn = local
-              ? await connectLocal({ path: chdbPathFromFlags(flags, url) })
+              ? await connectLocal({ path: chdbPath })
               : await connect({ url: url!, ...(auth ? { auth } : {}) });
             const rawSnapshot = await snapshotFromSource(conn, remoteSource.descriptor, {
               database: dbName,
@@ -3058,7 +3196,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
         const profile = flags["profile"] === true;
         const auth = await authFromFlags(flags, io);
-        const { snapshot, warnings } = await pullServerSnapshot({ flags, multiFlags, url, local, auth });
+        const { snapshot, warnings } = await pullServerSnapshot({ flags, multiFlags, url, local, chdbPath, auth });
         const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
         return finishPull(
           snapshot,
@@ -3189,19 +3327,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const staticDataFlag = strFlag(flags, "static-data");
       let staticData: Record<string, readonly Readonly<Record<string, unknown>>[] | Table | Uint8Array> | undefined;
+      const staticTarget = resolveConnectionTarget(flags, process.env, { ignoreEnv: true });
       if (staticDataFlag) {
         const parsedData = JSON.parse(readFileSync(resolve(staticDataFlag), "utf8")) as unknown;
         if (!parsedData || typeof parsedData !== "object" || Array.isArray(parsedData)) {
           fail("E-TYPE", `chdf seal --static-data expects ${JSON.stringify(staticDataFlag)} to be a JSON object keyed by query alias.`);
         }
         staticData = parsedData as Record<string, readonly Readonly<Record<string, unknown>>[]>;
-      } else if (targetList.includes("static") && (strFlag(flags, "url") || flags["local"] === true)) {
-        const explicitLocal = flags["local"] === true;
-        const url = strFlag(flags, "url");
+      } else if (targetList.includes("static") && staticTarget.mode !== "none") {
         const auth = await authFromFlags(flags, io);
-        const conn = explicitLocal
-          ? await connectLocal({ path: chdbPathFromFlags(flags, url) })
-          : await connect({ url: url!, ...(auth ? { auth } : {}) });
+        const conn =
+          staticTarget.mode === "local"
+            ? await connectLocal({ path: staticTarget.path })
+            : await connect({ url: staticTarget.url!, ...(auth ? { auth } : {}) });
         try {
           const cat = snapshot ? catalog(snapshot) : conn;
           staticData = {};
@@ -3502,9 +3640,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     if (cmd === "head") {
       const fileFlag = strFlag(flags, "file");
-      const explicitUrl = strFlag(flags, "url");
-      const url = explicitUrl ?? (!fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
-      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
+      const target = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag) });
+      const local = target.mode === "local" || (Boolean(fileFlag) && target.mode === "none");
+      const url = target.mode === "remote" ? target.url : undefined;
       if (!local && !url && !fileFlag) {
         fail("E-TYPE", "chdf head requires --url <url> (or CHDF_URL), --local, or --file <path>.");
       }
@@ -3519,7 +3657,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
       const databases = dbListFromFlags(multiFlags) ?? inferredDb ?? envDatabaseList();
       const defaultDb = databases?.[0];
-      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && flags["local"] !== true }) : undefined;
+      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !target.explicit }) : undefined;
       const loadedSnap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const snap =
         loadedSnap && (resolvedSnap!.source !== "auto" || (tableArg !== undefined && snapshotContainsTable(loadedSnap, tableArg, defaultDb)))
@@ -3527,9 +3665,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           : undefined;
       let conn;
       if (snap) {
-        conn = await openSnapshotConnection(snap, local, chdbPathFromFlags(flags, url), url, auth);
+        conn = await openSnapshotConnection(snap, local, target.path, url, auth);
       } else if (local) {
-        conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
+        conn = await connectLocal({ path: target.path, ...(databases?.length ? { databases } : {}) });
       } else {
         conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
       }
@@ -3563,28 +3701,41 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const limit = parseNonNegIntFlag(flags, "limit", 20, "run");
       const fileFlag = strFlag(flags, "file");
       const rawFormatFlag = strFlag(flags, "format")?.toLowerCase();
-      const formatIsArrowOutput =
-        (rawFormatFlag === "arrow" || rawFormatFlag === "arrowstream") &&
-        (!fileFlag || !/\.(arrow|ipc|feather|arrows)$/i.test(fileFlag));
-      const isArrowOutput = flags["arrow"] === true || formatIsArrowOutput;
-      if (isArrowOutput && (flags["json"] === true || flags["csv"] === true || flags["ndjson"] === true)) {
-        fail("E-TYPE", "Cannot combine --arrow/--format arrow with --json, --csv, or --ndjson.");
+      const normalizedRunFormat = rawFormatFlag === "arrowstream" ? "arrow" : rawFormatFlag;
+      if (
+        normalizedRunFormat !== undefined &&
+        normalizedRunFormat !== "table" &&
+        normalizedRunFormat !== "json" &&
+        normalizedRunFormat !== "ndjson" &&
+        normalizedRunFormat !== "csv" &&
+        normalizedRunFormat !== "tsv" &&
+        normalizedRunFormat !== "markdown" &&
+        normalizedRunFormat !== "arrow"
+      ) {
+        fail("E-TYPE", `chdf run --format must be "table", "json", "ndjson", "csv", "tsv", "markdown", or "arrow", got ${JSON.stringify(rawFormatFlag)}.`);
       }
-      const isStructuredOutput = flags["json"] === true || flags["csv"] === true || flags["ndjson"] === true || isArrowOutput;
+      const boolFormat =
+        flags["arrow"] === true ? "arrow"
+          : flags["json"] === true ? "json"
+            : flags["csv"] === true ? "csv"
+              : flags["ndjson"] === true ? "ndjson"
+                : undefined;
+      if (boolFormat && normalizedRunFormat && boolFormat !== normalizedRunFormat) {
+        fail("E-TYPE", `Cannot combine --${boolFormat} with --format ${rawFormatFlag}.`);
+      }
+      const runOutFmt = boolFormat ?? normalizedRunFormat ?? "table";
+      const isArrowOutput = runOutFmt === "arrow";
+      const isStructuredOutput = runOutFmt !== "table" && runOutFmt !== "markdown";
       const applyLimit = hasExplicitLimit || !isStructuredOutput;
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "run"));
       const nowFlag = strFlag(flags, "now");
       const dryRun = flags["sql"] === true || flags["dry-run"] === true;
       const emitRunOutput = (table: Table): void => {
         if (isArrowOutput) {
-          const codec = getArrowCodec();
-          if (!codec) fail("E-CAPABILITY", "ArrowStream encoding requires @chdf/chdf/arrow to be registered.");
-          const bytes = codec.encode(table);
-          if (io.stdoutBytes) io.stdoutBytes(bytes);
-          else process.stdout.write(bytes);
+          writeArrowOutput(table, io);
           return;
         }
-        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        io.stdout(formatTableOutput(table, flags, maxColWidth, runOutFmt));
       };
       const mod = await importUserModule(entryPath);
 
@@ -3630,33 +3781,33 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         return 0;
       }
 
-      const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] && !fileFlag ? process.env["CHDF_URL"] : undefined;
-      const url = explicitUrl ?? envUrl;
-      const explicitLocal = isLocalTarget(flags, explicitUrl) || (Boolean(fileFlag) && !explicitUrl);
+      const connTarget = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag) });
+      const url = connTarget.mode === "remote" ? connTarget.url : undefined;
+      const explicitLocal = (connTarget.mode === "local" && connTarget.explicit) || (Boolean(fileFlag) && connTarget.mode !== "remote");
+      const explicitRemote = connTarget.mode === "remote" && connTarget.explicit;
+      const useLocal = connTarget.mode === "local" || (Boolean(fileFlag) && connTarget.mode === "none");
       const explicitOrEnvSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: false }) : undefined;
       const autoSnap =
-        !fileFlag && !explicitOrEnvSnap && !explicitUrl && !explicitLocal
+        !fileFlag && !explicitOrEnvSnap && !explicitRemote && !explicitLocal
           ? resolveCliSnapshot(flags, { allowEnv: false, allowAuto: true })
           : undefined;
       const connSnap = explicitOrEnvSnap ? loadCliSnapshot(explicitOrEnvSnap) : undefined;
-      const factorySnap = connSnap ?? (autoSnap && (dryRun || !url) ? loadCliSnapshot(autoSnap) : undefined);
+      const factorySnap = connSnap ?? (autoSnap && (dryRun || (!url && !useLocal)) ? loadCliSnapshot(autoSnap) : undefined);
       const auth = await authFromFlags(flags, io);
       const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const nowClock = nowFlag ? { now: () => nowFlag } : {};
 
       const openConn = async () => {
-        const useLocal = explicitLocal || isLocalTarget(flags, url);
         if (!useLocal && !url) {
           fail("E-OFFLINE", `Export ${JSON.stringify(chosenName ?? "query")} is offline and needs a ClickHouse connection.`, {
             suggestion: "Pass --url <url> (or set CHDF_URL), --local, or --file <path> to execute against embedded chdb.",
           });
         }
         if (connSnap) {
-          return openSnapshotConnection(connSnap, useLocal, chdbPathFromFlags(flags, url), url, auth, nowClock);
+          return openSnapshotConnection(connSnap, useLocal, connTarget.path, url, auth, nowClock);
         }
         return useLocal
-          ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}), ...nowClock } as never)
+          ? connectLocal({ path: connTarget.path, ...(databases?.length ? { databases } : {}), ...nowClock } as never)
           : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) }, undefined, nowClock);
       };
 
@@ -3666,10 +3817,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (typeof frameObj === "function") {
           if (fileFlag) {
             conn = await openConn();
-            const { descriptor } = fileSourceFromFlags(flags);
+            const { descriptor } = fileSourceFromFlags(flags, { allowLegacyFormat: false });
             const fileFrame = await openSource(conn, descriptor);
             frameObj = await (frameObj as (f: unknown, c: unknown) => unknown)(fileFrame, conn);
-          } else if (factorySnap && !explicitUrl && !explicitLocal) {
+          } else if (factorySnap && !explicitRemote && !explicitLocal) {
             frameObj = await (frameObj as (c: Catalog) => unknown)(catalog(factorySnap) as Catalog);
           } else {
             conn = await openConn();
@@ -3707,7 +3858,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
         if (dryRun) {
           const compiled = runnable.sql(nowFlag ? { now: nowFlag } : {});
-          if (flags["json"] === true) {
+          if (runOutFmt === "json") {
             io.stdout(
               JSON.stringify(
                 {
@@ -3746,7 +3897,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           applyLimit ? targetFrame.head(limit) : targetFrame.collect();
 
         let table: Table;
-        if (conn || explicitUrl || explicitLocal) {
+        if (conn || explicitRemote || explicitLocal) {
           if (!conn) conn = await openConn();
           const attached = attachRunnable(conn);
           table = await runRows(attached);
@@ -3825,33 +3976,33 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
       }
 
-      const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] && !fileFlag ? process.env["CHDF_URL"] : undefined;
-      const url = explicitUrl ?? envUrl;
-      const explicitLocal = isLocalTarget(flags, explicitUrl) || (Boolean(fileFlag) && !explicitUrl);
+      const connTarget = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag) });
+      const url = connTarget.mode === "remote" ? connTarget.url : undefined;
+      const explicitLocal = (connTarget.mode === "local" && connTarget.explicit) || (Boolean(fileFlag) && connTarget.mode !== "remote");
+      const explicitRemote = connTarget.mode === "remote" && connTarget.explicit;
+      const useLocal = connTarget.mode === "local" || (Boolean(fileFlag) && connTarget.mode === "none");
       const explicitOrEnvSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: false }) : undefined;
       const autoSnap =
-        !fileFlag && !explicitOrEnvSnap && !explicitUrl && !explicitLocal
+        !fileFlag && !explicitOrEnvSnap && !explicitRemote && !explicitLocal
           ? resolveCliSnapshot(flags, { allowEnv: false, allowAuto: true })
           : undefined;
       const connSnap = explicitOrEnvSnap ? loadCliSnapshot(explicitOrEnvSnap) : undefined;
-      const factorySnap = connSnap ?? (autoSnap && (mode === "pipeline" || mode === "ast" || mode === "syntax" || !url) ? loadCliSnapshot(autoSnap) : undefined);
+      const factorySnap = connSnap ?? (autoSnap && (mode === "pipeline" || mode === "ast" || mode === "syntax" || (!url && !useLocal)) ? loadCliSnapshot(autoSnap) : undefined);
       const auth = await authFromFlags(flags, io);
       const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const nowClock = nowFlag ? { now: () => nowFlag } : {};
 
       const openConn = async () => {
-        const useLocal = explicitLocal || isLocalTarget(flags, url);
         if (!useLocal && !url) {
           fail("E-OFFLINE", `chdf explain needs a ClickHouse connection to run EXPLAIN.`, {
             suggestion: "Pass --url <url> (or set CHDF_URL), --local, or --file <path> to explain against embedded chdb.",
           });
         }
         if (connSnap) {
-          return openSnapshotConnection(connSnap, useLocal, chdbPathFromFlags(flags, url), url, auth, nowClock);
+          return openSnapshotConnection(connSnap, useLocal, connTarget.path, url, auth, nowClock);
         }
         return useLocal
-          ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}), ...nowClock } as never)
+          ? connectLocal({ path: connTarget.path, ...(databases?.length ? { databases } : {}), ...nowClock } as never)
           : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) }, undefined, nowClock);
       };
 
@@ -3864,7 +4015,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             const { descriptor } = fileSourceFromFlags(flags);
             const fileFrame = await openSource(conn, descriptor);
             frameObj = await (frameObj as (f: unknown, c: unknown) => unknown)(fileFrame, conn);
-          } else if (factorySnap && !explicitUrl && !explicitLocal) {
+          } else if (factorySnap && !explicitRemote && !explicitLocal) {
             frameObj = await (frameObj as (c: Catalog) => unknown)(catalog(factorySnap) as Catalog);
           } else {
             conn = await openConn();
@@ -3904,20 +4055,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (mode === "pipeline" || mode === "ast" || mode === "syntax") {
           const existingTransport =
             (conn ? connectionTransport(conn) : undefined) ??
-            (!explicitUrl && !explicitLocal ? frameTransport(explainable) : undefined);
+            (!explicitRemote && !explicitLocal ? frameTransport(explainable) : undefined);
           let ownedTransport: Transport | undefined;
           let transport: Transport;
           if (existingTransport) {
             transport = existingTransport;
           } else {
-            const useLocal = explicitLocal || isLocalTarget(flags, url);
             if (!useLocal && !url) {
               fail("E-OFFLINE", `chdf explain --mode ${mode} needs a ClickHouse connection.`, {
                 suggestion: "Pass --url <url> (or set CHDF_URL), --local, or --file <path>.",
               });
             }
             ownedTransport = useLocal
-              ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+              ? createChdbTransport({ path: connTarget.path })
               : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
             transport = ownedTransport;
           }
@@ -3955,7 +4105,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         };
 
         const runExplainTarget = async <R>(fn: (f: typeof explainable) => Promise<R>): Promise<R> => {
-          if (conn || explicitUrl || explicitLocal) {
+          if (conn || explicitRemote || explicitLocal) {
             if (!conn) conn = await openConn();
             return fn(attachExplainable(conn));
           }
@@ -4020,9 +4170,6 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           suggestion: `Run "chdf top --help" to see supported options.`,
         });
       }
-      const url = strFlag(flags, "url") ?? (!flags["local"] ? process.env["CHDF_URL"] : undefined);
-      const local = isLocalTarget(flags, url);
-      if (!local && !url) fail("E-TYPE", "chdf top requires --url <url> (or CHDF_URL) or --local.");
       const windowVal = strFlag(flags, "window") ?? "1h";
       const limit = parseNonNegIntFlag(flags, "limit", 20, "top");
       if (limit < 1) fail("E-TYPE", "chdf top --limit must be a positive integer.");
@@ -4032,6 +4179,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const chdfOnly = flags["chdf-only"] === true;
       const sealedMode = flags["sealed"] === true;
+      if (sealedMode && (flags["by"] !== undefined || flags["chdf-only"] !== undefined)) {
+        fail(
+          "E-TYPE",
+          "chdf top --sealed cannot be combined with --by or --chdf-only (sealed mode always filters to sealed chdf traffic grouped by (queryId, hash)).",
+          { suggestion: "Omit --by and --chdf-only when using --sealed, or omit --sealed to group system.query_log by hash, chdf, or user." },
+        );
+      }
+      const target = resolveConnectionTarget(flags);
+      if (target.mode === "none") fail("E-TYPE", "chdf top requires --url <url> (or CHDF_URL) or --local.");
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "top"));
       const explicitTable = strFlag(flags, "table");
       const tableArg = explicitTable ?? "system.query_log";
@@ -4041,9 +4197,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ? undefined
           : "system";
       const auth = await authFromFlags(flags, io);
-      const conn = local
-        ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(targetDb ? { databases: [targetDb] } : {}) })
-        : await connect({ url: url!, ...(auth ? { auth } : {}), ...(targetDb ? { databases: [targetDb] } : {}) });
+      const conn =
+        target.mode === "local"
+          ? await connectLocal({ path: target.path, ...(targetDb ? { databases: [targetDb] } : {}) })
+          : await connect({ url: target.url!, ...(auth ? { auth } : {}), ...(targetDb ? { databases: [targetDb] } : {}) });
       try {
         if (sealedMode) {
           const stats = await sealedQueryStats(conn, {
@@ -4111,9 +4268,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           suggestion: `Run "chdf audit --help" to see supported options.`,
         });
       }
-      const url = strFlag(flags, "url") ?? (!flags["local"] ? process.env["CHDF_URL"] : undefined);
-      const local = isLocalTarget(flags, url);
-      if (!local && !url) fail("E-TYPE", "chdf audit requires --url <url> (or CHDF_URL) or --local.");
+      const target = resolveConnectionTarget(flags);
+      if (target.mode === "none") fail("E-TYPE", "chdf audit requires --url <url> (or CHDF_URL) or --local.");
       const database = strFlag(flags, "database") ?? strFlag(flags, "db") ?? envDatabaseList()?.[0];
       const warnParts = parseNonNegIntFlag(flags, "warn-parts", 300, "audit");
       if (warnParts < 1) fail("E-TYPE", "chdf audit --warn-parts must be a positive integer.");
@@ -4130,9 +4286,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         limit,
       });
       const auth = await authFromFlags(flags, io);
-      const conn = local
-        ? await connectLocal({ path: chdbPathFromFlags(flags, url), databases: ["system"] })
-        : await connect({ url: url!, ...(auth ? { auth } : {}), databases: ["system"] });
+      const conn =
+        target.mode === "local"
+          ? await connectLocal({ path: target.path, databases: ["system"] })
+          : await connect({ url: target.url!, ...(auth ? { auth } : {}), databases: ["system"] });
       try {
         const systemDb = (conn.db as unknown as Record<string, Record<string, unknown>>)["system"] ?? {};
         const partsHandle = systemDb["parts"];
@@ -4208,15 +4365,47 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     if (cmd === "query" || cmd === "repl") {
       const fileFlag = strFlag(flags, "file");
-      const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] && !fileFlag ? process.env["CHDF_URL"] : undefined;
-      const url = explicitUrl ?? envUrl;
-      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
+      const nowFlag = cmd === "query" ? strFlag(flags, "now") : undefined;
+      const nowClock = nowFlag ? { now: () => nowFlag } : {};
+
+      // Validate query output format upfront so `--format sql` with `--catalog` can stay offline
+      // and invalid `--format` fails before opening connections.
+      let outFmt = "table";
+      if (cmd === "query") {
+        const rawFmt = strFlag(flags, "format")?.toLowerCase();
+        const normalizedFmt = rawFmt === "arrowstream" ? "arrow" : rawFmt;
+        if (
+          normalizedFmt !== undefined &&
+          normalizedFmt !== "table" &&
+          normalizedFmt !== "markdown" &&
+          normalizedFmt !== "csv" &&
+          normalizedFmt !== "tsv" &&
+          normalizedFmt !== "json" &&
+          normalizedFmt !== "ndjson" &&
+          normalizedFmt !== "arrow" &&
+          normalizedFmt !== "sql"
+        ) {
+          fail("E-TYPE", `chdf query --format must be "table", "markdown", "csv", "tsv", "json", "ndjson", "arrow", or "sql", got ${JSON.stringify(rawFmt)}.`);
+        }
+        const boolFmt =
+          flags["sql"] === true ? "sql"
+            : flags["arrow"] === true ? "arrow"
+              : flags["json"] === true ? "json"
+                : flags["csv"] === true ? "csv"
+                  : flags["ndjson"] === true ? "ndjson"
+                    : undefined;
+        if (boolFmt && normalizedFmt && boolFmt !== normalizedFmt) {
+          fail("E-TYPE", `Cannot combine --${boolFmt} with --format ${rawFmt}.`);
+        }
+        outFmt = boolFmt ?? normalizedFmt ?? "table";
+      }
+
+      const target = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag) });
       const catalogFlag = strFlag(flags, "catalog") ?? strFlag(flags, "snapshot");
       const resolvedSnap = catalogFlag
         ? { path: catalogFlag, source: "flag" as const }
         : !fileFlag
-          ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && !explicitLocal })
+          ? resolveCliSnapshot(flags, { allowAuto: target.mode === "none" })
           : undefined;
       const snap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
@@ -4232,8 +4421,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         const bindings: Record<string, unknown> = {
           t,
           col,
+          cols,
           lit,
           param,
+          geo,
+          law,
+          dictGet,
+          subquery,
+          externalTable,
           fromRows,
           fromCsv,
           fromTsv,
@@ -4242,6 +4437,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           fromArrow,
           toLocal,
           toCsv,
+          toTsv,
           toJson,
           toNdjson,
           formatSql,
@@ -4330,29 +4526,65 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         return await runInContext(wrapped, ctx, { filename: "chdf-repl" });
       };
 
+      const openTargetConn = async (): Promise<Connection> => {
+        if (snap) {
+          return openSnapshotConnection(snap, target.mode === "local", target.path, target.url, auth, nowClock);
+        }
+        if (target.mode === "local") {
+          return (await connectLocal({
+            path: target.path,
+            ...(databases?.length ? { databases } : {}),
+            ...nowClock,
+          } as never)) as unknown as Connection;
+        }
+        return connect(
+          { url: target.url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) },
+          undefined,
+          nowClock,
+        );
+      };
+
       try {
         if (fileFlag) {
+          const inputFileFormat = strFlag(flags, "file-format") ?? (cmd === "repl" ? strFlag(flags, "format") : undefined);
           const detected = detectFileFormat(resolve(fileFlag));
+          const effectiveFmt = inputFileFormat ?? detected.format;
           const comp = strFlag(flags, "compression")?.toLowerCase() ?? detected.compression;
-          const isParquet = detected.format === "Parquet" || detected.format === "ParquetMetadata" || /\.(parquet|pqt)$/i.test(fileFlag);
-          if (explicitUrl || explicitLocal || isParquet || (comp && comp !== "none")) {
-            conn = explicitLocal || (!explicitUrl && !url)
-              ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) })
-              : await connect({ url: (explicitUrl ?? url)!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
-            const { descriptor } = fileSourceFromFlags(flags);
+          const isParquet = effectiveFmt === "Parquet" || effectiveFmt === "ParquetMetadata" || /\.(parquet|pqt)$/i.test(fileFlag);
+          const isPureTsFormat =
+            !effectiveFmt ||
+            effectiveFmt === "Arrow" ||
+            effectiveFmt === "ArrowStream" ||
+            effectiveFmt === "CSV" ||
+            effectiveFmt === "CSVWithNames" ||
+            effectiveFmt === "TabSeparated" ||
+            effectiveFmt === "TabSeparatedWithNames" ||
+            effectiveFmt === "JSONEachRow" ||
+            effectiveFmt === "NDJSON";
+          const needsEngine =
+            target.mode === "remote" ||
+            target.explicit ||
+            isParquet ||
+            !isPureTsFormat ||
+            (cmd === "query" && outFmt === "sql") ||
+            Boolean(comp && comp !== "none") ||
+            Boolean(strFlag(flags, "sqlite-table"));
+          if (needsEngine) {
+            conn =
+              target.mode === "remote"
+                ? await connect({ url: target.url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) }, undefined, nowClock)
+                : ((await connectLocal({ path: target.path, ...(databases?.length ? { databases } : {}), ...nowClock } as never)) as unknown as Connection);
+            const { descriptor } = fileSourceFromFlags(flags, { allowLegacyFormat: cmd === "repl" });
             loadedFrame = await openSource(conn, descriptor);
           } else {
-            loadedTable = loadLocalFileTable(fileFlag, { compression: strFlag(flags, "compression") }).table;
+            loadedTable = loadLocalFileTable(fileFlag, {
+              ...(inputFileFormat ? { format: inputFileFormat } : {}),
+              ...(strFlag(flags, "compression") ? { compression: strFlag(flags, "compression")! } : {}),
+            }).table;
             loadedFrame = toLocal(loadedTable);
           }
-        } else if (explicitUrl || explicitLocal) {
-          if (snap) {
-            conn = await openSnapshotConnection(snap, explicitLocal, chdbPathFromFlags(flags, url), url, auth);
-          } else if (explicitLocal) {
-            conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
-          } else {
-            conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
-          }
+        } else if (target.mode !== "none" && !(cmd === "query" && outFmt === "sql" && !target.explicit && snap)) {
+          conn = await openTargetConn();
         } else if (snap) {
           cat = catalog(snap) as Catalog;
         }
@@ -4395,7 +4627,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                 }
                 if (trimmed === ".help") {
                   writeOut([
-                    "Preloaded: t, col, lit, param, fromRows, fromCsv, toLocal, formatSql, count, asc, desc, when, coalesce, tableRef, catalog",
+                    "Preloaded: t, col, lit, param, cols, geo, law, dictGet, subquery, externalTable, fromRows, fromCsv, toLocal, formatSql, count, asc, desc, when, coalesce, tableRef, catalog",
                     ...(conn || cat ? ["Catalog/connection: cat, db" + (conn ? ", conn" : "")] : []),
                     ...(loadedFrame ? ["File bindings: table, df"] : []),
                     "Dot commands: .help, .tables, .sql <expr>, .exit",
@@ -4453,21 +4685,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
 
         // ---- chdf query ----
-        const rawFmt = strFlag(flags, "format")?.toLowerCase();
-        const outFmt =
-          flags["sql"] === true ? "sql"
-            : flags["json"] === true ? "json"
-              : flags["csv"] === true ? "csv"
-                : flags["ndjson"] === true ? "ndjson"
-                  : rawFmt ?? "table";
-        if (outFmt !== "table" && outFmt !== "markdown" && outFmt !== "csv" && outFmt !== "json" && outFmt !== "ndjson" && outFmt !== "sql") {
-          fail("E-TYPE", `chdf query --format must be "table", "markdown", "csv", "json", or "sql", got ${JSON.stringify(rawFmt)}.`);
-        }
         const hasExplicitLimit = flags["limit"] !== undefined;
         const limit = parseNonNegIntFlag(flags, "limit", 20, "query");
         const applyLimit = hasExplicitLimit || outFmt === "table" || outFmt === "markdown";
         const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "query"));
-        const nowFlag = strFlag(flags, "now");
+
+        const emitQueryTable = (table: Table): void => {
+          if (outFmt === "arrow") {
+            writeArrowOutput(table, io);
+            return;
+          }
+          io.stdout(formatTableOutput(table, flags, maxColWidth, outFmt));
+        };
 
         let firstArg = positional[0];
         if (!firstArg || firstArg === "-") {
@@ -4505,40 +4734,59 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             head(n?: number): Promise<Table>;
             collect(): Promise<Table>;
           };
-          if (params.length) {
-            const bound = parseParamEntries(params, f.sql(nowFlag ? { now: nowFlag } : {}).unbound);
-            f = f.bind(bound) as typeof f;
+          const boundParams = params.length
+            ? parseParamEntries(params, f.sql(nowFlag ? { now: nowFlag } : {}).unbound)
+            : undefined;
+          if (boundParams) {
+            f = f.bind(boundParams) as typeof f;
           }
           if (outFmt === "sql") {
             const compiled = f.sql(nowFlag ? { now: nowFlag } : {});
             io.stdout(formatSql(compiled.sql, { params: compiled.params }));
             return 0;
           }
-          let activeFrame = f;
+
+          const applyNowFreeze = (frameVal: typeof f): typeof f => {
+            if (!nowFlag || !(frameVal instanceof Fr)) return frameVal;
+            const nowNs = BigInt(canonical(nowFlag, t.DateTime64(9, "UTC").rt, "chdf query --now") as string);
+            const frozen = freezeRelativeTime(frameVal.node, snapNowNs(nowNs, frameVal));
+            return frozen !== frameVal.node ? (frameFromNode(frozen, frameVal) as unknown as typeof f) : frameVal;
+          };
+
+          const attachQueryFrame = (activeConn: Connection, frameVal: typeof f): typeof f => {
+            if (frameVal instanceof Fr) {
+              return applyNowFreeze(activeConn.attach(frameVal as never) as unknown as typeof f);
+            }
+            const compiledBefore = frameVal.sql(nowFlag ? { now: nowFlag } : {});
+            let rebuilt = (activeConn as unknown as { frame(plan: unknown): typeof f }).frame(
+              (frameVal as unknown as { toIR(): unknown }).toIR(),
+            );
+            const toBind: Record<string, unknown> = {};
+            for (const p of compiledBefore.params) {
+              if (!p.name.startsWith("_chdf_set_")) toBind[p.name] = p.value;
+            }
+            if (boundParams) Object.assign(toBind, boundParams);
+            if (Object.keys(toBind).length > 0) {
+              rebuilt = rebuilt.bind(toBind) as typeof f;
+            }
+            return applyNowFreeze(rebuilt);
+          };
+
+          let activeFrame = applyNowFreeze(f);
+          if (activeFrame instanceof Fr && !execOf(activeFrame) && (conn || target.mode !== "none")) {
+            if (!conn) conn = await openTargetConn();
+            activeFrame = attachQueryFrame(conn, activeFrame);
+          }
           try {
             const table = applyLimit ? await activeFrame.head(limit) : await activeFrame.collect();
-            io.stdout(
-              outFmt === "markdown" ? table.toMarkdown()
-                : outFmt === "csv" ? toCsv(table)
-                  : outFmt === "json" ? toJson(table, { pretty: true })
-                    : outFmt === "ndjson" ? toNdjson(table)
-                      : formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth }),
-            );
+            emitQueryTable(table);
             return 0;
           } catch (err) {
-            if (err instanceof ChdfError && err.code === "E-OFFLINE" && url) {
-              conn = snap
-                ? await openSnapshotConnection(snap, explicitLocal, chdbPathFromFlags(flags, url), url, auth)
-                : await connect({ url, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
-              activeFrame = (activeFrame instanceof Fr ? conn.attach(activeFrame as never) : conn.frame((activeFrame as unknown as { toIR(): unknown }).toIR() as never)) as unknown as typeof f;
+            if (err instanceof ChdfError && (err.code === "E-OFFLINE" || err.code === "E-DETACHED") && (conn || target.mode !== "none")) {
+              if (!conn) conn = await openTargetConn();
+              activeFrame = attachQueryFrame(conn, activeFrame);
               const table = applyLimit ? await activeFrame.head(limit) : await activeFrame.collect();
-              io.stdout(
-                outFmt === "markdown" ? table.toMarkdown()
-                  : outFmt === "csv" ? toCsv(table)
-                    : outFmt === "json" ? toJson(table, { pretty: true })
-                      : outFmt === "ndjson" ? toNdjson(table)
-                        : formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth }),
-              );
+              emitQueryTable(table);
               return 0;
             }
             throw err;
@@ -4546,28 +4794,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
 
         if (isLocalFrameLike(result)) {
-          if (outFmt === "sql") fail("E-TYPE", "LocalFrame does not compile SQL; pass a ClickHouse Frame or choose --format table|markdown|csv|json.");
+          if (outFmt === "sql") fail("E-TYPE", "LocalFrame does not compile SQL; pass a ClickHouse Frame or choose --format table|markdown|csv|tsv|json|ndjson|arrow.");
           const table = applyLimit ? result.head(limit) : result.collect();
-          io.stdout(
-            outFmt === "markdown" ? table.toMarkdown()
-              : outFmt === "csv" ? toCsv(table)
-                : outFmt === "json" ? toJson(table, { pretty: true })
-                  : outFmt === "ndjson" ? toNdjson(table)
-                    : formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth }),
-          );
+          emitQueryTable(table);
           return 0;
         }
 
         if (isTableLike(result)) {
-          if (outFmt === "sql") fail("E-TYPE", "Table does not compile SQL; pass a ClickHouse Frame or choose --format table|markdown|csv|json.");
+          if (outFmt === "sql") fail("E-TYPE", "Table does not compile SQL; pass a ClickHouse Frame or choose --format table|markdown|csv|tsv|json|ndjson|arrow.");
           const table = applyLimit && result.numRows > limit ? toLocal(result).head(limit) : result;
-          io.stdout(
-            outFmt === "markdown" ? table.toMarkdown()
-              : outFmt === "csv" ? toCsv(table)
-                : outFmt === "json" ? toJson(table, { pretty: true })
-                  : outFmt === "ndjson" ? toNdjson(table)
-                    : formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth }),
-          );
+          emitQueryTable(table);
           return 0;
         }
 
@@ -4585,11 +4821,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     if (cmd === "mcp") {
       const fileFlag = strFlag(flags, "file");
-      const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] && !fileFlag ? process.env["CHDF_URL"] : undefined;
-      const url = explicitUrl ?? envUrl;
-      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
-      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && !explicitLocal }) : undefined;
+      const target = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(fileFlag) });
+      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: target.mode === "none" }) : undefined;
       const snap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const auth = await authFromFlags(flags, io);
@@ -4641,25 +4874,36 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       let conn: Connection | undefined;
       let cat: Catalog | undefined;
+      let createdFileView: { readonly db: string; readonly table: string } | undefined;
       try {
         if (fileFlag) {
-          const { descriptor, label } = fileSourceFromFlags(flags);
-          const isRemoteOrLocalTarget = explicitUrl || explicitLocal;
-          conn = isRemoteOrLocalTarget && explicitUrl && !explicitLocal
-            ? await connect({ url: explicitUrl, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) })
-            : await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
-          const frame = await openSource(conn, descriptor);
-          if (!snap) {
-            io.stderr(`Note: loaded file source ${label}; use --snapshot or a ClickHouse table for full catalog discovery.`);
-            void frame;
+          if (target.mode === "remote") {
+            fail("E-CAPABILITY", "chdf mcp --file requires embedded chDB (--local or omit --url); remote servers cannot register local files as views.");
           }
-        } else if (explicitUrl || explicitLocal) {
+          const { descriptor, defaultTable } = fileSourceFromFlags(flags);
+          const targetDb = ident(databases?.[0] ?? "default");
+          const safeTable = ident(defaultTable);
+          const localConn = await connectLocal({
+            path: target.path,
+            database: targetDb,
+            databases: databases?.length ? databases : [targetDb],
+          });
+          conn = localConn as unknown as Connection;
+          // Validate the file is readable before registering it as a view.
+          await openSource(conn, descriptor);
+          if (targetDb !== "default") {
+            await localConn.exec(`CREATE DATABASE IF NOT EXISTS ${quote(targetDb)}`);
+          }
+          await localConn.exec(`CREATE OR REPLACE VIEW ${quote(targetDb)}.${quote(safeTable)} AS SELECT * FROM ${descriptor.sql}`);
+          createdFileView = { db: targetDb, table: safeTable };
+          await localConn.refresh();
+        } else if (target.mode !== "none") {
           if (snap) {
-            conn = await openSnapshotConnection(snap, explicitLocal, chdbPathFromFlags(flags, url), url, auth);
-          } else if (explicitLocal) {
-            conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
+            conn = await openSnapshotConnection(snap, target.mode === "local", target.path, target.url, auth);
+          } else if (target.mode === "local") {
+            conn = (await connectLocal({ path: target.path, ...(databases?.length ? { databases } : {}) })) as unknown as Connection;
           } else {
-            conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+            conn = await connect({ url: target.url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
           }
         } else if (snap) {
           cat = catalog(snap) as Catalog;
@@ -4674,13 +4918,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ...(maxScanRows !== undefined ? { maxScanRows } : {}),
           ...(maxScanBytes !== undefined ? { maxScanBytes } : {}),
           ...(maxRows !== undefined ? { maxRows } : {}),
-          ...(url ? { sealedUrl: url } : {}),
+          ...(target.mode === "remote" && target.url ? { sealedUrl: target.url } : {}),
           ...(io.input ? { input: io.input as never } : {}),
           ...(io.output ? { output: io.output as never } : {}),
           ...(io.signal ? { signal: io.signal } : {}),
         });
         return 0;
       } finally {
+        if (conn && createdFileView) {
+          const execFn = (conn as unknown as { exec?: (sql: string) => Promise<void> }).exec;
+          if (typeof execFn === "function") {
+            await execFn(`DROP VIEW IF EXISTS ${quote(createdFileView.db)}.${quote(createdFileView.table)}`).catch(() => {});
+          }
+        }
         if (conn) await conn.disconnect();
       }
     }
@@ -4694,18 +4944,29 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const allowDestructive = flags["allow-destructive"] === true;
       const apply = flags["apply"] === true;
       const asJson = flags["json"] === true;
-      const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] ? process.env["CHDF_URL"] : undefined;
-      const targetUrl = explicitUrl ?? envUrl;
-      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
+      const target = resolveConnectionTarget(flags);
       const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const auth = await authFromFlags(flags, io);
 
-      if (apply && !explicitLocal && !targetUrl) {
+      if (apply && target.mode === "none") {
         fail("E-TYPE", "chdf migrate --apply requires --url <ch-url> (or CHDF_URL) or --local [--path <dir>].");
       }
 
       const loadSnapshotSource = async (src: string): Promise<CatalogSnapshot> => {
+        const chdbSrcPath = parseChdbUrl(src);
+        if (chdbSrcPath !== undefined) {
+          const localConn = await connectLocal({
+            path: chdbSrcPath,
+            ...(databases?.length ? { databases } : {}),
+          });
+          try {
+            const snap = connectionSnapshot(localConn as unknown as Connection);
+            if (!snap) fail("E-CAPABILITY", `Could not introspect catalog snapshot from ${src}.`);
+            return snap;
+          } finally {
+            await localConn.disconnect();
+          }
+        }
         if (/^https?:\/\//i.test(src)) {
           const liveConn = await connect({
             url: src,
@@ -4737,15 +4998,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       let executed = 0;
       if (apply && plan.statements.length > 0) {
-        if (explicitLocal) {
-          const localConn = await connectLocal({ path: chdbPathFromFlags(flags, targetUrl) });
+        if (target.mode === "local") {
+          const localConn = await connectLocal({ path: target.path });
           try {
             executed = await executeDdlStatements(localConn, plan.statements);
           } finally {
             await localConn.disconnect();
           }
         } else {
-          const transport = createDirectTransport({ url: targetUrl!, ...(auth ? { auth } : {}) });
+          const transport = createDirectTransport({ url: target.url!, ...(auth ? { auth } : {}) });
           try {
             await transport.probe();
             executed = await executeDdlStatements(transport, plan.statements);
@@ -4788,13 +5049,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const dryRun = flags["dry-run"] === true;
       const asJson = flags["json"] === true;
       const targetDatabase = strFlag(flags, "database") ?? strFlag(flags, "db");
-      const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] ? process.env["CHDF_URL"] : undefined;
-      const targetUrl = explicitUrl ?? envUrl;
-      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
+      const target = resolveConnectionTarget(flags);
       const auth = await authFromFlags(flags, io);
 
-      if (!dryRun && !explicitLocal && !targetUrl) {
+      if (!dryRun && target.mode === "none") {
         fail("E-TYPE", "chdf seed requires --url <ch-url> (or CHDF_URL), --local [--path <dir>], or --dry-run.");
       }
 
@@ -4824,15 +5082,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       let result;
-      if (explicitLocal) {
-        const localConn = await connectLocal({ path: chdbPathFromFlags(flags, targetUrl) });
+      if (target.mode === "local") {
+        const localConn = await connectLocal({ path: target.path });
         try {
           result = await seedCatalog(localConn, snap, seedOpts);
         } finally {
           await localConn.disconnect();
         }
       } else {
-        const transport = createDirectTransport({ url: targetUrl!, ...(auth ? { auth } : {}) });
+        const transport = createDirectTransport({ url: target.url!, ...(auth ? { auth } : {}) });
         try {
           await transport.probe();
           result = await seedCatalog(transport, snap, seedOpts);
@@ -4864,9 +5122,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const port = parseNonNegIntFlag(flags, "port", 8124, "dev");
       if (port > 65_535) fail("E-TYPE", `chdf dev --port must be in 0..65535, got ${port}.`);
       const host = strFlag(flags, "host") ?? "127.0.0.1";
-      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
+      const target = resolveConnectionTarget(flags);
       const auth = await authFromFlags(flags, io);
-      const pathFlag = strFlag(flags, "path");
       const ddlFlag = strFlag(flags, "ddl");
       const seedFlag = strFlag(flags, "seed");
       const queriesFlag = strFlag(flags, "queries");
@@ -4874,9 +5131,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const handle = await startDevServer({
         port,
         host,
-        ...(url ? { url } : {}),
+        ...(target.mode === "remote"
+          ? { url: target.url! }
+          : { local: true, path: target.path }),
         ...(auth ? { auth } : {}),
-        ...(pathFlag ? { path: pathFlag } : {}),
         ...(ddlFlag ? { ddl: ddlFlag } : {}),
         ...(seedFlag ? { seed: seedFlag } : {}),
         ...(queriesFlag ? { queries: queriesFlag } : {}),
@@ -4917,7 +5175,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (port > 65_535) fail("E-TYPE", `chdf ${cmd} --port must be in 0..65535, got ${port}.`);
       const host = strFlag(flags, "host") ?? "127.0.0.1";
       const bundlePath = strFlag(flags, "bundle");
-      const url = strFlag(flags, "url") ?? (flags["local"] || bundlePath ? undefined : process.env["CHDF_URL"]);
+      const fileFlag = strFlag(flags, "file");
+      const target = resolveConnectionTarget(flags, process.env, { ignoreEnv: Boolean(bundlePath || fileFlag) });
       const auth = await authFromFlags(flags, io);
       const tabFlag = strFlag(flags, "tab");
       if (tabFlag !== undefined && tabFlag !== "explorer" && tabFlag !== "metrics" && tabFlag !== "code" && tabFlag !== "ops") {
@@ -4965,11 +5224,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         mode: cmd,
         ...(tabFlag ? { initialTab: tabFlag } : {}),
         ...(strFlag(flags, "title") ? { title: strFlag(flags, "title")! } : {}),
-        ...(url ? { url } : {}),
+        ...(target.mode === "remote" ? { url: target.url! } : {}),
         ...(auth ? { auth } : {}),
-        ...(flags["local"] === true ? { local: true } : {}),
-        ...(strFlag(flags, "path") ? { path: strFlag(flags, "path")! } : {}),
-        ...(strFlag(flags, "file") ? { file: strFlag(flags, "file")! } : {}),
+        ...(target.mode === "local" ? { local: true, path: target.path } : {}),
+        ...(fileFlag ? { file: fileFlag } : {}),
         ...(bundlePath ? { bundle: bundlePath } : {}),
         ...(verifyKey !== undefined ? { verifyKey } : {}),
         ...(publicKey !== undefined ? { publicKey } : {}),
@@ -5109,10 +5367,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         fail("E-TYPE", `chdf incremental accepts at most 2 positional arguments (<module> [export]), got ${positional.length}.`);
       }
       const wantedExport = exportFlag ?? posExport;
-      const rawFormat = flags["json"] === true ? "json" : (strFlag(flags, "format")?.toLowerCase() ?? "plan");
-      if (rawFormat !== "plan" && rawFormat !== "feldera" && rawFormat !== "json") {
-        fail("E-TYPE", `chdf incremental --format must be "plan", "feldera", or "json", got ${JSON.stringify(rawFormat)}.`);
+      const explicitFormat = strFlag(flags, "format")?.toLowerCase();
+      if (explicitFormat !== undefined && explicitFormat !== "plan" && explicitFormat !== "feldera" && explicitFormat !== "json") {
+        fail("E-TYPE", `chdf incremental --format must be "plan", "feldera", or "json", got ${JSON.stringify(explicitFormat)}.`);
       }
+      const asJson = flags["json"] === true || explicitFormat === "json";
+      const modeFormat: "plan" | "feldera" = explicitFormat === "feldera" ? "feldera" : "plan";
       const rawPrefer = strFlag(flags, "prefer") ?? "auto";
       if (
         rawPrefer !== "auto" &&
@@ -5172,7 +5432,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ...(refreshFlag !== undefined ? { refresh: { every: refreshFlag } } : {}),
           ...(cat ? { catalog: cat } : {}),
         };
-        if (rawFormat === "feldera") {
+        if (modeFormat === "feldera") {
           const feldera = emitFelderaSql(apiFrame, {
             ...(viewFlag !== undefined ? { viewName: viewFlag } : aliases.length > 1 ? { viewName: alias } : {}),
             ...(latenessFlag !== undefined ? { lateness: latenessFlag } : {}),
@@ -5188,7 +5448,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       let rendered: string;
-      if (rawFormat === "json") {
+      if (asJson && modeFormat === "feldera") {
+        const serializeFeldera = (e: (typeof entries)[number]) => ({
+          alias: e.alias,
+          format: "feldera" as const,
+          route: e.plan.route,
+          ...e.feldera!,
+        });
+        rendered = JSON.stringify(
+          entries.length === 1 ? serializeFeldera(entries[0]!) : { format: "feldera", count: entries.length, queries: entries.map(serializeFeldera) },
+          jsonReplacer,
+          2,
+        );
+      } else if (asJson) {
         const serializePlan = (e: (typeof entries)[number]) => {
           const { clickhouseMv, felderaProgram, ...rest } = e.plan;
           return {
@@ -5203,7 +5475,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           jsonReplacer,
           2,
         );
-      } else if (rawFormat === "feldera") {
+      } else if (modeFormat === "feldera") {
         rendered = entries
           .map((e) => (entries.length > 1 ? `-- query: ${e.alias}\n${e.feldera!.sql.trimEnd()}` : e.feldera!.sql.trimEnd()))
           .join("\n\n");
@@ -5229,7 +5501,23 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         const absOut = resolve(outPath);
         mkdirSync(dirname(absOut), { recursive: true });
         writeFileSync(absOut, `${rendered}\n`, "utf8");
-        io.stdout(`Wrote incremental output to ${absOut}.`);
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              {
+                ok: true,
+                out: absOut,
+                format: modeFormat,
+                count: entries.length,
+                queries: entries.map((e) => e.alias),
+              },
+              jsonReplacer,
+              2,
+            ),
+          );
+        } else {
+          io.stdout(`Wrote incremental output to ${absOut}.`);
+        }
       } else {
         io.stdout(rendered);
       }
@@ -5362,6 +5650,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   }
 }
 
+export function normalizeEntryHref(href: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32") return href;
+  return href.replace(/^(file:\/\/\/)([a-z])(:|%3a)/i, (_, prefix: string, drive: string) => `${prefix}${drive.toLowerCase()}:`).toLowerCase();
+}
+
 function resolvedEntryHref(entry: string): string {
   try {
     return pathToFileURL(realpathSync(entry)).href;
@@ -5370,7 +5663,7 @@ function resolvedEntryHref(entry: string): string {
   }
 }
 
-if (process.argv[1] && import.meta.url === resolvedEntryHref(process.argv[1])) {
+if (process.argv[1] && normalizeEntryHref(import.meta.url) === normalizeEntryHref(resolvedEntryHref(process.argv[1]))) {
   runCli(process.argv.slice(2)).then((code) => {
     if (code !== 0) process.exit(code);
   });

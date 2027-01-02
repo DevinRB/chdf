@@ -27,6 +27,7 @@ import type { CatalogSnapshot } from "../spec/contracts.ts";
 import { ChdfError, nearest } from "./errors.ts";
 import { BUILTINS } from "./expr.ts";
 import { FORMULA_HELPERS, REDUCTIONS, parseFormula, type Formula } from "./formula.ts";
+import { GEO_OP_NAMES } from "./geo-ops.ts";
 import "./guide-packs.ts";
 import { lookupDoc } from "./guide.ts";
 import {
@@ -258,14 +259,17 @@ const FORMULA_CONTEXT_KEYWORD_SET = new Set<string>(["in", "between", "is", "lik
 const FORMULA_HELPER_SET = new Set<string>(FORMULA_HELPERS);
 const FORMULA_SCOPE_METHODS = new Set<string>(["where", "distinct", "over", "cum", "roll"]);
 const REDUCTION_SET = new Set<string>(REDUCTIONS);
-const BUILTIN_NAMES = Object.freeze(Object.keys(BUILTINS));
+const BUILTIN_NAMES = Object.freeze([
+  ...Object.keys(BUILTINS),
+  ...GEO_OP_NAMES.map((op) => `geo.${op}`),
+]);
 const BUILTIN_SET = new Set<string>(BUILTIN_NAMES);
 const FORMULA_BUILTIN_NAMES = Object.freeze(
   BUILTIN_NAMES.filter((b) => b !== "arr.map" && b !== "arr.filter" && b !== "arr.exists" && b !== "arr.all"),
 );
 const FRAME_VERB_METHODS = new Set([
-  "filter", "qualify", "select", "selectMatching", "assign", "assignEach", "drop", "dropMatching", "rename", "renameWith", "sortBy", "after", "groupBy", "agg", "count", "countBy", "withTotals", "withRollup", "withCube", "pivot", "resample",
-  "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
+  "filter", "qualify", "select", "selectMatching", "assign", "assignEach", "drop", "dropMatching", "rename", "renameWith", "sortBy", "after", "groupBy", "agg", "nest", "count", "countBy", "withTotals", "withRollup", "withCube", "pivot", "resample",
+  "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "joinLocal", "having", "distinct",
   "distinctValues", "valueCounts", "limitBy", "topN", "latestBy", "expect", "withRoles", "window", "union", "unionByName", "dedup",
   "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull", "dropNull", "cast",
   "final", "sample", "explode", "unpivot", "last", "bind", "cached", "untyped", "typed", "insertInto",
@@ -330,7 +334,7 @@ function formatCompactSchemaHeader(columns: readonly FormulaColumnInfo[], maxInl
   return `{ ${inline.join(", ")} }`;
 }
 
-const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|FrameLike|SameFrame|FrameFn|AnyFrame|SchemaOfFrame|CatalogTable|TableHandle|UnopenedTable|SemanticTable|SemanticModel|RowExpr|AggExpr|RowIntExpr|RowFloatExpr|RowDecimalExpr|RowBoolExpr|RowStringExpr|RowHintedStringExpr|RowDateExpr|RowTimeExpr|AggIntExpr|AggFloatExpr|AggDecimalExpr|AggBoolExpr|AggStringExpr|AggDateExpr|AggTimeExpr|Expr|ColType|SchemaOfSpec|DynamicSchema|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|PackAssign|PackAggSchema|PackSingleFloat|PackFloatFields|PackSolverSchema|PackAsofSchema|PackNumExpr|PackIntExpr|PackFloatExpr|PackStrExpr|PackNumInput|WindowSpec|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
+const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|FrameLike|SameFrame|FrameFn|AnyFrame|SchemaOfFrame|CatalogTable|TableHandle|UnopenedTable|SemanticTable|SemanticModel|RowExpr|AggExpr|RowIntExpr|RowFloatExpr|RowDecimalExpr|RowBoolExpr|RowStringExpr|RowHintedStringExpr|RowDateExpr|RowTimeExpr|AggIntExpr|AggFloatExpr|AggDecimalExpr|AggBoolExpr|AggStringExpr|AggDateExpr|AggTimeExpr|Expr|ColType|TGeo|TH3Index|GeoBuilders|ColsNamespace|ColSelector|ConnectionPlugin|NestSpec|SchemaOfSpec|DynamicSchema|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|PackAssign|PackAggSchema|PackSingleFloat|PackFloatFields|PackSolverSchema|PackAsofSchema|PackNumExpr|PackIntExpr|PackFloatExpr|PackStrExpr|PackNumInput|WindowSpec|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
  * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame/Table/Semantic
@@ -986,15 +990,22 @@ interface LoadedCatalog {
 }
 
 class CatalogCache {
-  readonly #explicitPath: string | undefined;
+  #explicitPath: string | undefined;
   readonly #projectRoot: string;
   #resolvedPath: string | undefined;
   #mtimeMs = -1;
   #loaded: LoadedCatalog = { functions: null, columnMeta: new Map(), tableColumns: new Map() };
 
   constructor(explicitPath: string | undefined, projectRoot: string) {
-    this.#explicitPath = explicitPath;
+    this.#explicitPath = typeof explicitPath === "string" && explicitPath.trim() ? explicitPath.trim() : undefined;
     this.#projectRoot = projectRoot;
+  }
+
+  setExplicitPath(next: string | undefined): void {
+    this.#explicitPath = typeof next === "string" && next.trim() ? next.trim() : undefined;
+    this.#resolvedPath = undefined;
+    this.#mtimeMs = -1;
+    this.#loaded = { functions: null, columnMeta: new Map(), tableColumns: new Map() };
   }
 
   #resolveTarget(): string | undefined {
@@ -1314,6 +1325,7 @@ function formatCatalogColumnNote(
 
 const INLAY_FULL_SCHEMA_VERBS = new Set([
   "agg",
+  "nest",
   "select",
   "selectMatching",
   "renameWith",
@@ -1345,6 +1357,7 @@ const INLAY_DIFF_SCHEMA_VERBS = new Set([
   "fullJoin",
   "crossJoin",
   "asofJoin",
+  "joinLocal",
 ]);
 
 /** True when `type` is a `Frame<DynamicSchema>` or `LocalFrame<DynamicSchema>` (string-indexed `.c`). */
@@ -1401,6 +1414,10 @@ function formatSchemaDiffHint(
   return ` → ${preview}${parts.length > 3 ? `, +${parts.length - 3} more` : ""}`;
 }
 
+export type ChdfLanguageServiceProxy = ts.LanguageService & {
+  updateConfig(next: ChdfPluginConfig): void;
+};
+
 /**
  * Wrap any TypeScript `LanguageService` with chdf's schema-card hovers, `expr`/`where` completions,
  * hover docs, Go-to-Definition, `Cmd+.` Quick Fixes, 2020 semantic tokens, opt-in inlay hints,
@@ -1411,14 +1428,22 @@ export function createChdfLanguageServiceProxy(
   ls: ts.LanguageService,
   config: ChdfPluginConfig = {},
   projectRoot?: string,
-): ts.LanguageService {
-  const catalogCache = new CatalogCache(config.catalog, config.projectRoot ?? projectRoot ?? process.cwd());
-  const proxy: ts.LanguageService = Object.create(null);
+): ChdfLanguageServiceProxy {
+  let activeConfig: ChdfPluginConfig = { ...config };
+  const catalogCache = new CatalogCache(activeConfig.catalog, activeConfig.projectRoot ?? projectRoot ?? process.cwd());
+  const proxy: ChdfLanguageServiceProxy = Object.create(null);
   for (const k of Object.keys(ls) as (keyof ts.LanguageService)[]) {
     const fnVal = ls[k];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (proxy as any)[k] = typeof fnVal === "function" ? (...args: unknown[]) => (fnVal as (...a: unknown[]) => unknown).apply(ls, args) : fnVal;
   }
+
+  proxy.updateConfig = (next: ChdfPluginConfig) => {
+    activeConfig = { ...activeConfig, ...next };
+    if ("catalog" in next) {
+      catalogCache.setExplicitPath(next.catalog);
+    }
+  };
 
   // 1. Simplified QuickInfo hovers + Frame/Semantic schema cards + formula token hovers
   proxy.getQuickInfoAtPosition = (fileName, position) => {
@@ -1467,14 +1492,14 @@ export function createChdfLanguageServiceProxy(
     }
 
     const prior = ls.getQuickInfoAtPosition(fileName, position);
-    if (!prior || config.disableHoverSimplification) return prior;
+    if (!prior || activeConfig.disableHoverSimplification) return prior;
     const rawDisplay = (prior.displayParts ?? []).map((p) => p.text).join("");
     const existingDocs = (prior.documentation ?? []).map((p) => p.text).join("");
     const rawHovered = sf ? sf.text.slice(prior.textSpan.start, prior.textSpan.start + prior.textSpan.length) : "";
     let hovered = rawHovered;
     if (sf && rawHovered && !rawHovered.includes(".")) {
       const before = sf.text.slice(Math.max(0, prior.textSpan.start - 24), prior.textSpan.start);
-      const pref = /\b(str|dt|arr|bytes|ts|exact|qf|macro|futures|otel|analytics|genai|ops|law|t)\.\s*$/.exec(before);
+      const pref = /\b(str|dt|arr|bytes|map|geo|cols|build|param|ts|exact|qf|macro|futures|otel|analytics|genai|ops|law|t)\.\s*$/.exec(before);
       if (pref) hovered = `${pref[1]}.${rawHovered}`;
     }
 
@@ -1641,7 +1666,7 @@ export function createChdfLanguageServiceProxy(
 
   proxy.getSemanticDiagnostics = (fileName) => {
     const prior = ls.getSemanticDiagnostics(fileName);
-    if (config.disableFormulaDiagnostics) return prior;
+    if (activeConfig.disableFormulaDiagnostics) return prior;
     const program = ls.getProgram();
     const sf = program?.getSourceFile(fileName);
     const checker = program?.getTypeChecker();
@@ -1662,6 +1687,7 @@ export function createChdfLanguageServiceProxy(
   // 5. `Cmd+.` Quick Fixes for chdf formula diagnostics
   proxy.getCodeFixesAtPosition = (fileName, start, end, errorCodes, formatOptions, preferences) => {
     const prior = ls.getCodeFixesAtPosition(fileName, start, end, errorCodes, formatOptions, preferences);
+    if (activeConfig.disableFormulaDiagnostics) return prior;
     const wantsChdf = errorCodes.some(
       (c) => c === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN || c === CHDF_DIAG_FORMULA_SYNTAX || c === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE,
     );
@@ -1772,7 +1798,7 @@ export function createChdfLanguageServiceProxy(
   // 8. Opt-in schema/diff inlay hints (`inlayHints: true`) across schema-changing Frame and Grouped verbs
   proxy.provideInlayHints = (fileName, span, preferences) => {
     const prior = ls.provideInlayHints(fileName, span, preferences);
-    if (!config.inlayHints) return prior;
+    if (!activeConfig.inlayHints) return prior;
     const program = ls.getProgram();
     const sf = program?.getSourceFile(fileName);
     const checker = program?.getTypeChecker();
@@ -1838,13 +1864,54 @@ export function init(modules: { readonly typescript: typeof ts }): {
   create(info: {
     readonly languageService: ts.LanguageService;
     readonly config?: ChdfPluginConfig;
-    readonly project?: { getCurrentDirectory?(): string };
-  }): ts.LanguageService;
+    readonly project?: {
+      getCurrentDirectory?(): string;
+      refreshDiagnostics?(): void;
+    };
+  }): ChdfLanguageServiceProxy;
+  onConfigurationChanged(config: ChdfPluginConfig): void;
 } {
+  let latestConfig: ChdfPluginConfig | undefined;
+  const activeProjects = new Map<
+    object,
+    {
+      readonly update: (next: ChdfPluginConfig) => void;
+      readonly refresh?: () => void;
+    }
+  >();
+  const anonymousUpdaters: {
+    readonly update: (next: ChdfPluginConfig) => void;
+    readonly refresh?: () => void;
+  }[] = [];
+
   return {
     create(info) {
       const projectRoot = info.project?.getCurrentDirectory?.();
-      return createChdfLanguageServiceProxy(modules.typescript, info.languageService, info.config ?? {}, projectRoot);
+      const mergedConfig: ChdfPluginConfig = { ...(info.config ?? {}), ...(latestConfig ?? {}) };
+      const proxy = createChdfLanguageServiceProxy(modules.typescript, info.languageService, mergedConfig, projectRoot);
+      const entry = {
+        update: (next: ChdfPluginConfig) => proxy.updateConfig(next),
+        ...(info.project?.refreshDiagnostics
+          ? { refresh: () => info.project?.refreshDiagnostics?.() }
+          : {}),
+      };
+      if (info.project) {
+        activeProjects.set(info.project, entry);
+      } else {
+        anonymousUpdaters.push(entry);
+      }
+      return proxy;
+    },
+    onConfigurationChanged(config) {
+      latestConfig = { ...(latestConfig ?? {}), ...(config ?? {}) };
+      for (const entry of activeProjects.values()) {
+        entry.update(latestConfig);
+        entry.refresh?.();
+      }
+      for (const entry of anonymousUpdaters) {
+        entry.update(latestConfig);
+        entry.refresh?.();
+      }
     },
   };
 }

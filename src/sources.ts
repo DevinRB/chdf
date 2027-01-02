@@ -63,7 +63,7 @@ import {
   type IcebergRestAuth,
   type IcebergStorageCredentialEntry,
 } from "./iceberg-shared.ts";
-import { isPlainObject } from "./takes.ts";
+import { given, isPlainObject } from "./takes.ts";
 import { enumOf, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
 
 export type { IcebergRestAuth };
@@ -370,19 +370,128 @@ function safeCompression(value: unknown): string {
   return clean.toLowerCase();
 }
 
-function requireOptionsObject<T extends object>(value: unknown, fnName: string, what = "options"): T {
+const FILE_OPT_KEYS = ["columns", "signal", "format", "structure", "compression", "includeVirtualColumns"] as const;
+const URL_OPT_KEYS = [...FILE_OPT_KEYS, "headers"] as const;
+const S3_OPT_KEYS = [
+  ...FILE_OPT_KEYS,
+  "auth",
+  "namedCollection",
+  "url",
+  "accessKeyId",
+  "secretAccessKey",
+  "nosign",
+  "hivePartitioning",
+  "extraHeaders",
+] as const;
+const R2_OPT_KEYS = [
+  ...FILE_OPT_KEYS,
+  "auth",
+  "namedCollection",
+  "accessKeyId",
+  "secretAccessKey",
+  "nosign",
+  "hivePartitioning",
+  "extraHeaders",
+  "accountId",
+  "bucket",
+  "key",
+  "jurisdiction",
+] as const;
+const SQLITE_OPT_KEYS = ["columns", "signal"] as const;
+const POSTGRES_OPT_KEYS = ["columns", "signal", "namedCollection", "host", "database", "table", "user", "password", "schema"] as const;
+const MYSQL_OPT_KEYS = ["columns", "signal", "namedCollection", "host", "database", "table", "user", "password"] as const;
+const LAKE_OPT_KEYS = ["columns", "signal", "auth", "namedCollection", "url", "accessKeyId", "secretAccessKey", "nosign", "format"] as const;
+const ICEBERG_S3_OPT_KEYS = [...LAKE_OPT_KEYS, "partitionPruning", "timeTravel"] as const;
+const S3_TABLES_OPT_KEYS = [
+  "columns",
+  "signal",
+  "database",
+  "namespace",
+  "table",
+  "enableTableNamespaces",
+  "partitionPruning",
+  "timeTravel",
+] as const;
+const S3_TABLES_DDL_OPT_KEYS = ["database", "region", "warehouseArn", "includeAllowSettings", "allowInserts"] as const;
+const BASIN_OPT_KEYS = [
+  "columns",
+  "signal",
+  "accountId",
+  "bucket",
+  "namespace",
+  "table",
+  "database",
+  "enableTableNamespaces",
+  "partitionPruning",
+  "timeTravel",
+] as const;
+const BASIN_DDL_OPT_KEYS = ["database", "accountId", "bucket", "namedCollection", "token", "warehouse"] as const;
+const FRAME_FROM_SOURCE_OPT_KEYS = ["columns", "includeVirtualColumns"] as const;
+const OPEN_SOURCE_OPT_KEYS = ["columns", "signal", "includeVirtualColumns"] as const;
+const SNAPSHOT_FROM_SOURCE_OPT_KEYS = ["database", "table", "pulledAt", "signal"] as const;
+const FROM_STANDARD_SCHEMA_OPT_KEYS = ["roles", "io", "objectsAsJson"] as const;
+const PULL_ICEBERG_REST_OPT_KEYS = [
+  "url",
+  "warehouse",
+  "prefix",
+  "namespaces",
+  "database",
+  "auth",
+  "token",
+  "headers",
+  "fetch",
+  "signal",
+  "pulledAt",
+  "now",
+] as const;
+
+function requireOptionsObject<T extends object>(
+  value: unknown,
+  fnName: string,
+  knownKeys?: readonly string[],
+  what = "options",
+): T {
   if (!isPlainObject(value)) {
     fail("E-TYPE", `${fnName}() requires a plain ${what} object.`);
   }
+  if (knownKeys) given(value, fnName, ...knownKeys);
   return value as unknown as T;
 }
 
-function optionalOptionsObject<T extends object>(value: unknown, fnName: string, what = "options"): T {
+function optionalOptionsObject<T extends object>(
+  value: unknown,
+  fnName: string,
+  knownKeys?: readonly string[],
+  what = "options",
+): T {
   if (value === undefined) return {} as T;
   if (!isPlainObject(value)) {
     fail("E-TYPE", `${fnName}() ${what} must be a plain object.`);
   }
+  if (knownKeys) given(value, fnName, ...knownKeys);
   return value as unknown as T;
+}
+
+function extractFrameOpts(opts: {
+  readonly columns?: SchemaSpec | undefined;
+  readonly includeVirtualColumns?: boolean | undefined;
+}): { readonly columns?: SchemaSpec; readonly includeVirtualColumns?: boolean } {
+  return {
+    ...(opts.columns !== undefined ? { columns: opts.columns } : {}),
+    ...(opts.includeVirtualColumns !== undefined ? { includeVirtualColumns: opts.includeVirtualColumns } : {}),
+  };
+}
+
+function extractOpenOpts(opts: {
+  readonly columns?: SchemaSpec | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly includeVirtualColumns?: boolean | undefined;
+}): { readonly columns?: SchemaSpec; readonly signal?: AbortSignal; readonly includeVirtualColumns?: boolean } {
+  return {
+    ...(opts.columns !== undefined ? { columns: opts.columns } : {}),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(opts.includeVirtualColumns !== undefined ? { includeVirtualColumns: opts.includeVirtualColumns } : {}),
+  };
 }
 
 function checkOptionalBoolean(value: unknown, fnName: string, optionName: string): boolean | undefined {
@@ -440,6 +549,10 @@ function resolveExternalAuth(
         `${fnName}() unsupported \`auth.kind\` ${JSON.stringify(kind)}; expected "namedCollection", "iamRole", "nosign", "hostChain", or "staticKeys".`,
       );
     }
+    if (kind === "namedCollection") given(options.auth, `${fnName}({ auth })`, "kind", "name");
+    else if (kind === "iamRole") given(options.auth, `${fnName}({ auth })`, "kind", "roleArn", "externalId");
+    else if (kind === "staticKeys") given(options.auth, `${fnName}({ auth })`, "kind", "accessKeyId", "secretAccessKey");
+    else given(options.auth, `${fnName}({ auth })`, "kind");
     if (
       options.namedCollection !== undefined ||
       options.nosign !== undefined ||
@@ -589,7 +702,7 @@ function appendFormatArgs(
 /** Build an L8-safe ClickHouse `file(...)` table function expression. */
 export function fileExpr(path: string, options: FileSourceOptions<SchemaSpec | undefined> = {}): SourceDescriptor {
   const cleanPath = checkCleanText(path, "file path");
-  const opts = optionalOptionsObject<FileSourceOptions<SchemaSpec | undefined>>(options, "fileExpr");
+  const opts = optionalOptionsObject<FileSourceOptions<SchemaSpec | undefined>>(options, "fileExpr", FILE_OPT_KEYS);
   checkOptionalBoolean(opts.includeVirtualColumns, "fileExpr", "includeVirtualColumns");
   const detected = detectFileFormat(cleanPath);
   const format = opts.format !== undefined ? safeIdent(opts.format, "format") : detected.format;
@@ -612,7 +725,7 @@ export function urlExpr(url: string, options: UrlSourceOptions<SchemaSpec | unde
   if (!/^https?:\/\//i.test(cleanUrl)) {
     fail("E-TYPE", `url() requires an http:// or https:// URL, got ${JSON.stringify(cleanUrl)}.`);
   }
-  const opts = optionalOptionsObject<UrlSourceOptions<SchemaSpec | undefined>>(options, "urlExpr");
+  const opts = optionalOptionsObject<UrlSourceOptions<SchemaSpec | undefined>>(options, "urlExpr", URL_OPT_KEYS);
   checkOptionalBoolean(opts.includeVirtualColumns, "urlExpr", "includeVirtualColumns");
   if (opts.headers !== undefined && !isPlainObject(opts.headers)) {
     fail("E-TYPE", "url() `headers` must be a plain object mapping header names to strings.");
@@ -649,6 +762,7 @@ function mergeS3UrlOption(
   const opts = optionalOptionsObject<Omit<S3SourceOptions<SchemaSpec | undefined>, "url"> & { readonly url?: string }>(
     options,
     "s3",
+    S3_OPT_KEYS,
   );
   if ("url" in opts && opts.url !== undefined) {
     fail("E-TYPE", "s3(url, options) cannot also specify `options.url`.");
@@ -667,6 +781,7 @@ export function s3Expr(
   if (typeof urlOrOptions === "string") {
     options = mergeS3UrlOption(urlOrOptions, maybeOptions);
   } else if (isPlainObject(urlOrOptions)) {
+    given(urlOrOptions, "s3", ...S3_OPT_KEYS);
     options = urlOrOptions as unknown as S3SourceOptions<SchemaSpec | undefined>;
   } else {
     fail("E-TYPE", "s3() requires a URL string or a plain options object.");
@@ -762,7 +877,7 @@ export function s3Expr(
 
 /** Build a Cloudflare R2 URL and compile to the canonical ClickHouse `s3(...)` `SourceDescriptor`. */
 export function r2Expr(options: R2SourceOptions<SchemaSpec | undefined>): SourceDescriptor {
-  const opts = requireOptionsObject<R2SourceOptions<SchemaSpec | undefined>>(options, "r2");
+  const opts = requireOptionsObject<R2SourceOptions<SchemaSpec | undefined>>(options, "r2", R2_OPT_KEYS);
   const accountId = checkCleanText(opts.accountId, "accountId");
   if (!SAFE_R2_ACCOUNT.test(accountId)) {
     fail("E-NAME", `Invalid Cloudflare R2 accountId ${JSON.stringify(accountId)}.`);
@@ -796,7 +911,7 @@ export function sqliteExpr(path: string, table: string): SourceDescriptor {
 
 /** Build an L8-safe ClickHouse `postgresql(...)` table function expression. */
 export function postgresExpr(options: PostgresSourceOptions<SchemaSpec | undefined>): SourceDescriptor {
-  const opts = requireOptionsObject<PostgresSourceOptions<SchemaSpec | undefined>>(options, "postgres");
+  const opts = requireOptionsObject<PostgresSourceOptions<SchemaSpec | undefined>>(options, "postgres", POSTGRES_OPT_KEYS);
   const args: string[] = [];
   if (opts.namedCollection !== undefined) {
     args.push(safeIdent(opts.namedCollection, "namedCollection"));
@@ -829,7 +944,7 @@ export function postgresExpr(options: PostgresSourceOptions<SchemaSpec | undefin
 
 /** Build an L8-safe ClickHouse `mysql(...)` table function expression. */
 export function mysqlExpr(options: MysqlSourceOptions<SchemaSpec | undefined>): SourceDescriptor {
-  const opts = requireOptionsObject<MysqlSourceOptions<SchemaSpec | undefined>>(options, "mysql");
+  const opts = requireOptionsObject<MysqlSourceOptions<SchemaSpec | undefined>>(options, "mysql", MYSQL_OPT_KEYS);
   const args: string[] = [];
   if (opts.namedCollection !== undefined) {
     args.push(safeIdent(opts.namedCollection, "namedCollection"));
@@ -872,6 +987,7 @@ function buildIcebergSettings(
     if (!isPlainObject(opts.timeTravel)) {
       fail("E-TYPE", `${fnName}() \`timeTravel\` must be a plain object with \`snapshotId\` or \`timestampMs\`.`);
     }
+    given(opts.timeTravel, `${fnName}({ timeTravel })`, "snapshotId", "timestampMs");
     const tt = opts.timeTravel as { readonly snapshotId?: string | bigint; readonly timestampMs?: number | Date };
     if (tt.snapshotId !== undefined && tt.timestampMs !== undefined) {
       fail("E-TYPE", `${fnName}() timeTravel cannot specify both \`snapshotId\` and \`timestampMs\`.`);
@@ -908,7 +1024,7 @@ function buildLakeExpr(
       readonly partitionPruning?: boolean;
       readonly timeTravel?: IcebergTimeTravel;
     }
-  >(options, kind);
+  >(options, kind, kind === "icebergS3" ? ICEBERG_S3_OPT_KEYS : LAKE_OPT_KEYS);
   const auth = resolveExternalAuth(opts, kind);
   const args: string[] = [];
   let format: string | undefined;
@@ -978,7 +1094,7 @@ export function deltaLakeExpr(options: LakeSourceOptions<SchemaSpec | undefined>
  * for mounting an Amazon S3 Tables bucket (`catalog_type = 's3tables'`).
  */
 export function s3TablesCatalogDDL(options: S3TablesCatalogDDLOptions): string {
-  const opts = requireOptionsObject<S3TablesCatalogDDLOptions>(options, "s3TablesCatalogDDL");
+  const opts = requireOptionsObject<S3TablesCatalogDDLOptions>(options, "s3TablesCatalogDDL", S3_TABLES_DDL_OPT_KEYS);
   checkOptionalBoolean(opts.includeAllowSettings, "s3TablesCatalogDDL", "includeAllowSettings");
   checkOptionalBoolean(opts.allowInserts, "s3TablesCatalogDDL", "allowInserts");
   const db = quote(checkCleanText(opts.database, "database"));
@@ -1203,7 +1319,7 @@ export function frameFromSource(
   const opts = optionalOptionsObject<{
     readonly columns?: SchemaSpec;
     readonly includeVirtualColumns?: boolean;
-  }>(options, "frameFromSource");
+  }>(options, "frameFromSource", FRAME_FROM_SOURCE_OPT_KEYS);
   const includeVirtual = checkOptionalBoolean(opts.includeVirtualColumns, "frameFromSource", "includeVirtualColumns");
   if (includeVirtual && !VIRTUAL_COLUMN_SOURCE_KINDS.has(desc.kind)) {
     fail("E-TYPE", `includeVirtualColumns is not supported for ${desc.kind}() sources.`);
@@ -1258,7 +1374,7 @@ export async function openSource(
   const desc = requireSourceDescriptor(source, "openSource");
   const opts = optionalOptionsObject<
     OpenSourceOptions<SchemaSpec | undefined> & { readonly includeVirtualColumns?: boolean }
-  >(options, "openSource");
+  >(options, "openSource", OPEN_SOURCE_OPT_KEYS);
   const includeVirtual = checkOptionalBoolean(opts.includeVirtualColumns, "openSource", "includeVirtualColumns");
   if (includeVirtual && !VIRTUAL_COLUMN_SOURCE_KINDS.has(desc.kind)) {
     fail("E-TYPE", `includeVirtualColumns is not supported for ${desc.kind}() sources.`);
@@ -1293,10 +1409,17 @@ export async function openSource(
 
 async function openBuilt(
   conn: AnyConnection,
-  build: () => { readonly source: SourceDescriptor; readonly opts: object },
+  build: () => {
+    readonly source: SourceDescriptor;
+    readonly opts: {
+      readonly columns?: SchemaSpec | undefined;
+      readonly signal?: AbortSignal | undefined;
+      readonly includeVirtualColumns?: boolean | undefined;
+    };
+  },
 ): Promise<unknown> {
   const { source, opts } = build();
-  return openSource(conn, source, opts as never);
+  return openSource(conn, source, extractOpenOpts(opts) as never);
 }
 
 // ---- Ergonomic source builders & openers ------------------------------------
@@ -1343,12 +1466,12 @@ export function file(
 ): unknown {
   if (isConnection(connOrPath)) {
     return openBuilt(connOrPath, () => {
-      const opts = optionalOptionsObject<FileSourceOptions<SchemaSpec | undefined>>(maybeOptions, "file");
+      const opts = optionalOptionsObject<FileSourceOptions<SchemaSpec | undefined>>(maybeOptions, "file", FILE_OPT_KEYS);
       return { source: fileExpr(pathOrOptions as string, opts), opts };
     });
   }
-  const opts = optionalOptionsObject<FileSourceOptions<SchemaSpec | undefined>>(pathOrOptions, "file");
-  return frameFromSource(fileExpr(connOrPath, opts), opts as never);
+  const opts = optionalOptionsObject<FileSourceOptions<SchemaSpec | undefined>>(pathOrOptions, "file", FILE_OPT_KEYS);
+  return frameFromSource(fileExpr(connOrPath, opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1393,12 +1516,12 @@ export function url(
 ): unknown {
   if (isConnection(connOrUrl)) {
     return openBuilt(connOrUrl, () => {
-      const opts = optionalOptionsObject<UrlSourceOptions<SchemaSpec | undefined>>(maybeOptions, "url");
+      const opts = optionalOptionsObject<UrlSourceOptions<SchemaSpec | undefined>>(maybeOptions, "url", URL_OPT_KEYS);
       return { source: urlExpr(urlOrOptions as string, opts), opts };
     });
   }
-  const opts = optionalOptionsObject<UrlSourceOptions<SchemaSpec | undefined>>(urlOrOptions, "url");
-  return frameFromSource(urlExpr(connOrUrl, opts), opts as never);
+  const opts = optionalOptionsObject<UrlSourceOptions<SchemaSpec | undefined>>(urlOrOptions, "url", URL_OPT_KEYS);
+  return frameFromSource(urlExpr(connOrUrl, opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1471,7 +1594,7 @@ export function s3(
         typeof urlOrOptions === "string"
           ? mergeS3UrlOption(urlOrOptions, maybeOptions)
           : isPlainObject(urlOrOptions)
-            ? (urlOrOptions as unknown as S3SourceOptions<SchemaSpec | undefined>)
+            ? (given(urlOrOptions, "s3", ...S3_OPT_KEYS), urlOrOptions as unknown as S3SourceOptions<SchemaSpec | undefined>)
             : fail("E-TYPE", "s3() requires a URL string or a plain options object.");
       return { source: s3Expr(opts), opts };
     });
@@ -1480,9 +1603,9 @@ export function s3(
     typeof connOrUrlOrOptions === "string"
       ? mergeS3UrlOption(connOrUrlOrOptions, urlOrOptions as Omit<S3SourceOptions<SchemaSpec | undefined>, "url"> | undefined)
       : isPlainObject(connOrUrlOrOptions)
-        ? (connOrUrlOrOptions as unknown as S3SourceOptions<SchemaSpec | undefined>)
+        ? (given(connOrUrlOrOptions, "s3", ...S3_OPT_KEYS), connOrUrlOrOptions as unknown as S3SourceOptions<SchemaSpec | undefined>)
         : fail("E-TYPE", "s3() requires a URL string or a plain options object.");
-  return frameFromSource(s3Expr(opts), opts as never);
+  return frameFromSource(s3Expr(opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1519,16 +1642,16 @@ export function r2(
 ): unknown {
   if (isConnection(connOrOptions)) {
     return openBuilt(connOrOptions, () => {
-      const opts = requireOptionsObject<R2SourceOptions<SchemaSpec | undefined>>(maybeOptions, "r2");
+      const opts = requireOptionsObject<R2SourceOptions<SchemaSpec | undefined>>(maybeOptions, "r2", R2_OPT_KEYS);
       return { source: r2Expr(opts), opts };
     });
   }
-  const opts = requireOptionsObject<R2SourceOptions<SchemaSpec | undefined>>(connOrOptions, "r2");
-  return frameFromSource(r2Expr(opts), opts as never);
+  const opts = requireOptionsObject<R2SourceOptions<SchemaSpec | undefined>>(connOrOptions, "r2", R2_OPT_KEYS);
+  return frameFromSource(r2Expr(opts), extractFrameOpts(opts) as never);
 }
 
 function buildS3TablesFrameOffline(options: S3TablesOptions<SchemaSpec | undefined>, fnName: string): unknown {
-  const opts = requireOptionsObject<S3TablesOptions<SchemaSpec | undefined>>(options, fnName);
+  const opts = requireOptionsObject<S3TablesOptions<SchemaSpec | undefined>>(options, fnName, S3_TABLES_OPT_KEYS);
   checkOptionalBoolean(opts.enableTableNamespaces, fnName, "enableTableNamespaces");
   const database = checkCleanText(opts.database, "database");
   const namespace = checkCleanText(opts.namespace, "namespace");
@@ -1564,7 +1687,7 @@ async function openS3TablesFrame(
   fnName: string,
 ): Promise<unknown> {
   const liveConn = requireConnection(conn, fnName);
-  const opts = requireOptionsObject<S3TablesOptions<SchemaSpec | undefined>>(options, fnName);
+  const opts = requireOptionsObject<S3TablesOptions<SchemaSpec | undefined>>(options, fnName, S3_TABLES_OPT_KEYS);
   checkOptionalBoolean(opts.enableTableNamespaces, fnName, "enableTableNamespaces");
   const database = checkCleanText(opts.database, "database");
   const namespace = checkCleanText(opts.namespace, "namespace");
@@ -1690,12 +1813,12 @@ export function icebergS3(
 ): unknown {
   if (isConnection(connOrOptions)) {
     return openBuilt(connOrOptions, () => {
-      const opts = requireOptionsObject<IcebergS3SourceOptions<SchemaSpec | undefined>>(maybeOptions, "icebergS3");
+      const opts = requireOptionsObject<IcebergS3SourceOptions<SchemaSpec | undefined>>(maybeOptions, "icebergS3", ICEBERG_S3_OPT_KEYS);
       return { source: icebergS3Expr(opts), opts };
     });
   }
-  const opts = requireOptionsObject<IcebergS3SourceOptions<SchemaSpec | undefined>>(connOrOptions, "icebergS3");
-  return frameFromSource(icebergS3Expr(opts), opts as never);
+  const opts = requireOptionsObject<IcebergS3SourceOptions<SchemaSpec | undefined>>(connOrOptions, "icebergS3", ICEBERG_S3_OPT_KEYS);
+  return frameFromSource(icebergS3Expr(opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1732,12 +1855,12 @@ export function sqlite(
 ): unknown {
   if (isConnection(connOrPath)) {
     return openBuilt(connOrPath, () => {
-      const opts = optionalOptionsObject<SqliteSourceOptions<SchemaSpec | undefined>>(maybeOptions, "sqlite");
+      const opts = optionalOptionsObject<SqliteSourceOptions<SchemaSpec | undefined>>(maybeOptions, "sqlite", SQLITE_OPT_KEYS);
       return { source: sqliteExpr(pathOrTable, tableOrOptions as string), opts };
     });
   }
-  const opts = optionalOptionsObject<SqliteSourceOptions<SchemaSpec | undefined>>(tableOrOptions, "sqlite");
-  return frameFromSource(sqliteExpr(connOrPath, pathOrTable), opts as never);
+  const opts = optionalOptionsObject<SqliteSourceOptions<SchemaSpec | undefined>>(tableOrOptions, "sqlite", SQLITE_OPT_KEYS);
+  return frameFromSource(sqliteExpr(connOrPath, pathOrTable), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1764,12 +1887,12 @@ export function postgres(
 ): unknown {
   if (isConnection(connOrOptions)) {
     return openBuilt(connOrOptions, () => {
-      const opts = requireOptionsObject<PostgresSourceOptions<SchemaSpec | undefined>>(maybeOptions, "postgres");
+      const opts = requireOptionsObject<PostgresSourceOptions<SchemaSpec | undefined>>(maybeOptions, "postgres", POSTGRES_OPT_KEYS);
       return { source: postgresExpr(opts), opts };
     });
   }
-  const opts = requireOptionsObject<PostgresSourceOptions<SchemaSpec | undefined>>(connOrOptions, "postgres");
-  return frameFromSource(postgresExpr(opts), opts as never);
+  const opts = requireOptionsObject<PostgresSourceOptions<SchemaSpec | undefined>>(connOrOptions, "postgres", POSTGRES_OPT_KEYS);
+  return frameFromSource(postgresExpr(opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1796,12 +1919,12 @@ export function mysql(
 ): unknown {
   if (isConnection(connOrOptions)) {
     return openBuilt(connOrOptions, () => {
-      const opts = requireOptionsObject<MysqlSourceOptions<SchemaSpec | undefined>>(maybeOptions, "mysql");
+      const opts = requireOptionsObject<MysqlSourceOptions<SchemaSpec | undefined>>(maybeOptions, "mysql", MYSQL_OPT_KEYS);
       return { source: mysqlExpr(opts), opts };
     });
   }
-  const opts = requireOptionsObject<MysqlSourceOptions<SchemaSpec | undefined>>(connOrOptions, "mysql");
-  return frameFromSource(mysqlExpr(opts), opts as never);
+  const opts = requireOptionsObject<MysqlSourceOptions<SchemaSpec | undefined>>(connOrOptions, "mysql", MYSQL_OPT_KEYS);
+  return frameFromSource(mysqlExpr(opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1828,12 +1951,12 @@ export function iceberg(
 ): unknown {
   if (isConnection(connOrOptions)) {
     return openBuilt(connOrOptions, () => {
-      const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(maybeOptions, "iceberg");
+      const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(maybeOptions, "iceberg", LAKE_OPT_KEYS);
       return { source: icebergExpr(opts), opts };
     });
   }
-  const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(connOrOptions, "iceberg");
-  return frameFromSource(icebergExpr(opts), opts as never);
+  const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(connOrOptions, "iceberg", LAKE_OPT_KEYS);
+  return frameFromSource(icebergExpr(opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1860,12 +1983,12 @@ export function deltaLake(
 ): unknown {
   if (isConnection(connOrOptions)) {
     return openBuilt(connOrOptions, () => {
-      const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(maybeOptions, "deltaLake");
+      const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(maybeOptions, "deltaLake", LAKE_OPT_KEYS);
       return { source: deltaLakeExpr(opts), opts };
     });
   }
-  const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(connOrOptions, "deltaLake");
-  return frameFromSource(deltaLakeExpr(opts), opts as never);
+  const opts = requireOptionsObject<LakeSourceOptions<SchemaSpec | undefined>>(connOrOptions, "deltaLake", LAKE_OPT_KEYS);
+  return frameFromSource(deltaLakeExpr(opts), extractFrameOpts(opts) as never);
 }
 
 /**
@@ -1884,7 +2007,7 @@ export async function snapshotFromSource(
     readonly table: string;
     readonly pulledAt?: string;
     readonly signal?: AbortSignal;
-  }>(options, "snapshotFromSource");
+  }>(options, "snapshotFromSource", SNAPSHOT_FROM_SOURCE_OPT_KEYS);
   const database = opts.database !== undefined ? checkCleanText(opts.database, "database") : "local";
   const table = checkCleanText(opts.table, "table name");
   const pulledAt = opts.pulledAt !== undefined ? checkCleanText(opts.pulledAt, "pulledAt") : undefined;
@@ -2122,7 +2245,7 @@ export function fromStandardSchema<S extends Schema = DynamicSchema>(
 ): Frame<S> {
   const dbName = checkCleanText(database, "database");
   const tableName = checkCleanText(name, "table name");
-  const opts = optionalOptionsObject<FromStandardSchemaOptions>(options, "fromStandardSchema");
+  const opts = optionalOptionsObject<FromStandardSchemaOptions>(options, "fromStandardSchema", FROM_STANDARD_SCHEMA_OPT_KEYS);
   const ioPref = opts.io ?? "output";
   if (ioPref !== "input" && ioPref !== "output") {
     fail("E-TYPE", `fromStandardSchema() \`io\` must be "input" or "output", got ${JSON.stringify(ioPref)}.`);
@@ -2206,6 +2329,10 @@ export interface BasinCatalogOptions<Spec extends SchemaSpec | undefined = undef
   readonly database?: string;
   /** Emit three-part `` `database`.`namespace`.`table` `` when `enable_table_namespaces = 1`. */
   readonly enableTableNamespaces?: boolean;
+  /** Enable ClickHouse Iceberg partition pruning (`SETTINGS use_iceberg_partition_pruning = 1`). */
+  readonly partitionPruning?: boolean;
+  /** Time-travel to a pinned Iceberg snapshot ID or timestamp (`SETTINGS iceberg_snapshot_id` / `iceberg_timestamp_ms`). */
+  readonly timeTravel?: IcebergTimeTravel;
 }
 
 export interface BasinCatalogDDLOptions {
@@ -2241,7 +2368,7 @@ export function basinCatalogEndpoint(accountId: string, bucket: string): string 
  * Cloudflare Basin Catalog (formerly R2 Data Catalog).
  */
 export function basinCatalogDDL(options: BasinCatalogDDLOptions): string {
-  const opts = requireOptionsObject<BasinCatalogDDLOptions>(options, "basinCatalogDDL");
+  const opts = requireOptionsObject<BasinCatalogDDLOptions>(options, "basinCatalogDDL", BASIN_DDL_OPT_KEYS);
   const db = quote(checkCleanText(opts.database, "database"));
   const endpoint = basinCatalogEndpoint(opts.accountId, opts.bucket);
   const warehouse = opts.warehouse !== undefined ? checkCleanText(opts.warehouse, "warehouse") : `${opts.accountId}_${opts.bucket}`;
@@ -2281,6 +2408,36 @@ function defaultBasinDbName(bucket: string): string {
   return /^[A-Za-z_]/.test(clean) ? clean : `b_${clean}`;
 }
 
+function buildBasinCatalogOpts(
+  raw: unknown,
+): CatalogTableOptions<SchemaSpec | undefined> {
+  const rawOpts = requireOptionsObject<BasinCatalogOptions<SchemaSpec | undefined>>(
+    raw,
+    "basin",
+    BASIN_OPT_KEYS,
+  );
+  // Validate Cloudflare accountId + bucket eagerly (L8).
+  basinCatalogEndpoint(rawOpts.accountId, rawOpts.bucket);
+  return {
+    database: rawOpts.database ?? defaultBasinDbName(rawOpts.bucket),
+    namespace: rawOpts.namespace,
+    table: rawOpts.table,
+    ...(rawOpts.enableTableNamespaces !== undefined ? { enableTableNamespaces: rawOpts.enableTableNamespaces } : {}),
+    ...(rawOpts.partitionPruning !== undefined ? { partitionPruning: rawOpts.partitionPruning } : {}),
+    ...(rawOpts.timeTravel !== undefined ? { timeTravel: rawOpts.timeTravel } : {}),
+    ...(rawOpts.columns !== undefined ? { columns: rawOpts.columns } : {}),
+    ...(rawOpts.signal !== undefined ? { signal: rawOpts.signal } : {}),
+  };
+}
+
+async function openBasinFrame(
+  conn: AnyConnection,
+  rawOptions: unknown,
+): Promise<unknown> {
+  const catalogOpts = buildBasinCatalogOpts(rawOptions);
+  return openS3TablesFrame(conn, catalogOpts, "basin");
+}
+
 /**
  * Reference a table inside Cloudflare Basin Catalog (formerly R2 Data Catalog) mounted via
  * ClickHouse `DataLakeCatalog`. Validates `accountId` and `bucket` with L8 rules; pure L10 offline
@@ -2304,24 +2461,10 @@ export function basin(
   connOrOptions: AnyConnection | BasinCatalogOptions<SchemaSpec | undefined>,
   maybeOptions?: BasinCatalogOptions<SchemaSpec | undefined>,
 ): unknown {
-  const isConn = isConnection(connOrOptions);
-  const rawOpts = requireOptionsObject<BasinCatalogOptions<SchemaSpec | undefined>>(
-    isConn ? maybeOptions : connOrOptions,
-    "basin",
-  );
-  // Validate Cloudflare accountId + bucket eagerly (L8).
-  basinCatalogEndpoint(rawOpts.accountId, rawOpts.bucket);
-  const catalogOpts: CatalogTableOptions<SchemaSpec | undefined> = {
-    database: rawOpts.database ?? defaultBasinDbName(rawOpts.bucket),
-    namespace: rawOpts.namespace,
-    table: rawOpts.table,
-    ...(rawOpts.enableTableNamespaces !== undefined ? { enableTableNamespaces: rawOpts.enableTableNamespaces } : {}),
-    ...(rawOpts.columns !== undefined ? { columns: rawOpts.columns } : {}),
-    ...(rawOpts.signal !== undefined ? { signal: rawOpts.signal } : {}),
-  };
-  return isConn
-    ? openS3TablesFrame(connOrOptions, catalogOpts, "basin")
-    : buildS3TablesFrameOffline(catalogOpts, "basin");
+  if (isConnection(connOrOptions)) {
+    return openBasinFrame(connOrOptions, maybeOptions);
+  }
+  return buildS3TablesFrameOffline(buildBasinCatalogOpts(connOrOptions), "basin");
 }
 
 // ---- Serverless Apache Iceberg REST Catalog pull ----------------------------
@@ -2365,7 +2508,7 @@ export interface PullIcebergRestOptions {
  * - `GET /v1/{prefix}/namespaces/{ns}/tables/{tbl}`
  */
 export async function pullIcebergRestCatalog(options: PullIcebergRestOptions): Promise<CatalogSnapshot> {
-  const opts = requireOptionsObject<PullIcebergRestOptions>(options, "pullIcebergRestCatalog");
+  const opts = requireOptionsObject<PullIcebergRestOptions>(options, "pullIcebergRestCatalog", PULL_ICEBERG_REST_OPT_KEYS);
   const rawUrl = checkCleanText(opts.url, "url").replace(/\/+$/, "");
   if (!/^https?:\/\//i.test(rawUrl)) {
     fail("E-TYPE", `pullIcebergRestCatalog() requires an http:// or https:// URL, got ${JSON.stringify(rawUrl)}.`);

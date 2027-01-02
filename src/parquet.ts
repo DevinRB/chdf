@@ -52,7 +52,7 @@ import {
   TableImpl,
   type ColumnInit,
 } from "./result.ts";
-import { isPlainObject } from "./takes.ts";
+import { given, isPlainObject } from "./takes.ts";
 
 // ---- Public types -----------------------------------------------------------
 
@@ -245,11 +245,12 @@ export interface DecompressGzipOptions {
 
 /** Decompress a GZIP byte stream using Web `DecompressionStream("gzip")` with pure-JS `gunzipSync` fallback. */
 export async function decompressGzipAsync(bytes: Uint8Array, options?: DecompressGzipOptions): Promise<Uint8Array> {
-  const maxOut = options?.maxOutputBytes ?? GZIP_MAX_OUT;
+  const opts = given(options, "decompressGzipAsync", "maxOutputBytes", "expectedUncompressedSize") as DecompressGzipOptions;
+  const maxOut = opts.maxOutputBytes ?? GZIP_MAX_OUT;
   if (!Number.isSafeInteger(maxOut) || maxOut < 0) {
-    fail("E-VALUE", `Invalid maxOutputBytes ${String(options?.maxOutputBytes)}.`);
+    fail("E-VALUE", `Invalid maxOutputBytes ${String(opts.maxOutputBytes)}.`);
   }
-  const expected = options?.expectedUncompressedSize;
+  const expected = opts.expectedUncompressedSize;
   if (expected !== undefined) {
     if (!Number.isSafeInteger(expected) || expected < 0) {
       fail("E-STREAM-TRUNCATED", `Invalid expectedUncompressedSize ${String(expected)}.`);
@@ -1125,21 +1126,51 @@ function selectRowRanges(
 
 // ---- Public Reader API ------------------------------------------------------
 
-/**
- * Inspect Parquet file metadata, schema, row-group layout, GeoParquet metadata, statistics,
- * and compression codecs without decoding data pages. HTTP/HTTPS URLs use HTTP Range requests via `fetch`.
- */
-export async function readParquetMetadata(
+const PARQUET_FETCH_OPT_KEYS = ["fetch", "headers", "signal", "initialFetchSize"] as const;
+const PARQUET_READ_OPT_KEYS = [
+  ...PARQUET_FETCH_OPT_KEYS,
+  "columns",
+  "rowStart",
+  "rowEnd",
+  "metadata",
+  "bbox",
+  "geoColumn",
+] as const;
+const PARQUET_TO_LOCAL_OPT_KEYS = [...PARQUET_READ_OPT_KEYS, "local"] as const;
+const PARQUET_WRITE_OPT_KEYS = [
+  "codec",
+  "rowGroupSize",
+  "pageSize",
+  "kvMetadata",
+  "createdBy",
+  "binaryColumns",
+  "geo",
+] as const;
+
+async function readParquetMetadataFromBuf(
+  asyncBuf: AsyncBuffer,
   source: ParquetSource,
-  options: ParquetFetchOptions = {},
+  options: ParquetFetchOptions,
 ): Promise<ParquetFileMetadata> {
-  const asyncBuf = await resolveSource(source, options);
   const initialFetchSize = options.initialFetchSize ?? (typeof source === "string" ? 65_536 : undefined);
   const raw = await parquetMetadataAsync(
     asyncBuf,
     initialFetchSize !== undefined ? { initialFetchSize } : undefined,
   );
   return toPublicMetadata(raw);
+}
+
+/**
+ * Inspect Parquet file metadata, schema, row-group layout, GeoParquet metadata, statistics,
+ * and compression codecs without decoding data pages. HTTP/HTTPS URLs use HTTP Range requests via `fetch`.
+ */
+export async function readParquetMetadata(
+  source: ParquetSource,
+  options?: ParquetFetchOptions,
+): Promise<ParquetFileMetadata> {
+  const opts = given(options, "readParquetMetadata", ...PARQUET_FETCH_OPT_KEYS) as ParquetFetchOptions;
+  const asyncBuf = await resolveSource(source, opts);
+  return readParquetMetadataFromBuf(asyncBuf, source, opts);
 }
 
 function parseSignedBeBigInt(bytes: Uint8Array): bigint {
@@ -1405,11 +1436,11 @@ async function prepareReadInputs(
  */
 export async function readParquet(
   source: ParquetSource,
-  options: ParquetReadOptions = {},
+  options?: ParquetReadOptions,
 ): Promise<Table<DynamicSchema>> {
-  const opts = options;
+  const opts = given(options, "readParquet", ...PARQUET_READ_OPT_KEYS) as ParquetReadOptions;
   const asyncBuf = await resolveSource(source, opts);
-  const fileMeta = opts.metadata ?? (await readParquetMetadata(asyncBuf, opts));
+  const fileMeta = opts.metadata ?? (await readParquetMetadataFromBuf(asyncBuf, source, opts));
   const allCols = fileMeta.columns;
 
   const selectedCols: readonly ParquetColumnMeta[] = opts.columns
@@ -1518,8 +1549,12 @@ export async function parquetToLocal(
   source: ParquetSource,
   options?: ParquetReadOptions & { readonly local?: LocalFrameOptions },
 ): Promise<LocalFrame<DynamicSchema>> {
-  const table = await readParquet(source, options);
-  return toLocal(table, options?.local);
+  const opts = given(options, "parquetToLocal", ...PARQUET_TO_LOCAL_OPT_KEYS) as ParquetReadOptions & {
+    readonly local?: LocalFrameOptions;
+  };
+  const { local, ...readOpts } = opts;
+  const table = await readParquet(source, readOpts);
+  return toLocal(table, local);
 }
 
 // ---- Public Writer API (ClickHouse-compatible schema) -----------------------
@@ -1959,14 +1994,15 @@ function isTableLike(input: unknown): input is Table {
  */
 export function writeParquet(
   input: Table | readonly Record<string, unknown>[],
-  options: ParquetWriteOptions = {},
+  options?: ParquetWriteOptions,
 ): Uint8Array {
-  const codec = options.codec ?? "UNCOMPRESSED";
+  const opts = given(options, "writeParquet", ...PARQUET_WRITE_OPT_KEYS) as ParquetWriteOptions;
+  const codec = opts.codec ?? "UNCOMPRESSED";
   if (codec !== "UNCOMPRESSED" && codec !== "SNAPPY") {
     fail("E-CAPABILITY", `Unsupported Parquet write codec ${JSON.stringify(codec)}; expected "UNCOMPRESSED" or "SNAPPY".`);
   }
-  const binarySet = new Set(options.binaryColumns ?? []);
-  const geoMeta = options.geo ?? parseGeoMetadata(options.kvMetadata);
+  const binarySet = new Set(opts.binaryColumns ?? []);
+  const geoMeta = opts.geo ?? parseGeoMetadata(opts.kvMetadata);
   if (geoMeta) {
     for (const [colName, colMeta] of Object.entries(geoMeta.columns)) {
       if (colMeta.encoding.toUpperCase() === "WKB") binarySet.add(colName);
@@ -2044,11 +2080,11 @@ export function writeParquet(
     columnData.push({ name: spec.name, data });
   }
 
-  const kvEntries: KeyValue[] = options.kvMetadata
-    ? Object.entries(options.kvMetadata).map(([key, value]) => ({ key, value }))
+  const kvEntries: KeyValue[] = opts.kvMetadata
+    ? Object.entries(opts.kvMetadata).map(([key, value]) => ({ key, value }))
     : [];
-  if (options.geo && !options.kvMetadata?.["geo"]) {
-    kvEntries.push({ key: "geo", value: serializeGeoMetadata(options.geo) });
+  if (opts.geo && !opts.kvMetadata?.["geo"]) {
+    kvEntries.push({ key: "geo", value: serializeGeoMetadata(opts.geo) });
   }
   const kvMetadata: KeyValue[] | undefined = kvEntries.length > 0 ? kvEntries : undefined;
 
@@ -2056,10 +2092,10 @@ export function writeParquet(
     columnData,
     schema,
     codec,
-    ...(options.rowGroupSize !== undefined ? { rowGroupSize: options.rowGroupSize } : {}),
-    ...(options.pageSize !== undefined ? { pageSize: options.pageSize } : {}),
+    ...(opts.rowGroupSize !== undefined ? { rowGroupSize: opts.rowGroupSize } : {}),
+    ...(opts.pageSize !== undefined ? { pageSize: opts.pageSize } : {}),
     ...(kvMetadata ? { kvMetadata } : {}),
-    createdBy: options.createdBy ?? "@chdf/chdf/parquet",
+    createdBy: opts.createdBy ?? "@chdf/chdf/parquet",
   });
   return new Uint8Array(buf);
 }

@@ -50,6 +50,8 @@ import { isValidUtf8 } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
 import {
+  basin as openBasin,
+  catalogTable as openCatalogTable,
   deltaLake as openDeltaLake,
   file as openFile,
   iceberg as openIceberg,
@@ -58,8 +60,11 @@ import {
   postgres as openPostgres,
   r2 as openR2,
   s3 as openS3,
+  s3Tables as openS3Tables,
   sqlite as openSqlite,
   url as openUrl,
+  type BasinCatalogOptions,
+  type CatalogTableOptions,
   type FileSourceOptions,
   type IcebergS3SourceOptions,
   type LakeSourceOptions,
@@ -67,6 +72,7 @@ import {
   type PostgresSourceOptions,
   type R2SourceOptions,
   type S3SourceOptions,
+  type S3TablesOptions,
   type S3VirtualColumnsSpec,
   type SqliteSourceOptions,
   type UrlSourceOptions,
@@ -308,6 +314,15 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   /** Open a Delta Lake table as an attached `Frame` via `@chdf/chdf/sources`. */
   deltaLake<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
   deltaLake<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open an Amazon S3 Tables Iceberg table mounted via `DataLakeCatalog` as an attached `Frame` via `@chdf/chdf/sources`. */
+  s3Tables<S extends Schema = DynamicSchema>(options: S3TablesOptions<undefined>): Promise<Frame<S>>;
+  s3Tables<Spec extends SchemaSpec>(options: S3TablesOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open a catalog-backed `DataLakeCatalog` table (Glue, Polaris, Lakekeeper, Nessie, R2 Data Catalog) as an attached `Frame` via `@chdf/chdf/sources`. */
+  catalogTable<S extends Schema = DynamicSchema>(options: CatalogTableOptions<undefined>): Promise<Frame<S>>;
+  catalogTable<Spec extends SchemaSpec>(options: CatalogTableOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open a Cloudflare Basin Catalog (R2 Data Catalog) table as an attached `Frame` via `@chdf/chdf/sources`. */
+  basin<S extends Schema = DynamicSchema>(options: BasinCatalogOptions<undefined>): Promise<Frame<S>>;
+  basin<Spec extends SchemaSpec>(options: BasinCatalogOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   /** Re-introspect the embedded catalog so `conn.db`, `conn.catalogVersion`, and `conn.info()` reflect newly created or dropped tables (decision 0186). */
   refresh(): Promise<void>;
   /**
@@ -521,6 +536,12 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     return cur;
   };
 
+  const isNullableExt = (d: ResultTable["columns"][number]["dtype"]): boolean => {
+    let cur = d;
+    while (cur.kind === "lowCardinality") cur = cur.inner;
+    return cur.kind === "nullable";
+  };
+
   const tryBuildArrowColumns = (part: ExternalTablePart): ChdbArrowColumnInput[] | null => {
     if (part.rowCount === 0 || part.format === "RowBinary") return null;
     const tbl = getExternalPartTable(part) as ResultTable | undefined;
@@ -529,7 +550,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     for (const colInfo of tbl.columns) {
       const base = unwrapExtBase(colInfo.dtype);
       const col = tbl.col(colInfo.name as never);
-      const hasNulls = col.nullCount > 0;
+      const hasNulls = isNullableExt(colInfo.dtype) || col.nullCount > 0;
       const nulls = hasNulls ? new Array<boolean>(tbl.numRows) : null;
       if (base.kind === "int" && base.bits === 32 && base.signed) {
         const data = new Int32Array(tbl.numRows);
@@ -627,10 +648,14 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
           i++;
         }
         if ((prevKw === "FROM" || prevKw === "JOIN") && targets.has(ident)) {
-          counts.set(ident, (counts.get(ident) ?? 0) + 1);
-          if (rewrite?.has(ident)) {
-            out += `${sqlText.slice(last, start)}arrowstream('${ident}')`;
-            last = i;
+          let look = i;
+          while (look < n && /\s/.test(sqlText[look]!)) look++;
+          if (sqlText[look] !== ".") {
+            counts.set(ident, (counts.get(ident) ?? 0) + 1);
+            if (rewrite?.has(ident)) {
+              out += `${sqlText.slice(last, start)}arrowstream('${ident}')`;
+              last = i;
+            }
           }
         }
         prevKw = "";
@@ -1904,6 +1929,18 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       deltaLake: async (lakeOpts: LakeSourceOptions<SchemaSpec | undefined>) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
         return openDeltaLake(currentConn as unknown as AnyConnection, lakeOpts as never);
+      },
+      s3Tables: async (s3TablesOpts: S3TablesOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openS3Tables(currentConn as unknown as AnyConnection, s3TablesOpts as never);
+      },
+      catalogTable: async (catalogOpts: CatalogTableOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openCatalogTable(currentConn as unknown as AnyConnection, catalogOpts as never);
+      },
+      basin: async (basinOpts: BasinCatalogOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openBasin(currentConn as unknown as AnyConnection, basinOpts as never);
       },
       refresh: refreshFn,
       seedCatalog: seedCatalogFn,

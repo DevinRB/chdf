@@ -303,20 +303,25 @@ function buildExplorerInlineScript(bootConfig: Readonly<Record<string, unknown>>
 
   function extractPayload(raw){
     if(!isPlainObject(raw)) return null;
-    if(isPlainObject(raw.structuredContent)) return sanitize(raw.structuredContent, 0);
-    if(Array.isArray(raw.rows)) return sanitize(raw, 0);
-    if(Array.isArray(raw.content)){
+    let out = null;
+    if(isPlainObject(raw.structuredContent)) out = sanitize(raw.structuredContent, 0);
+    else if(Array.isArray(raw.rows)) out = sanitize(raw, 0);
+    else if(Array.isArray(raw.content)){
       for(let i = 0; i < raw.content.length; i++){
         const item = raw.content[i];
         if(isPlainObject(item) && item.type === "text" && typeof item.text === "string"){
           try {
             const parsed = JSON.parse(item.text);
-            if(isPlainObject(parsed)) return sanitize(parsed, 0);
+            if(isPlainObject(parsed)){ out = sanitize(parsed, 0); break; }
           } catch {}
         }
       }
     }
-    return sanitize(raw, 0);
+    if(!out) out = sanitize(raw, 0);
+    if(isPlainObject(out) && !isPlainObject(out.receipt) && isPlainObject(raw.receipt)){
+      out.receipt = sanitize(raw.receipt, 0, "receipt");
+    }
+    return out;
   }
 
   function summarizeLedger(ledger){
@@ -603,6 +608,21 @@ function buildExplorerInlineScript(bootConfig: Readonly<Record<string, unknown>>
       chip("result", isTruncated ? "truncated" + (rowCount !== null ? " (" + rowCount + ")" : "") : "complete" + (rowCount !== null ? " (" + rowCount + ")" : ""), isTruncated ? "chip-warn" : "chip-ok", "");
     } else if(rowCount !== null){
       chip("rows", String(rowCount), "", "");
+    }
+
+    if(isPlainObject(payload.receipt) && typeof payload.receipt.receiptHash === "string" && payload.receipt.receiptHash){
+      const r = payload.receipt;
+      const shortHash = r.receiptHash.slice(0, 12) + (r.receiptHash.length > 12 ? "\\u2026" : "");
+      const alg = typeof r.algorithm === "string" && r.algorithm
+        ? r.algorithm
+        : (isPlainObject(r.signature) && typeof r.signature.alg === "string" ? r.signature.alg : "none");
+      const isSigned = r.signed === true || isPlainObject(r.signature) || (alg !== "none" && alg !== "");
+      const statusText = r.verified === true ? "verified" : isSigned ? "signed" : "unsigned";
+      const valText = shortHash + " · " + alg + " · " + statusText;
+      const tipParts = ["receiptHash: " + r.receiptHash, "algorithm: " + alg, "status: " + statusText];
+      if(typeof r.keyId === "string" && r.keyId) tipParts.push("keyId: " + r.keyId);
+      if(typeof r.issuedAt === "string" && r.issuedAt) tipParts.push("issuedAt: " + r.issuedAt);
+      chip("receipt", valText, isSigned || r.verified === true ? "chip-ok" : "", tipParts.join(" | "));
     }
 
     if(Array.isArray(payload.redactedColumns) && payload.redactedColumns.length > 0){

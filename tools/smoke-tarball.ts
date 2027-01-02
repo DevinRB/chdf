@@ -321,8 +321,23 @@ assert.equal(typeof mosaicMod.createHybridPreaggConnector, "function");
 assert.equal(typeof mosaicMod.requestToSearchParams, "function");
 assert.equal(typeof mosaicMod.searchParamsToRequest, "function");
 assert.equal(typeof mosaicMod.createExploreHandler, "function");
+const mConn = mosaicMod.createHybridPreaggConnector([{ sym: "SPY", px: 500, num: 100, den: 2 }], {
+  dimensions: ["sym"],
+  measures: { px: "additive", rate: { kind: "ratio", numerator: "num", denominator: "den" } },
+});
+const mRows = await mConn.query({ type: "json", groupBy: ["sym"], measures: ["px", "rate"] });
+assert.equal(Array.isArray(mRows) && mRows.length === 1 && mRows[0].rate === 50, true);
+const mSp = mosaicMod.requestToSearchParams({ from: "events", by: ["sym"], limit: 10 });
+const mReq = mosaicMod.searchParamsToRequest(mSp);
+assert.equal(mReq.from, "events");
+assert.equal(mReq.limit, 10);
+const mExploreRes = await mosaicMod.createExploreHandler([{ sym: "SPY", px: 500 }], { title: "Smoke Explore" })(
+  new Request("https://app.example.invalid/"),
+);
+assert.equal(mExploreRes.status, 200);
+assert.ok((await mExploreRes.text()).includes("Smoke Explore"));
 
-// 14. Apache Ossie / OSI converter subpath
+// 13. Apache Ossie / OSI converter subpath
 const ossieMod = loaded.get("@chdf/chdf/ossie");
 assert.equal(typeof ossieMod.fromOssie, "function");
 assert.equal(typeof ossieMod.toOssie, "function");
@@ -356,6 +371,18 @@ assert.equal(typeof receiptMod.verifyReceiptChain, "function");
 const smokeLedger = receiptMod.createReceiptLedger({ key: "smoke-key" });
 smokeLedger.append({ payload: { q: "smoke" }, issuedAt: "2027-01-01T00:00:00.000Z", decision: "ALLOW", tool: "run_sealed_query" });
 assert.equal(smokeLedger.verify().ok, true);
+
+// 18. Spatial analytics, H3 & WKB/WKT codecs subpath
+const geoMod = loaded.get("@chdf/chdf/geo");
+const geoPt = { type: "Point", coordinates: [-122.4194, 37.7749] };
+const geoEwkb = geoMod.toWkb(geoPt, { srid: 4326 });
+const geoDecoded = geoMod.parseWkb(geoEwkb);
+assert.equal(geoDecoded.srid, 4326);
+assert.equal(geoDecoded.geometry.type, "Point");
+assert.equal(geoMod.parseWkt(geoMod.toWkt(geoPt)).type, "Point");
+const geoTile = geoMod.lonLatToTile(-122.4194, 37.7749, 10);
+assert.equal(geoTile.z, 10);
+assert.ok(geoMod.slippyTileBbox(geoTile.z, geoTile.x, geoTile.y).length === 4);
 
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,
@@ -408,6 +435,8 @@ const chdbMod = require("@chdf/chdf/chdb");
 const mcpMod = require("@chdf/chdf/mcp");
 const ddlMod = require("@chdf/chdf/ddl");
 const reactMod = require("@chdf/chdf/react");
+const mosaicMod = require("@chdf/chdf/mosaic");
+const geoMod = require("@chdf/chdf/geo");
 const tsPlugin = require("@chdf/chdf/ts-plugin");
 
 const trades = chdf.tableRef("market", "trades", {
@@ -482,11 +511,31 @@ assert.equal(typeof reactMod.createSealedResource, "function");
 assert.equal(typeof tsPlugin, "function");
 assert.equal(typeof tsPlugin({ typescript: {} }).create, "function");
 
+// Mosaic & Geo functional assertions in CJS
+const cjsGeoPt = { type: "Point", coordinates: [-122.4194, 37.7749] };
+const cjsGeoEwkb = geoMod.toWkb(cjsGeoPt, { srid: 4326 });
+assert.equal(geoMod.parseWkb(cjsGeoEwkb).srid, 4326);
+assert.equal(geoMod.parseWkt(geoMod.toWkt(cjsGeoPt)).type, "Point");
+assert.equal(geoMod.lonLatToTile(-122.4194, 37.7749, 10).z, 10);
+const cjsSp = mosaicMod.requestToSearchParams({ from: "events", by: ["sym"], limit: 5 });
+assert.equal(mosaicMod.searchParamsToRequest(cjsSp).limit, 5);
+
 async function main() {
   const miss = await handler(new Request("https://app.example.invalid/unknown", { method: "POST" }));
   assert.equal(miss.status, 404);
   const hit = await handler(new Request("https://app.example.invalid" + manifest.queries[0].route + "?sym=SPY", { method: "GET" }));
   assert.equal(hit.status, 200);
+
+  const cjsMosaic = mosaicMod.createHybridPreaggConnector([{ sym: "SPY", px: 500, num: 100, den: 2 }], {
+    dimensions: ["sym"],
+    measures: { px: "additive", rate: { kind: "ratio", numerator: "num", denominator: "den" } },
+  });
+  const cjsMosaicRows = await cjsMosaic.query({ type: "json", groupBy: ["sym"], measures: ["px", "rate"] });
+  assert.equal(Array.isArray(cjsMosaicRows) && cjsMosaicRows.length === 1 && cjsMosaicRows[0].rate === 50, true);
+  const cjsExplore = await mosaicMod.createExploreHandler([{ sym: "SPY", px: 500 }], { title: "CJS Explore" })(
+    new Request("https://app.example.invalid/"),
+  );
+  assert.equal(cjsExplore.status, 200);
 
   const transport = chdbMod.createChdbTransport();
   await transport.close();
