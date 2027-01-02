@@ -25,7 +25,6 @@ import type {
   RequestPolicy,
   Roles,
   RollupSpec,
-  RowValue,
   SafeValidateResult,
   Schema,
   SemanticModel,
@@ -52,6 +51,7 @@ import {
   SCALAR_LIT,
   ago,
   bucketRt,
+  buildAfterPredicate,
   concat,
   concatWs,
   count,
@@ -1800,58 +1800,6 @@ function buildWhereExpr(expr: unknown, resolveCol: (col: string) => Ex, depth = 
   return buildWhereClause(resolveCol(clause["col"] as string), clause as unknown as WhereClause);
 }
 
-/** Build a deterministic strict lexicographic keyset pagination predicate from SortKey[] and cursor values (L8). */
-function buildCursorPredicate(frame: Fr, keys: readonly SortKey[], cursor: unknown): Ex {
-  if (!keys.length) fail("E-TYPE", "cursor pagination requires a non-empty orderBy.");
-  const entries = plainEntries(cursor, "cursor", "E-TYPE");
-  const curObj = Object.fromEntries(entries) as Record<string, unknown>;
-  const keyCols: { readonly name: string; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last" }[] = [];
-  const expected = new Set<string>();
-  for (const k of keys) {
-    if (k.expr.kind !== "col") fail("E-TYPE", "cursor pagination requires column sort keys in orderBy.");
-    keyCols.push({ name: k.expr.name, dir: k.dir, nulls: k.nulls });
-    expected.add(k.expr.name);
-    if (!Object.hasOwn(curObj, k.expr.name)) {
-      fail("E-TYPE", `cursor is missing sort key ${JSON.stringify(k.expr.name)}.`, {
-        suggestion: `Provide cursor values for all orderBy columns: [${keys.map((sk) => (sk.expr.kind === "col" ? sk.expr.name : "?")).join(", ")}].`,
-      });
-    }
-  }
-  for (const k of Object.keys(curObj)) {
-    if (!expected.has(k)) {
-      fail("E-TYPE", `cursor contains unexpected key ${JSON.stringify(k)} not present in orderBy.`);
-    }
-  }
-
-  const eqs: Ex[] = [];
-  const terms: Ex[] = [];
-  for (const kc of keyCols) {
-    const col = frame.col(kc.name);
-    const val = curObj[kc.name];
-    let strictAfter: Ex | undefined;
-    let eqHere: Ex;
-    if (val === null) {
-      if (!col.rt.nullable) {
-        fail("E-TYPE", `cursor key ${JSON.stringify(kc.name)} cannot be null for non-nullable column of type ${col.rt.text || col.rt.kind}.`);
-      }
-      eqHere = col.isNull();
-      if (kc.nulls === "first") strictAfter = col.notNull();
-    } else {
-      eqHere = col.eq(val);
-      const cmp = kc.dir === "asc" ? col.gt(val) : col.lt(val);
-      strictAfter = col.rt.nullable && kc.nulls === "last" ? cmp.or(col.isNull()) : cmp;
-    }
-    if (strictAfter !== undefined) {
-      let term = strictAfter;
-      for (let j = eqs.length - 1; j >= 0; j--) term = eqs[j]!.and(term);
-      terms.push(term);
-    }
-    eqs.push(eqHere);
-  }
-  if (!terms.length) return literal(false, t.Bool);
-  return terms.reduce((a, b) => a.or(b));
-}
-
 function validateTimeRangeValue(tr: unknown, what: string): TimeRange {
   const obj = closedKeys(tr, what, new Set(["from", "to"]), "E-IR");
   if (typeof obj["from"] !== "string" || !obj["from"] || typeof obj["to"] !== "string" || !obj["to"]) {
@@ -1865,23 +1813,6 @@ function validateTimeRangeValue(tr: unknown, what: string): TimeRange {
     fail("E-TYPE", `${what}.from (${JSON.stringify(from)}) must not be after ${what}.to (${JSON.stringify(to)}).`);
   }
   return Object.freeze({ from, to });
-}
-
-function collectTopRelRefs(node: Node, out: Set<string>): void {
-  const stack: unknown[] = [node];
-  while (stack.length) {
-    const cur = stack.pop();
-    if (!cur || typeof cur !== "object") continue;
-    if (Array.isArray(cur)) {
-      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
-      continue;
-    }
-    const o = cur as { kind?: unknown; name?: unknown };
-    if (o.kind === "col" && typeof o.name === "string" && o.name.includes(".")) {
-      out.add(o.name.slice(0, o.name.indexOf(".")));
-    }
-    for (const v of Object.values(o)) if (v && typeof v === "object") stack.push(v);
-  }
 }
 
 function stripRelPrefix(node: Node, relName: string): Node {
@@ -1903,285 +1834,11 @@ function stripRelPrefix(node: Node, relName: string): Node {
   return walk(node) as Node;
 }
 
-function collectDottedPathsFromAnyNode(node: Node, out: Set<string>): void {
-  const stack: unknown[] = [node];
-  while (stack.length) {
-    const cur = stack.pop();
-    if (!cur || typeof cur !== "object") continue;
-    if (Array.isArray(cur)) {
-      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
-      continue;
-    }
-    const o = cur as { kind?: unknown; name?: unknown };
-    if (o.kind === "col" && typeof o.name === "string" && o.name.includes(".")) {
-      out.add(o.name);
-    }
-    for (const v of Object.values(o)) if (v && typeof v === "object") stack.push(v);
-  }
-}
-
-interface FanoutMeasureSpec {
-  readonly name: string;
-  readonly ex: Ex;
-}
-
-function tryLowerFanoutSafeSummarize(
-  frame: Fr,
-  spec: SummarizeSpec<any, any, any>,
-  internals: ModelInternals,
-  entry: ModelTableEntry,
-  byItems: readonly unknown[],
-  requestedOrder: readonly { readonly name: string; readonly kind: "named" | "inline"; readonly rawVal?: unknown }[],
-  graph: { readonly neededBase: ReadonlySet<string>; readonly derivedOrder: readonly StoredMeasure[] },
-): Fr | undefined {
-  // Detect any first-hop 1:m / m:n relations referenced by requested measures.
-  const fanoutRels = new Map<string, { readonly rel: Extract<StoredRelation, { kind: "equi" }>; readonly target: ModelTableEntry }>();
-  for (const [rName, rel] of entry.relations) {
-    if (rel.kind === "equi" && (rel.cardinality === "1:m" || rel.cardinality === "m:n")) {
-      const target = internals.byKey.get(tableKey(rel.targetDb, rel.targetTable));
-      if (target) fanoutRels.set(rName, { rel, target });
-    }
-  }
-  if (fanoutRels.size === 0) return undefined;
-
-  // Resolve inline/named measure expressions once against a combined namespace (base + dotted fanout cols).
-  const probeNs: Record<string, Ex> = Object.create(null);
-  for (const c of frame.cols) probeNs[c.name] = frame.col(c.name);
-  for (const [rName, { target }] of fanoutRels) {
-    for (const tc of target.frame.cols) {
-      probeNs[`${rName}.${tc.name}`] = new Ex(Object.freeze({ kind: "col", name: `${rName}.${tc.name}` }), "row", tc.rt);
-    }
-  }
-
-  const baseMeasureEntries: [string, Ex][] = [];
-  const factMeasures = new Map<string, FanoutMeasureSpec[]>();
-  const modelFrames = [frame, ...internals.ordered.map((e) => e.frame)];
-  const safeDotted = new Set<string>();
-  const usedFanoutRels = new Set<string>();
-
-  for (const req of requestedOrder) {
-    if (req.kind === "inline") {
-      const resolved = resolveDeferred(req.rawVal, probeNs);
-      if (!isEx(resolved) || resolved.grain !== "agg") {
-        fail("E-COMBO", `The measure ${JSON.stringify(req.name)} is not a reduction.`);
-      }
-      const refs = new Set<string>();
-      collectTopRelRefs(resolved.node, refs);
-      const hitFanout = [...refs].filter((r) => fanoutRels.has(r));
-      const hitOther = [...refs].filter((r) => !fanoutRels.has(r));
-      if (hitFanout.length > 1 || (hitFanout.length === 1 && (hitOther.length > 0 || [...nodeCols(resolved.node)].some((c) => !c.startsWith(`${hitFanout[0]!}.`))))) {
-        return fail("E-ROLE", `Measure ${JSON.stringify(req.name)} mixes columns from multiple tables across a 1:m/m:n relation; split into separate measures so each fact branch pre-aggregates safely.`);
-      }
-      if (hitFanout.length === 1) {
-        const rn = hitFanout[0]!;
-        usedFanoutRels.add(rn);
-        const list = factMeasures.get(rn) ?? [];
-        list.push({ name: req.name, ex: new Ex(stripRelPrefix(resolved.node, rn), "agg", resolved.rt, false) });
-        factMeasures.set(rn, list);
-      } else {
-        collectDottedPathsFromAnyNode(resolved.node, safeDotted);
-        baseMeasureEntries.push([req.name, resolved]);
-      }
-    } else if (req.name.includes(".")) {
-      const dot = req.name.indexOf(".");
-      const rn = req.name.slice(0, dot);
-      const mn = req.name.slice(dot + 1);
-      const info = fanoutRels.get(rn);
-      if (!info) continue;
-      const mDef = info.target.measures.get(mn);
-      if (!mDef || mDef.kind !== "base") {
-        return fail("E-NAME", `Related table ${tableKey(info.target.database, info.target.table)} has no base measure ${JSON.stringify(mn)}.`);
-      }
-      const replayed = replayNode(mDef.node, info.target.frame.c, modelFrames);
-      usedFanoutRels.add(rn);
-      const list = factMeasures.get(rn) ?? [];
-      list.push({ name: req.name, ex: replayed });
-      factMeasures.set(rn, list);
-    } else if (graph.neededBase.has(req.name)) {
-      const mNode = entry.measures.get(req.name)!.node;
-      collectDottedPathsFromAnyNode(mNode, safeDotted);
-      baseMeasureEntries.push([req.name, replayNode(mNode, probeNs, modelFrames)]);
-    }
-  }
-  for (const baseName of graph.neededBase) {
-    if (!baseMeasureEntries.some(([k]) => k === baseName)) {
-      const mNode = entry.measures.get(baseName)!.node;
-      collectDottedPathsFromAnyNode(mNode, safeDotted);
-      baseMeasureEntries.push([baseName, replayNode(mNode, probeNs, modelFrames)]);
-    }
-  }
-
-  if (usedFanoutRels.size === 0) return undefined;
-
-  // Reject non-string computed `by` items on fanout-safe path for now unless they are plain column names.
-  const byKeys: string[] = [];
-  for (const item of byItems) {
-    if (typeof item !== "string") {
-      return fail("E-ROLE", "Fanout-safe 1:m / multi-fact summarize() currently requires string column/dimension names in `by`.");
-    }
-    if (item.includes(".")) safeDotted.add(item);
-    byKeys.push(item);
-  }
-  collectDottedFromWhere(spec.where, frame, entry, safeDotted);
-
-  // Expand safe m:1/1:1/asof relations and apply where/timeRange/last to base frame.
-  const ctx = expandRelations(internals, entry, frame, [...safeDotted], spec.recordedAt);
-  let filteredBase = ctx.frame;
-  if (spec.last !== undefined) {
-    const tCol = spec.on ?? filteredBase.roles().roles.eventTime;
-    const lastOpts: { on?: string; tz?: string } = {};
-    if (spec.on !== undefined) lastOpts.on = spec.on;
-    if (spec.tz !== undefined && tCol && filteredBase.col(tCol).rt.kind === "date") lastOpts.tz = spec.tz;
-    filteredBase = filteredBase.last(spec.last, Object.keys(lastOpts).length ? lastOpts : undefined);
-  }
-  if (spec.timeRange !== undefined) {
-    const tr = validateTimeRangeValue(spec.timeRange, "summarize() timeRange");
-    const tCol = spec.on ?? filteredBase.roles().roles.eventTime;
-    if (!tCol) fail("E-ROLE", "summarize() with timeRange requires a time column.");
-    filteredBase = filteredBase.filter(filteredBase.col(tCol).between(tr.from, tr.to));
-  }
-  if (spec.where !== undefined) {
-    const items = Array.isArray(spec.where) ? spec.where : [spec.where];
-    const preds: unknown[] = [];
-    const hasCol = (k: string): boolean => k in filteredBase.c || Boolean(entry.dimensions.has(k));
-    for (const item of items) {
-      if (isWhereExprObj(item, hasCol)) preds.push(buildWhereExpr(item, (col) => ctx.resolvePath(col, filteredBase)));
-      else preds.push(item);
-    }
-    if (preds.length) filteredBase = filteredBase.filter(...preds);
-  }
-
-  // Decide between Conformed-Dimension Multi-Fact Join vs Key-Aligned 1:m Pre-Aggregated Subquery Join.
-  const allTargetsHaveByKeys = [...usedFanoutRels].every((rn) => {
-    const { target } = fanoutRels.get(rn)!;
-    const tNames = new Set(target.frame.cols.map((c) => c.name));
-    return byKeys.every((k) => tNames.has(k));
-  });
-
-  const outOrder = [...byKeys, ...requestedOrder.map((r) => r.name)];
-  let resultFrame: Fr;
-
-  if (allTargetsHaveByKeys) {
-    // Path 1: Pre-aggregate base AND each fanout fact table independently by conformed `byKeys`, then join 1:1.
-    const baseAggRec: Record<string, Ex> = Object.create(null);
-    if (baseMeasureEntries.length > 0) {
-      const rCols = ctx.replayCols(filteredBase);
-      for (const [mName, ex] of baseMeasureEntries) {
-        baseAggRec[mName] = replayNode(ex.node, rCols, modelFrames);
-      }
-    } else if (byKeys.length > 0) {
-      baseAggRec["__chdf_base_present"] = count();
-    }
-    const baseAgg =
-      byKeys.length > 0
-        ? filteredBase.groupBy(byKeys).agg(baseAggRec)
-        : (baseMeasureEntries.length > 0 ? filteredBase.agg(baseAggRec) : undefined);
-
-    let joined: Fr | undefined = baseAgg;
-    for (const rn of usedFanoutRels) {
-      const { rel, target } = fanoutRels.get(rn)!;
-      const mList = factMeasures.get(rn)!;
-      const factRec: Record<string, Ex> = Object.create(null);
-      for (const fm of mList) factRec[fm.name] = fm.ex;
-      const factAgg = byKeys.length > 0 ? target.frame.groupBy(byKeys).agg(factRec) : target.frame.agg(factRec);
-      if (!joined) {
-        joined = factAgg;
-      } else if (byKeys.length > 0) {
-        const hasNullableKey = byKeys.some((k) => joined!.col(k).rt.nullable || factAgg.col(k).rt.nullable);
-        joined = joined.join(factAgg, {
-          on: byKeys,
-          how: rel.how,
-          expect: "1:1",
-          ...(hasNullableKey ? { nullsEqual: true } : {}),
-        });
-      } else {
-        joined = joined.crossJoin(factAgg);
-      }
-    }
-    resultFrame = joined!;
-  } else {
-    // Path 2: Key-aligned 1:m pre-aggregated subquery join:
-    // Pre-aggregate each child table by its join right-keys BEFORE joining onto filteredBase, preventing fanout!
-    let baseWithFacts = filteredBase;
-    const outerAggRec: Record<string, Ex> = Object.create(null);
-    const rColsBase = ctx.replayCols(filteredBase);
-    for (const [mName, ex] of baseMeasureEntries) {
-      outerAggRec[mName] = replayNode(ex.node, rColsBase, modelFrames);
-    }
-
-    const tempColsToUse: { readonly outName: string; readonly kind: "sum" | "count" | "min" | "max" | "mean"; readonly colA: string; readonly colB?: string }[] = [];
-    let seq = 0;
-
-    for (const rn of usedFanoutRels) {
-      const { rel, target } = fanoutRels.get(rn)!;
-      const mList = factMeasures.get(rn)!;
-      const rKeys = rel.on.map(([, rk]) => rk);
-      const childAggRec: Record<string, Ex> = Object.create(null);
-      for (const fm of mList) {
-        const node = fm.ex.node;
-        if (node.kind !== "agg" || node.distinct || node.where) {
-          return fail("E-ROLE", `Measure ${JSON.stringify(fm.name)} over 1:m relation ${JSON.stringify(rn)} cannot be decomposed across parent group keys [${byKeys.join(", ")}].`, {
-            suggestion: "Group by conformed dimensions present on both tables, or use additive sum()/count()/min()/max()/mean() measures.",
-          });
-        }
-        if (node.kernel === "sum" || node.kernel === "min" || node.kernel === "max" || node.kernel === "count") {
-          const tmp = `__chdf_f${seq++}`;
-          childAggRec[tmp] = fm.ex;
-          tempColsToUse.push({ outName: fm.name, kind: node.kernel, colA: tmp });
-        } else if (node.kernel === "mean") {
-          const argEx = replayNode(node.args[0]!, target.frame.c, modelFrames);
-          const tmpS = `__chdf_f${seq++}`;
-          const tmpC = `__chdf_f${seq++}`;
-          childAggRec[tmpS] = argEx.sum();
-          childAggRec[tmpC] = argEx.count();
-          tempColsToUse.push({ outName: fm.name, kind: "mean", colA: tmpS, colB: tmpC });
-        } else {
-          return fail("E-ROLE", `Non-decomposable aggregate ${node.kernel}() over 1:m relation ${JSON.stringify(rn)} cannot be safely pre-aggregated onto parent group keys [${byKeys.join(", ")}].`, {
-            suggestion: "Group by conformed dimensions present on both tables, or use sum()/count()/min()/max()/mean().",
-          });
-        }
-      }
-      const childAgg = target.frame.groupBy(rKeys).agg(childAggRec);
-      const onMap: Record<string, string> = Object.create(null);
-      for (const [lk, rk] of rel.on) onMap[lk] = rk;
-      baseWithFacts = baseWithFacts.join(childAgg, {
-        on: onMap,
-        how: rel.how,
-        expect: "m:1",
-        suffix: `__chdf_r${seq}`,
-      });
-    }
-
-    for (const tc of tempColsToUse) {
-      if (tc.kind === "sum") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum();
-      else if (tc.kind === "count") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum().fillNull(0);
-      else if (tc.kind === "min") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).min();
-      else if (tc.kind === "max") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).max();
-      else outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum().div(baseWithFacts.col(tc.colB!).sum());
-    }
-
-    resultFrame = byKeys.length > 0 ? baseWithFacts.groupBy(byKeys).agg(outerAggRec) : baseWithFacts.agg(outerAggRec);
-  }
-
-  for (const dm of graph.derivedOrder) {
-    resultFrame = resultFrame.assign({ [dm.name]: replayNode(dm.node, resultFrame.c, modelFrames) });
-  }
-  resultFrame = resultFrame.select(...outOrder);
-
-  if (spec.having !== undefined) {
-    const hItems = Array.isArray(spec.having) ? spec.having : [spec.having];
-    const hPreds = hItems.map((h) => (isWhereExprObj(h, (k) => k in resultFrame.c) ? buildWhereExpr(h, (col) => resultFrame.col(col)) : h));
-    resultFrame = resultFrame.filter(...hPreds);
-  }
-  if (spec.orderBy !== undefined) {
-    const oItems = Array.isArray(spec.orderBy) ? spec.orderBy : [spec.orderBy];
-    resultFrame = resultFrame.sortBy(...oItems);
-  }
-  if (spec.limit !== undefined) {
-    resultFrame = spec.offset !== undefined ? resultFrame.limit(spec.limit, { offset: spec.offset }) : resultFrame.limit(spec.limit);
-  }
-  return resultFrame;
-}
+const isZeroFilledS4 = (node: Node): boolean =>
+  node.kind === "agg" &&
+  (node.kernel === "count" ||
+    node.kernel === "nunique" ||
+    (node.kernel === "sum" && node.options.minCount === undefined));
 
 function summarizeImpl(
   frame: Fr,
@@ -2196,9 +1853,21 @@ function summarizeImpl(
   const byItems = spec.by === undefined ? [] : Array.isArray(spec.by) ? spec.by : [spec.by];
   const measureItems = Array.isArray(spec.measures) ? spec.measures : [spec.measures];
 
+  // Detect first-hop 1:m / m:n equi relations so multi-fact measures can be classified upfront.
+  const fanoutRels = new Map<string, { readonly rel: Extract<StoredRelation, { kind: "equi" }>; readonly target: ModelTableEntry }>();
+  if (internals && entry) {
+    for (const [rName, rel] of entry.relations) {
+      if (rel.kind === "equi" && (rel.cardinality === "1:m" || rel.cardinality === "m:n")) {
+        const target = internals.byKey.get(tableKey(rel.targetDb, rel.targetTable));
+        if (target) fanoutRels.set(rName, { rel, target });
+      }
+    }
+  }
+
   // Parse requested named measures & inline aggregate records upfront so cross-relation & derived dependencies are known before joining.
   const requestedOrder: { readonly name: string; readonly kind: "named" | "inline"; readonly rawVal?: unknown }[] = [];
   const requestedNamed: string[] = [];
+  const dottedFanoutMeasures = new Map<string, { readonly rn: string; readonly target: ModelTableEntry; readonly def: StoredMeasure }>();
   const seenRequested = new Set<string>();
   for (const item of measureItems) {
     if (typeof item === "string") {
@@ -2206,13 +1875,20 @@ function summarizeImpl(
       if (item.includes(".")) {
         const dot = item.indexOf(".");
         const rn = item.slice(0, dot);
-        const rel = entry!.relations.get(rn);
-        if (!rel || rel.kind !== "equi" || (rel.cardinality !== "1:m" && rel.cardinality !== "m:n")) {
+        const mn = item.slice(dot + 1);
+        const info = !mn.includes(".") ? fanoutRels.get(rn) : undefined;
+        if (!info) {
           const near = nearest(item, [...entry!.measures.keys()]);
           fail("E-NAME", `Table ${tableKey(entry!.database, entry!.table)} has no declared measure ${JSON.stringify(item)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
         }
+        const mDef = info!.target.measures.get(mn);
+        if (!mDef || mDef.kind !== "base") {
+          const near = nearest(mn, [...info!.target.measures.keys()]);
+          fail("E-NAME", `Related table ${tableKey(info!.target.database, info!.target.table)} has no base measure ${JSON.stringify(mn)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        }
         if (seenRequested.has(item)) fail("E-DUPCOL", `summarize() names measure ${JSON.stringify(item)} twice.`);
         seenRequested.add(item);
+        dottedFanoutMeasures.set(item, { rn, target: info!.target, def: mDef! });
         requestedOrder.push({ name: item, kind: "named" });
         continue;
       }
@@ -2238,11 +1914,62 @@ function summarizeImpl(
   if (!requestedOrder.length) fail("E-TYPE", "summarize() requires at least one measure.");
 
   const graph = entry && requestedNamed.length ? resolveMeasureGraph(entry, requestedNamed) : { neededBase: new Set<string>(), derivedOrder: [] as StoredMeasure[] };
+  const modelFrames = internals ? [frame, ...internals.ordered.map((e) => e.frame)] : [frame];
 
-  // Fanout-safe multi-fact / 1:m pre-aggregated CTE/subquery lowering (ADR 0250).
-  if (internals && entry && !preExpanded && spec.every === undefined && !spec.totals && spec.compare === undefined) {
-    const lowered = tryLowerFanoutSafeSummarize(frame, spec, internals, entry, byItems, requestedOrder, graph);
-    if (lowered) return lowered;
+  // Classify 1:m / m:n measures (both declared dotted measures and inline aggregate records) before relation expansion.
+  const factMeasures = new Map<string, { readonly name: string; readonly ex: Ex }[]>();
+  const fanoutInlineNames = new Set<string>();
+  const usedFanoutRels = new Set<string>();
+  const inlineDotted = new Set<string>();
+  if (fanoutRels.size > 0) {
+    for (const [mName, { rn, target, def }] of dottedFanoutMeasures) {
+      usedFanoutRels.add(rn);
+      const list = factMeasures.get(rn) ?? [];
+      list.push({ name: mName, ex: replayNode(def.node, target.frame.c, modelFrames) });
+      factMeasures.set(rn, list);
+    }
+    let probeNs: Record<string, Ex> | undefined;
+    for (const req of requestedOrder) {
+      if (req.kind !== "inline") continue;
+      if (!probeNs) {
+        probeNs = Object.create(null) as Record<string, Ex>;
+        for (const c of frame.cols) probeNs[c.name] = frame.col(c.name);
+        for (const [rName, { target }] of fanoutRels) {
+          for (const tc of target.frame.cols) {
+            probeNs[`${rName}.${tc.name}`] = new Ex(Object.freeze({ kind: "col", name: `${rName}.${tc.name}` }), "row", tc.rt);
+          }
+        }
+      }
+      let resolved: unknown;
+      try {
+        resolved = resolveDeferred(req.rawVal, probeNs);
+      } catch (err) {
+        if (err instanceof ChdfError) throw err;
+        continue;
+      }
+      if (!isEx(resolved) || resolved.grain !== "agg") {
+        fail("E-COMBO", `The measure ${JSON.stringify(req.name)} is not a reduction.`);
+      }
+      const cols = nodeCols(resolved.node);
+      const hitFanout = new Set<string>();
+      for (const c of cols) {
+        const dot = c.indexOf(".");
+        if (dot > 0 && fanoutRels.has(c.slice(0, dot))) hitFanout.add(c.slice(0, dot));
+      }
+      if (hitFanout.size > 1 || (hitFanout.size === 1 && [...cols].some((c) => !c.startsWith(`${[...hitFanout][0]!}.`)))) {
+        fail("E-ROLE", `Measure ${JSON.stringify(req.name)} mixes columns from multiple tables across a 1:m/m:n relation; split into separate measures so each fact branch pre-aggregates safely.`);
+      }
+      if (hitFanout.size === 1) {
+        const rn = [...hitFanout][0]!;
+        usedFanoutRels.add(rn);
+        fanoutInlineNames.add(req.name);
+        const list = factMeasures.get(rn) ?? [];
+        list.push({ name: req.name, ex: new Ex(stripRelPrefix(resolved.node, rn), "agg", resolved.rt, false) });
+        factMeasures.set(rn, list);
+      } else {
+        for (const c of cols) if (c.includes(".")) inlineDotted.add(c);
+      }
+    }
   }
 
   // 1. Collect dotted relation paths from `by`, local derived dimensions, `where`, and needed base measures.
@@ -2250,7 +1977,7 @@ function summarizeImpl(
   if (preExpanded) {
     ctx = preExpanded;
   } else {
-    const dotted = new Set<string>();
+    const dotted = new Set<string>(inlineDotted);
     for (const item of byItems) {
       if (typeof item === "string") {
         if (item.includes(".")) dotted.add(item);
@@ -2344,7 +2071,7 @@ function summarizeImpl(
   // Save pre-aggregation frame for `totals: true`.
   const preAgg = current;
 
-  // 4. Validate companion columns for rollupTargets & explicitly roled model measures.
+  // 4. Validate companion columns for rollupTargets & explicitly roled model measures (including dotted 1:m measures).
   const byNames: string[] = [];
   const bySourceCols = new Set<string>();
   const curReplayCols = current.cols.length ? ctx.replayCols(current) : undefined;
@@ -2378,12 +2105,14 @@ function summarizeImpl(
     }
   }
 
+  const lookupMeasureDef = (name: string): StoredMeasure | undefined =>
+    dottedFanoutMeasures.get(name)?.def ?? entry?.measures.get(name);
   const explicitRoledMeasures: (readonly [string, Measure])[] = [];
   if (entry) {
     for (const req of requestedOrder) {
       if (req.kind === "named") {
-        const def = entry.measures.get(req.name)!;
-        if (def.role) explicitRoledMeasures.push([req.name, def.role]);
+        const def = lookupMeasureDef(req.name);
+        if (def?.role) explicitRoledMeasures.push([req.name, def.role]);
       }
     }
   }
@@ -2404,9 +2133,76 @@ function summarizeImpl(
     }
   }
 
-  // Helper to run base aggregation + derived measures over a source frame (reused for detail, compare prior, and grand total).
-  const modelFrames = internals ? [frame, ...internals.ordered.map((e) => e.frame)] : [frame];
+  // Helper to run base aggregation + fanout-safe multi-fact lowering + derived measures over a source frame
+  // (reused uniformly for detail, compare prior, and grand total).
   const requestedMeasureNames = requestedOrder.map((r) => r.name);
+  const zeroFillS4 = (joined: Fr, mList: readonly { readonly name: string; readonly ex: Ex }[]): Fr => {
+    const fills: Record<string, Ex> = Object.create(null);
+    for (const fm of mList) {
+      if (!isZeroFilledS4(fm.ex.node)) continue;
+      const c = joined.col(fm.name);
+      if (c.rt.nullable) fills[fm.name] = c.fillNull(c.rt.kind === "decimal" ? "0" : 0);
+    }
+    return Object.keys(fills).length ? joined.assign(fills) : joined;
+  };
+  const assertParentUnique = (probeFrame: Fr, rn: string, rel: Extract<StoredRelation, { kind: "equi" }>): void => {
+    if (probeFrame.advise().some((a) => a.code === "A-FANOUT")) {
+      const lkList = rel.on.map(([lk]) => lk).join(", ");
+      fail(
+        "E-LAW",
+        `1:m relation ${JSON.stringify(rn)} from ${tableKey(entry!.database, entry!.table)} has no parent uniqueness evidence on [${lkList}] (§8.4): summarize() refuses potential fan-out that would multiply child measures.`,
+        {
+          suggestion: `Declare unique: [${JSON.stringify(rel.on.map(([lk]) => lk))}] on ${entry!.table} in createModel(), annotate entityKeys with uniqueKeys: true, or prove uniqueness with law.unique() / latestBy().`,
+        },
+      );
+    }
+  };
+  const resolveByExprs = (target: Fr, rCols: Record<string, Ex>): { readonly byExprs: Record<string, Ex>; readonly hasComputedBy: boolean } => {
+    const byExprs: Record<string, Ex> = Object.create(null);
+    let hasComputedBy = false;
+    for (const item of byItems) {
+      if (typeof item === "string") {
+        if (item.includes(".")) {
+          byExprs[item] = ctx.resolvePath(item, target);
+          hasComputedBy = true;
+        } else if (entry?.dimensions.has(item)) {
+          byExprs[item] = replayNode(entry.dimensions.get(item)!.node, rCols, modelFrames);
+          hasComputedBy = true;
+        } else {
+          byExprs[item] = target.col(item);
+        }
+      } else if (isPlainRecord(item)) {
+        for (const [alias, rawVal] of Object.entries(item)) {
+          byExprs[alias] = row(resolveDeferred(rawVal, target.cols.length ? rCols : undefined), `The group key ${alias}`);
+          hasComputedBy = true;
+        }
+      }
+    }
+    return { byExprs, hasComputedBy };
+  };
+  const resolveBaseRecord = (target: Fr, rCols: Record<string, Ex>, cntName?: string): Record<string, Ex> => {
+    const rec: Record<string, Ex> = Object.create(null);
+    for (const req of requestedOrder) {
+      if (dottedFanoutMeasures.has(req.name) || fanoutInlineNames.has(req.name)) continue;
+      if (req.kind === "inline") {
+        const resolved = resolveDeferred(req.rawVal, target.cols.length ? rCols : undefined);
+        if (!isEx(resolved) || resolved.grain !== "agg") {
+          fail("E-COMBO", `The measure ${JSON.stringify(req.name)} is not a reduction.`);
+        }
+        rec[req.name] = resolved;
+      } else if (graph.neededBase.has(req.name)) {
+        rec[req.name] = replayNode(entry!.measures.get(req.name)!.node, rCols, modelFrames);
+      }
+    }
+    for (const baseName of graph.neededBase) {
+      if (!(baseName in rec)) {
+        rec[baseName] = replayNode(entry!.measures.get(baseName)!.node, rCols, modelFrames);
+      }
+    }
+    if (cntName !== undefined) rec[cntName] = count();
+    return rec;
+  };
+
   const runAgg = (
     src: Fr,
     wholeFrame: boolean,
@@ -2418,95 +2214,284 @@ function summarizeImpl(
       work = work.filter(work.col(timeCol).notNull());
     }
     const rCols = ctx.replayCols(work);
-    const byExprs: Record<string, Ex> = Object.create(null);
-    let hasComputedBy = false;
-    if (!wholeFrame) {
-      for (const item of byItems) {
-        if (typeof item === "string") {
-          if (item.includes(".")) {
-            byExprs[item] = ctx.resolvePath(item, work);
-            hasComputedBy = true;
-          } else if (entry?.dimensions.has(item)) {
-            byExprs[item] = replayNode(entry.dimensions.get(item)!.node, rCols, modelFrames);
-            hasComputedBy = true;
-          } else {
-            byExprs[item] = work.col(item);
-          }
-        } else if (isPlainRecord(item)) {
-          for (const [alias, rawVal] of Object.entries(item)) {
-            byExprs[alias] = row(resolveDeferred(rawVal, work.cols.length ? rCols : undefined), `The group key ${alias}`);
-            hasComputedBy = true;
-          }
-        }
-      }
-    }
+    const { byExprs, hasComputedBy } = wholeFrame ? { byExprs: Object.create(null) as Record<string, Ex>, hasComputedBy: false } : resolveByExprs(work, rCols);
 
-    const baseRecord: Record<string, Ex> = Object.create(null);
-    // Preserve requested order for base measures, then append any hidden dependency base measures.
-    for (const req of requestedOrder) {
-      if (req.kind === "inline") {
-        const resolved = resolveDeferred(req.rawVal, work.cols.length ? rCols : undefined);
-        if (!isEx(resolved) || resolved.grain !== "agg") {
-          fail("E-COMBO", `The measure ${JSON.stringify(req.name)} is not a reduction.`);
-        }
-        baseRecord[req.name] = resolved;
-      } else if (graph.neededBase.has(req.name)) {
-        baseRecord[req.name] = replayNode(entry!.measures.get(req.name)!.node, rCols, modelFrames);
-      }
-    }
-    for (const baseName of graph.neededBase) {
-      if (!(baseName in baseRecord)) {
-        baseRecord[baseName] = replayNode(entry!.measures.get(baseName)!.node, rCols, modelFrames);
-      }
-    }
     let cntName: string | undefined;
     if (wholeFrame && requireNonEmpty) {
       cntName = "__chdf_cnt";
-      while (cntName in baseRecord || requestedMeasureNames.includes(cntName)) cntName += "_";
-      baseRecord[cntName] = count();
+      while (cntName in work.c || requestedMeasureNames.includes(cntName)) cntName += "_";
     }
+    const baseRecord = resolveBaseRecord(work, rCols, cntName);
+
+    const runBaseAgg = (
+      aggSrc: Fr,
+      rec: Record<string, Ex>,
+      srcByExprs: Record<string, Ex>,
+      srcHasComputedBy: boolean,
+    ): { readonly frame: Fr; readonly outputKeys: string[] } => {
+      if (wholeFrame) {
+        let out = aggSrc.agg(rec);
+        if (cntName !== undefined) out = out.filter(out.col(cntName).gt(0));
+        return { frame: out, outputKeys: [] };
+      }
+      if (spec.every !== undefined) {
+        if (!timeCol) {
+          const why = roleDropNote(aggSrc.roles().dropped, ["eventTime"]);
+          fail("E-ROLE", `summarize() with every requires a time column, but no { on } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
+            suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+          });
+        }
+        let out: Fr;
+        if (overrideBucket) {
+          const groupRecord: Record<string, Ex> = Object.create(null);
+          groupRecord[timeCol] = overrideBucket(aggSrc);
+          for (const name of byNames) groupRecord[name] = srcByExprs[name]!;
+          out = aggSrc.groupBy(groupRecord).agg(rec);
+        } else {
+          let resWork = aggSrc;
+          if (srcHasComputedBy) {
+            const assigned: Record<string, Ex> = Object.create(null);
+            for (const name of byNames) if (!(name in resWork.c) || srcByExprs[name] !== resWork.c[name]) assigned[name] = srcByExprs[name]!;
+            if (Object.keys(assigned).length) resWork = resWork.assign(assigned);
+          }
+          const resampleOpts: { on: string; by?: readonly string[]; tz?: string } = { on: timeCol };
+          if (byNames.length) resampleOpts.by = byNames;
+          if (spec.tz !== undefined) resampleOpts.tz = spec.tz;
+          out = resWork.resample(spec.every, resampleOpts).agg(rec);
+        }
+        return { frame: out, outputKeys: [timeCol, ...byNames] };
+      }
+      if (byNames.length) {
+        return {
+          frame: (srcHasComputedBy ? aggSrc.groupBy(srcByExprs) : aggSrc.groupBy(byNames)).agg(rec),
+          outputKeys: byNames,
+        };
+      }
+      return { frame: aggSrc.agg(rec), outputKeys: [] };
+    };
 
     let aggOut: Fr;
     let outputKeys: string[];
-    if (wholeFrame) {
-      aggOut = work.agg(baseRecord);
-      if (cntName !== undefined) aggOut = aggOut.filter(aggOut.col(cntName).gt(0));
-      outputKeys = [];
-    } else if (spec.every !== undefined) {
-      if (!timeCol) {
+    if (usedFanoutRels.size === 0) {
+      const res = runBaseAgg(work, baseRecord, byExprs, hasComputedBy);
+      aggOut = res.frame;
+      outputKeys = res.outputKeys;
+    } else {
+      if (!wholeFrame && spec.every !== undefined && !timeCol) {
         const why = roleDropNote(work.roles().dropped, ["eventTime"]);
         fail("E-ROLE", `summarize() with every requires a time column, but no { on } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
           suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }
-      if (overrideBucket) {
-        const groupRecord: Record<string, Ex> = Object.create(null);
-        groupRecord[timeCol] = overrideBucket(work);
-        for (const name of byNames) groupRecord[name] = byExprs[name]!;
-        aggOut = work.groupBy(groupRecord).agg(baseRecord);
-      } else {
-        let resWork = work;
-        if (hasComputedBy) {
-          const assigned: Record<string, Ex> = Object.create(null);
-          for (const name of byNames) if (!(name in resWork.c) || byExprs[name] !== resWork.c[name]) assigned[name] = byExprs[name]!;
-          if (Object.keys(assigned).length) resWork = resWork.assign(assigned);
+      outputKeys = wholeFrame ? [] : spec.every !== undefined ? [timeCol!, ...byNames] : byNames;
+      const hasBaseMeasures = Object.keys(baseRecord).length > 0;
+      const makeMarkerName = (): string => {
+        let m = "__chdf_base_present";
+        while (m in baseRecord || outputKeys.includes(m) || requestedMeasureNames.includes(m)) m += "_";
+        return m;
+      };
+
+      if (wholeFrame || outputKeys.length === 0) {
+        // Path 0: Ungrouped or `totals: true` — scope each child branch via semiJoin(work, rel.on), aggregate, then crossJoin.
+        let joined: Fr | undefined = hasBaseMeasures ? runBaseAgg(work, baseRecord, byExprs, hasComputedBy).frame : undefined;
+        for (const rn of usedFanoutRels) {
+          const { rel, target } = fanoutRels.get(rn)!;
+          const mList = factMeasures.get(rn)!;
+          const rToL: Record<string, string> = Object.create(null);
+          for (const [lk, rk] of rel.on) rToL[rk] = lk;
+          const factRec: Record<string, Ex> = Object.create(null);
+          for (const fm of mList) factRec[fm.name] = fm.ex;
+          const factAgg = target.frame.semiJoin(work, { on: rToL }).agg(factRec);
+          joined = joined ? joined.crossJoin(factAgg) : factAgg;
         }
-        const resampleOpts: { on: string; by?: readonly string[]; tz?: string } = { on: timeCol };
-        if (byNames.length) resampleOpts.by = byNames;
-        if (spec.tz !== undefined) resampleOpts.tz = spec.tz;
-        aggOut = resWork.resample(spec.every, resampleOpts).agg(baseRecord);
+        aggOut = joined!;
+      } else {
+        const allPlainDirectBy =
+          spec.every === undefined &&
+          byItems.length > 0 &&
+          byItems.every((item) => typeof item === "string" && !item.includes(".") && !entry?.dimensions.has(item));
+        const isPath1a =
+          allPlainDirectBy &&
+          [...usedFanoutRels].every((rn) => {
+            const leftKeySet = new Set(fanoutRels.get(rn)!.rel.on.map(([lk]) => lk));
+            return byNames.every((k) => leftKeySet.has(k));
+          });
+        const allTargetsHaveOutputKeys =
+          !isPath1a &&
+          [...usedFanoutRels].every((rn) => {
+            const tNames = new Set(fanoutRels.get(rn)!.target.frame.cols.map((c) => c.name));
+            return outputKeys.every((k) => tNames.has(k));
+          });
+
+        if (isPath1a) {
+          // Path 1a: Grouping solely by rel.on left-keys — semiJoin scopes child to filtered parent (safe for both 1:m and m:n).
+          const baseRec = hasBaseMeasures ? baseRecord : { [makeMarkerName()]: count() };
+          let joined = runBaseAgg(work, baseRec, byExprs, hasComputedBy).frame;
+          for (const rn of usedFanoutRels) {
+            const { rel, target } = fanoutRels.get(rn)!;
+            const mList = factMeasures.get(rn)!;
+            const rToL: Record<string, string> = Object.create(null);
+            const lToR = new Map<string, string>();
+            for (const [lk, rk] of rel.on) {
+              rToL[rk] = lk;
+              lToR.set(lk, rk);
+            }
+            const scoped = target.frame.semiJoin(work, { on: rToL });
+            const childGroupRec: Record<string, Ex> = Object.create(null);
+            for (const k of outputKeys) childGroupRec[k] = scoped.col(lToR.get(k)!);
+            const factRec: Record<string, Ex> = Object.create(null);
+            for (const fm of mList) factRec[fm.name] = fm.ex;
+            const factAgg = scoped.groupBy(childGroupRec).agg(factRec);
+            const hasNullableKey = outputKeys.some((k) => joined.col(k).rt.nullable || factAgg.col(k).rt.nullable);
+            joined = joined.leftJoin(factAgg, { on: outputKeys, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
+            joined = zeroFillS4(joined, mList);
+          }
+          aggOut = joined;
+        } else if (allTargetsHaveOutputKeys) {
+          // Path 1b: Conformed-dimension 1:m — bridge filtered unique parent keys + group keys onto child via rel.on (m:1),
+          // so parent filters/timeRange/last/RLS and rel.on are strictly honored while supporting non-additive aggs (e.g. nunique).
+          for (const rn of usedFanoutRels) {
+            if (fanoutRels.get(rn)!.rel.cardinality === "m:n") {
+              fail("E-ROLE", `m:n relation ${JSON.stringify(rn)} cannot be aggregated by parent grain [${outputKeys.join(", ")}] without grouping by its join keys: parent multiplicity would fan out child measures.`);
+            }
+          }
+          const baseRec = hasBaseMeasures ? baseRecord : { [makeMarkerName()]: count() };
+          let joined = runBaseAgg(work, baseRec, byExprs, hasComputedBy).frame;
+          const bridgeWork =
+            spec.every !== undefined && !overrideBucket && work.col(timeCol!).rt.nullable
+              ? work.filter(work.col(timeCol!).notNull())
+              : work;
+          const bCols = ctx.replayCols(bridgeWork);
+          const bByExprs = resolveByExprs(bridgeWork, bCols).byExprs;
+          for (const rn of usedFanoutRels) {
+            const { rel, target } = fanoutRels.get(rn)!;
+            const mList = factMeasures.get(rn)!;
+            const rToL: Record<string, string> = Object.create(null);
+            const bridgeSel: Record<string, Ex> = Object.create(null);
+            for (const [lk, rk] of rel.on) {
+              rToL[rk] = lk;
+              bridgeSel[lk] = bridgeWork.col(lk);
+            }
+            const pbAliases: string[] = [];
+            for (let i = 0; i < outputKeys.length; i++) {
+              const k = outputKeys[i]!;
+              let pbName = `__chdf_pb${i}`;
+              while (pbName in bridgeSel || pbName in target.frame.c) pbName += "_";
+              pbAliases.push(pbName);
+              if (spec.every !== undefined && i === 0) {
+                bridgeSel[pbName] = overrideBucket
+                  ? overrideBucket(bridgeWork)
+                  : (bridgeWork.col(timeCol!) as unknown as { dt: { floor(ev: unknown, opts?: unknown): Ex } }).dt.floor(
+                      spec.every,
+                      spec.tz !== undefined ? { tz: spec.tz } : undefined,
+                    );
+              } else {
+                bridgeSel[pbName] = bByExprs[k]!;
+              }
+            }
+            const parentBridge = bridgeWork.select(bridgeSel);
+            const probeJoin = target.frame.join(parentBridge, { on: rToL, how: "inner", suffix: "__chdf_pb" });
+            assertParentUnique(probeJoin, rn, rel);
+            const joinedTarget = target.frame.join(parentBridge, { on: rToL, how: "inner", expect: "m:1", suffix: "__chdf_pb" });
+            const childGroupRec: Record<string, Ex> = Object.create(null);
+            for (let i = 0; i < outputKeys.length; i++) childGroupRec[outputKeys[i]!] = joinedTarget.col(pbAliases[i]!);
+            const factRec: Record<string, Ex> = Object.create(null);
+            for (const fm of mList) factRec[fm.name] = fm.ex;
+            const factAgg = joinedTarget.groupBy(childGroupRec).agg(factRec);
+            const hasNullableKey = outputKeys.some((k) => joined.col(k).rt.nullable || factAgg.col(k).rt.nullable);
+            joined = joined.leftJoin(factAgg, { on: outputKeys, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
+            joined = zeroFillS4(joined, mList);
+          }
+          aggOut = joined;
+        } else {
+          // Path 2: Key-aligned 1:m pre-aggregated subquery join (decomposable aggs only; strictly LEFT JOIN 1:1 to preserve base rows).
+          let baseWithFacts = work;
+          const tempColsToUse: { readonly outName: string; readonly kind: "sum" | "sumOrNull" | "count" | "min" | "max" | "mean"; readonly colA: string; readonly colB?: string }[] = [];
+          let seq = 0;
+          const nextTmp = (target: ModelTableEntry): string => {
+            let tmp = `__chdf_f${seq++}`;
+            while (tmp in baseWithFacts.c || tmp in target.frame.c) tmp = `__chdf_f${seq++}`;
+            return tmp;
+          };
+
+          for (const rn of usedFanoutRels) {
+            const { rel, target } = fanoutRels.get(rn)!;
+            if (rel.cardinality === "m:n") {
+              fail("E-ROLE", `m:n relation ${JSON.stringify(rn)} cannot be pre-aggregated onto parent grain [${outputKeys.join(", ")}]: parent multiplicity would fan out child measures.`);
+            }
+            const mList = factMeasures.get(rn)!;
+            const rKeys = rel.on.map(([, rk]) => rk);
+            const childAggRec: Record<string, Ex> = Object.create(null);
+            for (const fm of mList) {
+              const node = fm.ex.node;
+              if (node.kind !== "agg" || node.distinct || node.where) {
+                fail("E-ROLE", `Measure ${JSON.stringify(fm.name)} over 1:m relation ${JSON.stringify(rn)} cannot be decomposed across parent group keys [${outputKeys.join(", ")}].`, {
+                  suggestion: "Group by conformed dimensions present on both tables, or use additive sum()/count()/min()/max()/mean() measures.",
+                });
+              }
+              if (node.kernel === "sum") {
+                if (node.options.minCount === undefined) {
+                  const tmp = nextTmp(target);
+                  childAggRec[tmp] = fm.ex;
+                  tempColsToUse.push({ outName: fm.name, kind: "sum", colA: tmp });
+                } else if (node.options.minCount === 1) {
+                  const tmp = nextTmp(target);
+                  childAggRec[tmp] = fm.ex;
+                  tempColsToUse.push({ outName: fm.name, kind: "sumOrNull", colA: tmp });
+                } else {
+                  fail("E-ROLE", `Measure ${JSON.stringify(fm.name)} with minCount ${node.options.minCount} over 1:m relation ${JSON.stringify(rn)} cannot be decomposed across parent group keys [${outputKeys.join(", ")}].`);
+                }
+              } else if (node.kernel === "min" || node.kernel === "max" || node.kernel === "count") {
+                const tmp = nextTmp(target);
+                childAggRec[tmp] = fm.ex;
+                tempColsToUse.push({ outName: fm.name, kind: node.kernel, colA: tmp });
+              } else if (node.kernel === "mean") {
+                const argEx = replayNode(node.args[0]!, target.frame.c, modelFrames);
+                const tmpS = nextTmp(target);
+                const tmpC = nextTmp(target);
+                childAggRec[tmpS] = argEx.sum();
+                childAggRec[tmpC] = argEx.count();
+                tempColsToUse.push({ outName: fm.name, kind: "mean", colA: tmpS, colB: tmpC });
+              } else {
+                fail("E-ROLE", `Non-decomposable aggregate ${node.kernel}() over 1:m relation ${JSON.stringify(rn)} cannot be safely pre-aggregated onto parent group keys [${outputKeys.join(", ")}].`, {
+                  suggestion: "Group by conformed dimensions present on both tables, or use sum()/count()/min()/max()/mean().",
+                });
+              }
+            }
+            const childAgg = target.frame.groupBy(rKeys).agg(childAggRec);
+            const onMap: Record<string, string> = Object.create(null);
+            for (const [lk, rk] of rel.on) onMap[lk] = rk;
+            const probeJoin = baseWithFacts.join(childAgg, { on: onMap, how: "left", expect: "1:m", suffix: `__chdf_r${seq}` });
+            assertParentUnique(probeJoin, rn, rel);
+            baseWithFacts = baseWithFacts.join(childAgg, { on: onMap, how: "left", expect: "1:1", suffix: `__chdf_r${seq}` });
+          }
+
+          const bwfCols = ctx.replayCols(baseWithFacts);
+          const bwfBy = resolveByExprs(baseWithFacts, bwfCols);
+          const outerAggRec = resolveBaseRecord(baseWithFacts, bwfCols, cntName);
+          for (const tc of tempColsToUse) {
+            if (tc.kind === "sum") {
+              outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum();
+            } else if (tc.kind === "sumOrNull") {
+              outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum({ minCount: 1 });
+            } else if (tc.kind === "count") {
+              const cSum = baseWithFacts.col(tc.colA).sum();
+              outerAggRec[tc.outName] = cSum.rt.nullable ? cSum.fillNull(0) : cSum;
+            } else if (tc.kind === "min") {
+              outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).min();
+            } else if (tc.kind === "max") {
+              outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).max();
+            } else {
+              outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum().cast(t.Float64).div(baseWithFacts.col(tc.colB!).sum().nullIf(0).cast(t.Float64));
+            }
+          }
+          aggOut = runBaseAgg(baseWithFacts, outerAggRec, bwfBy.byExprs, bwfBy.hasComputedBy).frame;
+        }
       }
-      outputKeys = [timeCol, ...byNames];
-    } else if (byNames.length) {
-      aggOut = (hasComputedBy ? work.groupBy(byExprs) : work.groupBy(byNames)).agg(baseRecord);
-      outputKeys = byNames;
-    } else {
-      aggOut = work.agg(baseRecord);
-      outputKeys = [];
     }
 
-    // Evaluate derived measures in topological order post-aggregation.
-    if (graph.derivedOrder.length || cntName !== undefined) {
+    // Evaluate derived measures in topological order post-aggregation and enforce exact output column order.
+    if (graph.derivedOrder.length || cntName !== undefined || usedFanoutRels.size > 0) {
       for (const dm of graph.derivedOrder) {
         aggOut = aggOut.assign({ [dm.name]: replayNode(dm.node, aggOut.c, modelFrames) });
       }
@@ -2530,7 +2515,8 @@ function summarizeImpl(
     const propagated: (readonly [string, Measure])[] = [];
     for (const req of requestedOrder) {
       if (req.kind !== "named") continue;
-      const def = entry.measures.get(req.name)!;
+      const def = lookupMeasureDef(req.name);
+      if (!def) continue;
       if (def.role) {
         if (def.role.kind === "none") {
           propagated.push(Object.freeze([req.name, def.role] as const));
@@ -2707,7 +2693,7 @@ function summarizeImpl(
     if (!orderItems.length) fail("E-TYPE", "summarize() cursor pagination requires a non-empty orderBy.");
     const sortProbe = current.sortBy(...orderItems);
     normalizedSortKeys = (sortProbe.node as Extract<PlanNode, { kind: "sort" }>).keys;
-    const cursorPred = buildCursorPredicate(current, normalizedSortKeys, spec.cursor);
+    const cursorPred = buildAfterPredicate(normalizedSortKeys, (name) => current.col(name), spec.cursor);
     current = current.filter(cursorPred).sortBy(...orderItems);
   } else if (orderItems.length) {
     current = current.sortBy(...orderItems);
@@ -3087,6 +3073,13 @@ function validateColumnOrPath(
       }
       const rel = cur.relations.get(hop);
       if (!rel) fail("E-NAME", `Table ${tableKey(cur.database, cur.table)} has no declared relation ${JSON.stringify(hop)}.`);
+      if (rel!.kind === "equi" && (rel!.cardinality === "1:m" || rel!.cardinality === "m:n")) {
+        fail(
+          "E-ROLE",
+          `Relation ${JSON.stringify(hop)} on ${tableKey(cur.database, cur.table)} has cardinality ${rel!.cardinality} and cannot be expanded as a row-level dimension path ${JSON.stringify(col)} (fan-out guard).`,
+          { suggestion: `Aggregate measures from ${hop} in measures (e.g. "${hop}.<measure>") instead of referencing ${JSON.stringify(col)} as a dimension.` },
+        );
+      }
       if (rel!.how === "left") throughLeft = true;
       const next = internals.byKey.get(tableKey(rel!.targetDb, rel!.targetTable));
       if (!next) fail("E-NAME", `Relation ${JSON.stringify(hop)} targets unknown table ${JSON.stringify(tableKey(rel!.targetDb, rel!.targetTable))}.`);
@@ -3606,16 +3599,50 @@ function validateRequestCore(
       });
       if (list) {
         const seenMeasures = new Set<string>();
+        const localValidMeasures: string[] = [];
         for (let i = 0; i < list.length; i++) {
           const m = list[i]!;
           check(`measures[${i}]`, () => {
             if (seenMeasures.has(m)) {
               fail("E-DUPCOL", `AnalyticalRequest.measures lists ${JSON.stringify(m)} twice.`);
             }
-            const def = tbl.measures.get(m);
-            if (!def) {
-              const near = nearest(m, [...tbl.measures.keys()]);
-              fail("E-NAME", `Table ${fullName} has no declared measure ${JSON.stringify(m)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+            let def: StoredMeasure | undefined;
+            if (m.includes(".")) {
+              const dot = m.indexOf(".");
+              const rn = m.slice(0, dot);
+              const mn = m.slice(dot + 1);
+              if (!rn || !mn || mn.includes(".")) {
+                fail("E-NAME", `Table ${fullName} has no declared measure ${JSON.stringify(m)}.`);
+              }
+              if (policy?.maxHops !== undefined && policy.maxHops < 1) {
+                fail("E-BUDGET", `Relation measure ${JSON.stringify(m)} requires 1 hop, exceeding policy maxHops ${policy.maxHops} (L11).`, {
+                  suggestion: "Use a local measure or ask to raise policy.maxHops.",
+                });
+              }
+              if (policy?.allowRelations && !policy.allowRelations.includes(rn)) {
+                fail("E-IR", `Relation ${JSON.stringify(rn)} is not permitted by request policy (L11).`);
+              }
+              const rel = tbl.relations.get(rn);
+              if (!rel || rel.kind !== "equi" || (rel.cardinality !== "1:m" && rel.cardinality !== "m:n")) {
+                const near = nearest(m, [...tbl.measures.keys()]);
+                fail("E-NAME", `Table ${fullName} has no declared measure ${JSON.stringify(m)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+              }
+              const target = internals.byKey.get(tableKey(rel!.targetDb, rel!.targetTable));
+              if (!target) {
+                fail("E-NAME", `Relation ${JSON.stringify(rn)} targets unknown table ${JSON.stringify(tableKey(rel!.targetDb, rel!.targetTable))}.`);
+              }
+              const tDef = target!.measures.get(mn);
+              if (!tDef || tDef.kind !== "base") {
+                const near = nearest(mn, [...target!.measures.keys()]);
+                fail("E-NAME", `Related table ${tableKey(target!.database, target!.table)} has no base measure ${JSON.stringify(mn)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+              }
+              def = tDef!;
+            } else {
+              def = tbl.measures.get(m);
+              if (!def) {
+                const near = nearest(m, [...tbl.measures.keys()]);
+                fail("E-NAME", `Table ${fullName} has no declared measure ${JSON.stringify(m)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+              }
             }
             if (policy?.allowMeasures && !policy.allowMeasures.includes(m)) {
               fail("E-IR", `Measure ${JSON.stringify(m)} is not permitted by request policy (L11).`);
@@ -3624,17 +3651,22 @@ function validateRequestCore(
               fail("E-DUPCOL", `AnalyticalRequest.measures column ${JSON.stringify(m)} collides with grouping column ${JSON.stringify(m)}.`);
             }
             seenMeasures.add(m);
-            selectedMeasureRts.set(m, def!.rt);
-            outputColRts.set(m, def!.rt);
+            const outRt =
+              m.includes(".") && SCALAR_LIT.test(def!.rt.kind) && !isZeroFilledS4(def!.node)
+                ? nullable(def!.rt, true)
+                : def!.rt;
+            selectedMeasureRts.set(m, outRt);
+            outputColRts.set(m, outRt);
             validMeasures.push(m);
+            if (!m.includes(".")) localValidMeasures.push(m);
             if (def!.role) pendingCompanions.push({ path: `measures[${i}]`, colName: m, role: def!.role });
           });
         }
-        if (validMeasures.length) {
+        if (localValidMeasures.length) {
           // Enforce allowRelations / maxHops on any relation paths referenced by requested measures (including derived dependencies),
           // and catch hidden base-measure name collisions with grouping columns before fromRequest().
           check("measures", () => {
-            const graph = resolveMeasureGraph(tbl, validMeasures);
+            const graph = resolveMeasureGraph(tbl, localValidMeasures);
             const measureDotted = new Set<string>();
             for (const bn of graph.neededBase) {
               if (groupColRts.has(bn) || (hasEvery && timeCol !== undefined && bn === timeCol)) {
@@ -4225,6 +4257,10 @@ function validateRequestCore(
                 if (!rt.nullable) {
                   fail("E-TYPE", `AnalyticalRequest.cursor key ${JSON.stringify(k)} cannot be null for non-nullable column of type ${rt.text || rt.kind}.`);
                 }
+              } else if (typeof val === "number" && Number.isNaN(val)) {
+                if (rt.kind !== "float" && rt.kind !== "any") {
+                  fail("E-TYPE", `AnalyticalRequest.cursor key ${JSON.stringify(k)} cannot be NaN for non-float column of type ${rt.text || rt.kind}.`);
+                }
               } else {
                 new Ex(Object.freeze({ kind: "col", name: k }), "row", rt, false).eq(val);
               }
@@ -4332,8 +4368,11 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
   for (const rf of requiredFilters) collectDottedFromWhereExpr(rf, entry, dotted);
   for (const w of req.where ?? []) collectDottedFromWhereExpr(w, entry, dotted);
   if (req.measures?.length) {
-    const graph = resolveMeasureGraph(entry, req.measures);
-    for (const bn of graph.neededBase) collectDottedFromNode(entry.measures.get(bn)!.node, entry.frame.c, dotted);
+    const localMeasures = req.measures.filter((m) => !m.includes("."));
+    if (localMeasures.length) {
+      const graph = resolveMeasureGraph(entry, localMeasures);
+      for (const bn of graph.neededBase) collectDottedFromNode(entry.measures.get(bn)!.node, entry.frame.c, dotted);
+    }
   }
 
   const ctx = expandRelations(internals, entry, entry.frame, [...dotted], req.recordedAt);
@@ -4374,7 +4413,7 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
       if (!orderItems.length) fail("E-TYPE", "AnalyticalRequest.cursor requires a non-empty orderBy.");
       const sortProbe = out.sortBy(...orderItems);
       const keys = (sortProbe.node as Extract<PlanNode, { kind: "sort" }>).keys;
-      const cursorPred = buildCursorPredicate(out, keys, req.cursor);
+      const cursorPred = buildAfterPredicate(keys, (name) => out.col(name), req.cursor);
       out = out.filter(cursorPred).sortBy(...orderItems);
     } else if (orderItems.length) {
       out = out.sortBy(...orderItems);
@@ -4385,10 +4424,8 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     return out;
   }
 
-  const specBy = req.by?.map((dim) => (dim.includes(".") ? { [dim]: ctx.resolvePath(dim, filtered) as unknown as RowValue } : dim));
-
   const shared = {
-    ...(specBy !== undefined ? { by: specBy as any } : {}),
+    ...(req.by !== undefined ? { by: req.by as any } : {}),
     ...(req.having !== undefined ? { having: req.having } : {}),
     ...(req.last !== undefined ? { last: req.last as any } : {}),
     ...(req.timeRange !== undefined ? { timeRange: req.timeRange } : {}),
@@ -5648,14 +5685,14 @@ function createModelImpl(source: unknown, overlay?: unknown): SemanticModel<any,
       const derivedMeasures: Record<string, unknown> = Object.create(null);
       for (const [name, val] of plainEntries(raw, `withDerivedMeasures(${entry.database}.${entry.table})`)) {
         ident(name);
-        if (isEx(val) || typeof val === "object" && val !== null && !isMeasureDefObj(val)) {
-          derivedMeasures[name] = { kind: "derived", expr: () => val };
+        if (typeof val === "function") {
+          derivedMeasures[name] = { kind: "derived", expr: val };
         } else if (isMeasureDefObj(val)) {
           given(val, `withDerivedMeasures(${entry.database}.${entry.table}).${name}`, "expr", "description", "unit", "role");
           const exprVal = val["expr"];
           derivedMeasures[name] = {
             kind: "derived",
-            expr: () => exprVal,
+            expr: typeof exprVal === "function" ? exprVal : () => exprVal,
             ...(val["description"] !== undefined ? { description: val["description"] } : {}),
             ...(val["unit"] !== undefined ? { unit: val["unit"] } : {}),
             ...(val["role"] !== undefined ? { role: val["role"] } : {}),

@@ -9,12 +9,8 @@ import type {
   Column,
   ColumnStorage,
   CursorValue,
-  DateTimePrecision,
-  DateValue,
-  DecimalValue,
   DelimitedWriteOptions,
   DynamicSchema,
-  InstantValue,
   JsOf,
   JsonWriteOptions,
   LocalFrame,
@@ -29,9 +25,11 @@ import type {
 import { getArrowCodec, getToLocal } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
-import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
-import { encodeCursor, registerCursorFactories } from "./cursor.ts";
+import { formatDecimal, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl, encodeCursor } from "./cursor.ts";
 import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatColumnPreview, formatTableHtml, formatTableMarkdown, formatTablePreview, jupyterBundle, type TableMarkdownOptions, type TablePreviewOptions } from "./format.ts";
+
+export { DateValueImpl, DecimalValueImpl, InstantValueImpl };
 
 const MAX_SAFE = 9_007_199_254_740_991n;
 const MIN_SAFE = -9_007_199_254_740_991n;
@@ -83,154 +81,6 @@ export function stringsFromOffsets(bytes: Uint8Array, offsets: Int32Array | BigI
 export function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): string {
   return lenientDecoder().decode(bytes.subarray(start, end));
 }
-
-// ---- Exact scalar value objects (§6.3, L5) ----------------------------------
-
-export class DecimalValueImpl implements DecimalValue {
-  readonly unscaled: bigint;
-  readonly scale: number;
-
-  constructor(unscaled: bigint, scale: number) {
-    this.unscaled = unscaled;
-    this.scale = scale;
-    Object.freeze(this);
-  }
-
-  toString(): string {
-    return formatDecimal(this.unscaled, this.scale);
-  }
-
-  toJSON(_key?: string): string {
-    return this.toString();
-  }
-
-  toNumber(): number {
-    return Number(this.toString());
-  }
-
-  toFixed(digits?: number): string {
-    if (digits === undefined) return this.toString();
-    if (typeof digits !== "number" || !Number.isInteger(digits) || digits < 0 || digits > 100) {
-      fail("E-TYPE", `toFixed() digits must be an integer between 0 and 100, got ${String(digits)}.`);
-    }
-    if (digits === this.scale) return formatDecimal(this.unscaled, digits);
-    if (digits > this.scale) {
-      return formatDecimal(this.unscaled * 10n ** BigInt(digits - this.scale), digits);
-    }
-    const neg = this.unscaled < 0n;
-    const abs = neg ? -this.unscaled : this.unscaled;
-    const factor = 10n ** BigInt(this.scale - digits);
-    let q = abs / factor;
-    if ((abs % factor) * 2n >= factor) q += 1n;
-    return formatDecimal(neg && q > 0n ? -q : q, digits);
-  }
-
-  [INSPECT](): string {
-    return `Decimal(${this.toString()})`;
-  }
-
-  [DENO_INSPECT](): string {
-    return this[INSPECT]();
-  }
-
-  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
-    return jupyterBundle(this[INSPECT]());
-  }
-}
-
-export class InstantValueImpl implements InstantValue {
-  readonly ticks: bigint;
-  readonly precision: DateTimePrecision;
-  readonly tz?: string;
-
-  constructor(ticks: bigint, precision: DateTimePrecision, tz?: string) {
-    this.ticks = ticks;
-    this.precision = precision;
-    if (tz !== undefined) this.tz = tz;
-    Object.freeze(this);
-  }
-
-  get epochMs(): number {
-    if (this.precision <= 3) return Number(this.ticks * 10n ** BigInt(3 - this.precision));
-    const div = 10n ** BigInt(this.precision - 3);
-    let ms = this.ticks / div;
-    if (this.ticks % div < 0n) ms -= 1n;
-    return Number(ms);
-  }
-
-  toDate(): Date {
-    return new Date(this.epochMs);
-  }
-
-  toISOString(): string {
-    return instantISO(this.ticks, this.precision);
-  }
-
-  toJSON(_key?: string): string {
-    return this.toISOString();
-  }
-
-  toString(): string {
-    return this.toISOString();
-  }
-
-  [INSPECT](): string {
-    return `Instant(${this.toISOString()})`;
-  }
-
-  [DENO_INSPECT](): string {
-    return this[INSPECT]();
-  }
-
-  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
-    return jupyterBundle(this[INSPECT]());
-  }
-}
-
-export class DateValueImpl implements DateValue {
-  readonly days: number;
-
-  constructor(days: number) {
-    this.days = days;
-    Object.freeze(this);
-  }
-
-  get epochMs(): number {
-    return this.days * 86_400_000;
-  }
-
-  toDate(): Date {
-    return new Date(this.epochMs);
-  }
-
-  toISOString(): string {
-    return civilDate(BigInt(this.days)).text;
-  }
-
-  toJSON(_key?: string): string {
-    return this.toISOString();
-  }
-
-  toString(): string {
-    return this.toISOString();
-  }
-
-  [INSPECT](): string {
-    return `Date(${this.toISOString()})`;
-  }
-
-  [DENO_INSPECT](): string {
-    return this[INSPECT]();
-  }
-
-  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
-    return jupyterBundle(this[INSPECT]());
-  }
-}
-
-strict(DecimalValueImpl.prototype, { toString: 0, toJSON: 1, toNumber: 0, toFixed: 1 });
-strict(InstantValueImpl.prototype, { toISOString: 0, toString: 0, toDate: 0, toJSON: 1 });
-strict(DateValueImpl.prototype, { toISOString: 0, toString: 0, toDate: 0, toJSON: 1 });
 
 /** Read a 128- or 256-bit integer from little-endian 64-bit limbs. */
 export function readWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, signed: boolean): bigint {
@@ -1151,12 +1001,6 @@ strict(TableImpl.prototype, {
   nextCursor: 1,
   detach: 0,
   toString: "1 maxRows maxColWidth",
-});
-
-registerCursorFactories({
-  makeDecimal: (unscaled, scale) => new DecimalValueImpl(unscaled, scale),
-  makeInstant: (ticks, precision, tz) => new InstantValueImpl(ticks, precision as DateTimePrecision, tz),
-  makeDate: (days) => new DateValueImpl(days),
 });
 
 // ---- Pure Table serialization helpers (shared by TableImpl and src/io.ts; L5, L10, decision 0212) ----

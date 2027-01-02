@@ -207,7 +207,7 @@ import {
   type TypeSpecImpl,
 } from "./types.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
-import { JOIN_LOCAL_OPTS, dispatchJoinLocal } from "./external.ts";
+import { JOIN_LOCAL_OPTS, dispatchJoinLocal, resolveLocalJoinInput } from "./external.ts";
 
 export type { LocalFrame };
 
@@ -8588,12 +8588,29 @@ class LocalFrameImpl {
     const filterStep: LocalStep = { kind: "filter", predicates: frozenPreds };
     const filterPlan: PlanNode = Object.freeze({ kind: "filter", source: sortNode.source, predicates: frozenPreds });
     const nextPlan: PlanNode = Object.freeze({ kind: "sort", source: filterPlan, keys: sortNode.keys });
+    const nextGroupOrigin = this.#groupOrigin
+      ? Object.freeze({
+          ...this.#groupOrigin,
+          detail: new LocalFrameImpl(
+            this.#source,
+            this.#cols,
+            [...this.#steps.slice(0, -1), filterStep],
+            filterPlan,
+            this.#facts,
+            this.#proof,
+            this.#bindings,
+            this.#atMostOneRow,
+            this.#nowNs,
+            this.#ns,
+          ),
+        })
+      : undefined;
     return this.#advance(
       nextPlan,
       this.#cols,
       [...this.#steps.slice(0, -1), filterStep, lastStep],
       [],
-      { facts: this.#facts, proofs: [this.#proof], groupOrigin: this.#groupOrigin, reuseNs: this.#ns },
+      { facts: this.#facts, proofs: [this.#proof], groupOrigin: nextGroupOrigin, reuseNs: this.#ns },
     ) as unknown as LocalFrame;
   }
 
@@ -9611,7 +9628,7 @@ class LocalFrameImpl {
         if (typeof l !== "string" || typeof r !== "string") fail("E-TYPE", "join() on keys must be column names.");
         const lc = this.#has(l);
         const rc = rightFrame.#has(r);
-        if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
+        if (isNonScalarOuterBase(lc.base) || lc.base.kind === "opaque" || isNonScalarOuterBase(rc.base) || rc.base.kind === "opaque") {
           fail("E-CAPABILITY", `Composite join key ${JSON.stringify(l)} is not supported (cast or join on scalar keys).`);
         }
         if (!comparable(lc.rt, rc.rt)) {
@@ -9813,11 +9830,12 @@ class LocalFrameImpl {
   joinLocal(localData: unknown, on: unknown, options?: unknown): LocalFrame {
     return dispatchJoinLocal(this, localData, on, options, (data, opts) => {
       const existing = asLocalFrame(data);
-      return existing
-        ? existing
-        : Array.isArray(data) && opts["schema"] !== undefined
-          ? (toLocal(data, opts["schema"] as SchemaSpec) as unknown as LocalFrameImpl)
-          : (toLocal(data as Table) as unknown as LocalFrameImpl);
+      const checked = resolveLocalJoinInput(data, opts, existing);
+      if (existing) return existing;
+      if (checked !== undefined) return toLocal(checked as Table) as unknown as LocalFrameImpl;
+      return Array.isArray(data) && opts["schema"] !== undefined
+        ? (toLocal(data, opts["schema"] as SchemaSpec) as unknown as LocalFrameImpl)
+        : (toLocal(data as Table) as unknown as LocalFrameImpl);
     }) as LocalFrame;
   }
 
@@ -9839,7 +9857,7 @@ class LocalFrameImpl {
       if (typeof l !== "string" || typeof r !== "string") fail("E-TYPE", "asofJoin() on keys must be column names.");
       const lc = this.#has(l);
       const rc = rightFrame.#has(r);
-      if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
+      if (isNonScalarOuterBase(lc.base) || lc.base.kind === "opaque" || isNonScalarOuterBase(rc.base) || rc.base.kind === "opaque") {
         fail("E-CAPABILITY", `Composite join key ${JSON.stringify(l)} is not supported (cast or join on scalar keys).`);
       }
       if (!comparable(lc.rt, rc.rt)) {

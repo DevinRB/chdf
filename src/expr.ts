@@ -4403,7 +4403,7 @@ const CURSOR_FORBIDDEN = /* @__PURE__ */ new Set(["__proto__", "constructor", "p
 
 /** Build an S2-aware strict lexicographic keyset pagination predicate supporting literals, cursor tokens, and `param`/`param.optional` slots (L8, S2, S26, ADR 0240). */
 export function buildAfterPredicate(
-  keys: readonly { readonly expr: Node; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last" }[],
+  keys: readonly { readonly expr: Node; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last"; readonly collate?: string }[],
   getCol: (name: string) => Ex,
   cursor: unknown,
 ): Ex {
@@ -4425,6 +4425,11 @@ export function buildAfterPredicate(
   const expected = new Set<string>();
   for (const k of keys) {
     if (k.expr.kind !== "col") fail("E-TYPE", "after() cursor pagination requires column sort keys in sortBy().");
+    if (k.collate !== undefined) {
+      fail("E-CAPABILITY", `after() does not support collated sort key ${JSON.stringify(k.expr.name)} (collate ${JSON.stringify(k.collate)}, S19).`, {
+        suggestion: "Use offset pagination or sort without a collation for keyset pagination.",
+      });
+    }
     keyCols.push({ name: k.expr.name, dir: k.dir, nulls: k.nulls });
     expected.add(k.expr.name);
     if (!Object.hasOwn(curObj, k.expr.name)) {
@@ -4452,14 +4457,37 @@ export function buildAfterPredicate(
       }
       eqHere = col.isNull();
       if (kc.nulls === "first") strictAfter = col.notNull();
+    } else if (typeof val === "number" && Number.isNaN(val)) {
+      if (col.rt.kind !== "float" && col.rt.kind !== "any") {
+        fail("E-TYPE", `after() cursor key ${JSON.stringify(kc.name)} cannot be NaN for non-float column of type ${col.rt.text || col.rt.kind}.`);
+      }
+      eqHere = col.isNaN();
+      strictAfter = kc.nulls === "last" ? (col.rt.nullable ? col.isNull() : undefined) : col.isNaN().not();
     } else if (col.rt.nullable && isEx(val) && val.node.kind === "param" && val.rt.nullable) {
       fail("E-PARAM", `after() cannot bind a nullable parameter slot for nullable sort key ${JSON.stringify(kc.name)} because chdf S26 wire parameters are non-nullable.`, {
         suggestion: `Pass a literal/decoded cursor token ({ ${kc.name}: null, ... }) via .after(token), coalesce the sort key before sortBy(), or pass a non-nullable param(${JSON.stringify(val.node.name)}, type).`,
       });
     } else {
+      const isFloat = col.rt.kind === "float";
+      const isOptParam =
+        (val instanceof Placeholder && !val.required) ||
+        (isEx(val) && val.node.kind === "param" && val.node.optional === true);
       eqHere = col.eq(val);
       const cmp = kc.dir === "asc" ? col.gt(val) : col.lt(val);
-      strictAfter = col.rt.nullable && kc.nulls === "last" ? cmp.or(col.isNull()) : cmp;
+      if (kc.nulls === "last" && (col.rt.nullable || isFloat)) {
+        if (isOptParam) {
+          const branches: [Ex, Ex][] = [];
+          if (col.rt.nullable) branches.push([col.isNull(), literal(true, t.Bool)]);
+          if (isFloat) branches.push([col.isNaN(), literal(true, t.Bool)]);
+          strictAfter = when(branches, cmp);
+        } else {
+          strictAfter = cmp;
+          if (isFloat) strictAfter = strictAfter.or(col.isNaN());
+          if (col.rt.nullable) strictAfter = strictAfter.or(col.isNull());
+        }
+      } else {
+        strictAfter = cmp;
+      }
     }
     if (strictAfter !== undefined) {
       let term = strictAfter;

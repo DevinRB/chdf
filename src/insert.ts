@@ -458,13 +458,15 @@ function normalizeInsertCell(
     return Object.freeze({ type: raw["type"], coordinates: normalizeInsertCell(raw["coordinates"], wire, formatDtype(wire), `${colName}.coordinates`, rowIdx, mode) });
   }
   if (base.kind === "string") {
-    if (raw instanceof Uint8Array) {
-      if (base.fixed !== undefined && raw.byteLength > base.fixed) {
-        fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) byte length ${raw.byteLength} exceeds FixedString(${base.fixed}).`);
-      }
-      return raw;
+    if (!(raw instanceof Uint8Array) && typeof raw !== "string") {
+      fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) expected a string.`);
     }
-    if (typeof raw !== "string") fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) expected a string.`);
+    if (base.fixed !== undefined) {
+      const blen = raw instanceof Uint8Array ? raw.byteLength : UTF8_ENC.encode(raw).byteLength;
+      if (blen > base.fixed) {
+        fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) byte length ${blen} exceeds FixedString(${base.fixed}).`);
+      }
+    }
     return raw;
   }
   if (base.kind === "uuid" || base.kind === "ipv4" || base.kind === "ipv6") {
@@ -597,6 +599,26 @@ function tokenizeCheck(expr: string): ChkTok[] | undefined {
   return out;
 }
 
+function applyOrd(d: number, op: string): boolean | undefined {
+  if (op === "=" || op === "==") return d === 0;
+  if (op === "!=" || op === "<>") return d !== 0;
+  if (op === "<") return d < 0;
+  if (op === "<=") return d <= 0;
+  if (op === ">") return d > 0;
+  if (op === ">=") return d >= 0;
+  return undefined;
+}
+
+function cmpBiNum(bi: bigint, n: number): number | undefined {
+  if (Number.isNaN(n)) return undefined;
+  if (!Number.isFinite(n)) return n > 0 ? -1 : 1;
+  const fl = Math.floor(n);
+  const f = BigInt(fl);
+  if (bi < f) return -1;
+  if (bi > f) return 1;
+  return n === fl ? 0 : -1;
+}
+
 function toCmpNum(v: unknown): number | undefined {
   if (typeof v === "number") return Number.isNaN(v) ? undefined : v;
   if (typeof v === "bigint") return Number(v);
@@ -607,32 +629,32 @@ function toCmpNum(v: unknown): number | undefined {
 function cmpCheckVals(a: unknown, b: unknown, op: string): boolean | undefined {
   if (a === null || a === undefined || b === null || b === undefined) return false;
   if (typeof a === "bigint" && typeof b === "bigint") {
-    if (op === "=" || op === "==") return a === b;
-    if (op === "!=" || op === "<>") return a !== b;
-    if (op === "<") return a < b;
-    if (op === "<=") return a <= b;
-    if (op === ">") return a > b;
-    if (op === ">=") return a >= b;
+    return applyOrd(a < b ? -1 : a > b ? 1 : 0, op);
+  }
+  if (typeof a === "bigint" && typeof b === "number") {
+    const d = cmpBiNum(a, b);
+    return d === undefined ? undefined : applyOrd(d, op);
+  }
+  if (typeof a === "number" && typeof b === "bigint") {
+    const d = cmpBiNum(b, a);
+    return d === undefined ? undefined : applyOrd(-d, op);
+  }
+  if (typeof a === "bigint" && isDecimalObj(b)) {
+    const lhs = a * (10n ** BigInt(b.scale));
+    return applyOrd(lhs < b.unscaled ? -1 : lhs > b.unscaled ? 1 : 0, op);
+  }
+  if (isDecimalObj(a) && typeof b === "bigint") {
+    const rhs = b * (10n ** BigInt(a.scale));
+    return applyOrd(a.unscaled < rhs ? -1 : a.unscaled > rhs ? 1 : 0, op);
   }
   const na = toCmpNum(a);
   const nb = toCmpNum(b);
   if (na !== undefined && nb !== undefined) {
-    if (op === "=" || op === "==") return na === nb;
-    if (op === "!=" || op === "<>") return na !== nb;
-    if (op === "<") return na < nb;
-    if (op === "<=") return na <= nb;
-    if (op === ">") return na > nb;
-    if (op === ">=") return na >= nb;
+    return applyOrd(na < nb ? -1 : na > nb ? 1 : 0, op);
   }
   const sa = isDateObj(a) ? civilDate(BigInt(a.days)).text : isInstantObj(a) ? instantWire(a.ticks, a.precision) : String(a);
   const sb = isDateObj(b) ? civilDate(BigInt(b.days)).text : isInstantObj(b) ? instantWire(b.ticks, b.precision) : String(b);
-  if (op === "=" || op === "==") return sa === sb;
-  if (op === "!=" || op === "<>") return sa !== sb;
-  if (op === "<") return sa < sb;
-  if (op === "<=") return sa <= sb;
-  if (op === ">") return sa > sb;
-  if (op === ">=") return sa >= sb;
-  return undefined;
+  return applyOrd(sa < sb ? -1 : sa > sb ? 1 : 0, op);
 }
 
 /**
@@ -648,11 +670,29 @@ export function evaluateCheckExpression(expression: string, row: Readonly<Record
   const next = (): ChkTok | undefined => toks[pos++];
   const eatKw = (kw: string): boolean => { if (peek()?.k === "kw" && peek()!.v === kw) { pos++; return true; } return false; };
   const eatOp = (op: string): boolean => { if (peek()?.k === "op" && peek()!.v === op) { pos++; return true; } return false; };
+  const evalBinNum = (left: unknown, right: unknown, op: string): unknown => {
+    if (typeof left === "bigint" && typeof right === "bigint") {
+      return op === "*" ? left * right : op === "+" ? left + right : left - right;
+    }
+    if (typeof left === "bigint" || typeof right === "bigint") {
+      const other = typeof left === "bigint" ? right : left;
+      if (typeof other === "number" && Number.isSafeInteger(other)) {
+        const biL = typeof left === "bigint" ? left : BigInt(left as number);
+        const biR = typeof right === "bigint" ? right : BigInt(right as number);
+        return op === "*" ? biL * biR : op === "+" ? biL + biR : biL - biR;
+      }
+      const bi = (typeof left === "bigint" ? left : right) as bigint;
+      if (bi < -9007199254740991n || bi > 9007199254740991n) { unsupported = true; return undefined; }
+    }
+    const a = toCmpNum(left), b = toCmpNum(right);
+    if (a === undefined || b === undefined) { unsupported = true; return undefined; }
+    return op === "*" ? a * b : op === "+" ? a + b : a - b;
+  };
 
   const parsePrimary = (): unknown => {
     const tk = peek();
     if (!tk) { unsupported = true; return undefined; }
-    if (tk.k === "num") { next(); return Number(tk.v); }
+    if (tk.k === "num") { next(); return tk.v.includes(".") ? Number(tk.v) : BigInt(tk.v); }
     if (tk.k === "str") { next(); return tk.v; }
     if (tk.k === "kw" && tk.v === "TRUE") { next(); return true; }
     if (tk.k === "kw" && tk.v === "FALSE") { next(); return false; }
@@ -666,6 +706,7 @@ export function evaluateCheckExpression(expression: string, row: Readonly<Record
     if (tk.k === "op" && tk.v === "-") {
       next();
       const v = parsePrimary();
+      if (typeof v === "bigint") return -v;
       const n = toCmpNum(v);
       if (n === undefined) { unsupported = true; return undefined; }
       return -n;
@@ -681,12 +722,22 @@ export function evaluateCheckExpression(expression: string, row: Readonly<Record
         }
         if (args.length !== 1) { unsupported = true; return undefined; }
         const a0 = args[0];
-        if (fn === "length") return typeof a0 === "string" || Array.isArray(a0) ? a0.length : (a0 === null || a0 === undefined ? 0 : (unsupported = true, undefined));
-        if (fn === "empty") return a0 === null || a0 === undefined || a0 === "" || (Array.isArray(a0) && a0.length === 0);
-        if (fn === "notempty") return !(a0 === null || a0 === undefined || a0 === "" || (Array.isArray(a0) && a0.length === 0));
+        if (fn === "length") {
+          return typeof a0 === "string" ? UTF8_ENC.encode(a0).byteLength
+            : a0 instanceof Uint8Array ? a0.byteLength
+            : Array.isArray(a0) ? a0.length
+            : (a0 === null || a0 === undefined ? 0 : (unsupported = true, undefined));
+        }
+        const isEmpty = a0 === null || a0 === undefined || a0 === "" || (a0 instanceof Uint8Array && a0.byteLength === 0) || (Array.isArray(a0) && a0.length === 0);
+        if (fn === "empty") return isEmpty;
+        if (fn === "notempty") return !isEmpty;
         if (fn === "lower") return typeof a0 === "string" ? a0.toLowerCase() : (unsupported = true, undefined);
         if (fn === "upper") return typeof a0 === "string" ? a0.toUpperCase() : (unsupported = true, undefined);
-        if (fn === "abs") { const n = toCmpNum(a0); return n === undefined ? (unsupported = true, undefined) : Math.abs(n); }
+        if (fn === "abs") {
+          if (typeof a0 === "bigint") return a0 < 0n ? -a0 : a0;
+          const n = toCmpNum(a0);
+          return n === undefined ? (unsupported = true, undefined) : Math.abs(n);
+        }
         unsupported = true;
         return undefined;
       }
@@ -704,10 +755,7 @@ export function evaluateCheckExpression(expression: string, row: Readonly<Record
     let left = parsePrimary();
     while (peek()?.k === "op" && peek()!.v === "*") {
       next();
-      const right = parsePrimary();
-      const a = toCmpNum(left), b = toCmpNum(right);
-      if (a === undefined || b === undefined) { unsupported = true; return undefined; }
-      left = a * b;
+      left = evalBinNum(left, parsePrimary(), "*");
     }
     return left;
   };
@@ -716,10 +764,7 @@ export function evaluateCheckExpression(expression: string, row: Readonly<Record
     let left = parseMul();
     while (peek()?.k === "op" && (peek()!.v === "+" || peek()!.v === "-")) {
       const op = next()!.v;
-      const right = parseMul();
-      const a = toCmpNum(left), b = toCmpNum(right);
-      if (a === undefined || b === undefined) { unsupported = true; return undefined; }
-      left = op === "+" ? a + b : a - b;
+      left = evalBinNum(left, parseMul(), op);
     }
     return left;
   };
@@ -1003,7 +1048,18 @@ export function validateAndPackRowsWithOptions(
       for (const chk of activeChecks) {
         let passed: boolean | undefined;
         if (typeof chk.test === "function") {
-          passed = Boolean(chk.test(checkScope));
+          try {
+            passed = Boolean(chk.test(checkScope));
+          } catch (err) {
+            addErr(r, {
+              rowIndex: absRow,
+              column: chk.name,
+              rule: "check",
+              code: err instanceof ChdfError ? err.code : "E-VALUE",
+              message: `Row ${absRow} CHECK constraint ${JSON.stringify(chk.name)} threw: ${err instanceof ChdfError ? errorDetail(err) : err instanceof Error ? err.message : String(err)}`,
+            });
+            continue;
+          }
         } else if (typeof chk.expression === "string") {
           passed = evaluateCheckExpression(chk.expression, checkScope);
         }
@@ -1177,7 +1233,7 @@ export function buildDeadLetterJsonEachRow(sourceTable: string, rows: readonly Q
       source_table: sourceTable,
       row_index: String(q.rowIndex),
       raw_row: JSON.stringify(toJsonFriendly(q.row, "unsafe")),
-      errors: JSON.stringify(q.errors),
+      errors: JSON.stringify(toJsonFriendly(q.errors, "unsafe")),
     }),
   );
   return UTF8_ENC.encode(`${lines.join("\n")}\n`);
@@ -1190,19 +1246,29 @@ export function validateTableBatch(
   explicitColumns: readonly string[] | undefined,
 ): { readonly table: ResultTable; readonly columns: readonly string[]; readonly normalizedCols: readonly unknown[][] } {
   const sourceNames = table.columns.map((c) => c.name);
-  if (explicitColumns !== undefined && explicitColumns.length !== sourceNames.length) {
-    fail("E-TYPE", `insert({ columns }) specifies ${explicitColumns.length} columns, expected ${sourceNames.length} matching the Table.`);
-  }
+  const srcByName = new Map(table.columns.map((c) => [c.name, c]));
   const { names, targetCols } = resolveInsertColumns(explicitColumns, target.schemaCols, sourceNames, target.label);
+  const allByName = names.every((n) => srcByName.has(n));
+  if (!allByName) {
+    if (names.length !== sourceNames.length) {
+      fail("E-TYPE", `insert({ columns }) specifies ${names.length} columns, expected ${sourceNames.length} matching the Table.`);
+    }
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i]!;
+      if (srcByName.has(n) && sourceNames[i] !== n) {
+        fail("E-NAME", `insert({ columns }) mixes Table column ${JSON.stringify(n)} at a different position with renamed columns; specify columns matching Table names or all positional target names.`);
+      }
+    }
+  }
   const numRows = table.numRows;
   const colInits: ColumnInit[] = [];
   const colArrays: unknown[][] = [];
 
   for (let ci = 0; ci < names.length; ci++) {
-    const srcColInfo = table.columns[ci]!;
+    const targetName = names[ci]!;
+    const srcColInfo = allByName ? srcByName.get(targetName)! : table.columns[ci]!;
     const colHandle = table.col(srcColInfo.name as never);
     const tCol = targetCols?.[ci];
-    const targetName = names[ci]!;
     const srcBase = unwrapDtype(srcColInfo.dtype);
     const readSrcCell = (r: number): unknown => {
       if (colHandle.validity && !isValidBit(colHandle.validity, r)) return null;

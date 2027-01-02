@@ -15,6 +15,9 @@ export function decodeLz4Frame(src: Uint8Array): Uint8Array {
   const view = new DataView(src.buffer, src.byteOffset, len);
   if (view.getUint32(0, true) !== LZ4_MAGIC) fail("E-STREAM-TRUNCATED", "Invalid LZ4 frame magic.");
   const flg = src[4]!;
+  if ((flg & 0xc0) !== 0x40 || (flg & 0x02) !== 0) fail("E-STREAM-TRUNCATED", "Invalid LZ4 frame FLG byte.");
+  const bd = src[5]!;
+  if ((bd & 0x8f) !== 0 || ((bd >>> 4) & 0x07) < 4) fail("E-STREAM-TRUNCATED", "Invalid LZ4 frame BD byte.");
   const hasContentSize = (flg & 0x08) !== 0;
   const hasContentChecksum = (flg & 0x04) !== 0;
   const hasBlockChecksum = (flg & 0x10) !== 0;
@@ -40,10 +43,11 @@ export function decodeLz4Frame(src: Uint8Array): Uint8Array {
   let o = 0;
   const grow = (need: number): void => {
     if (need > LZ4_MAX_OUT) fail("E-STREAM-TRUNCATED", `LZ4 output size ${need} exceeds safety limit.`);
+    if (contentSize >= 0 && need > contentSize) fail("E-STREAM-TRUNCATED", `LZ4 output size ${need} exceeds content size ${contentSize}.`);
     if (need <= out.length) return;
     let cap = out.length || 256;
     while (cap < need) cap *= 2;
-    const next = new Uint8Array(Math.min(cap, LZ4_MAX_OUT));
+    const next = new Uint8Array(Math.min(cap, contentSize >= 0 ? contentSize : LZ4_MAX_OUT));
     next.set(out.subarray(0, o));
     out = next;
   };
@@ -103,6 +107,9 @@ export function decodeLz4Frame(src: Uint8Array): Uint8Array {
     }
   }
   if (hasContentChecksum && p + 4 > len) fail("E-STREAM-TRUNCATED", "LZ4 content checksum truncated.");
+  if (contentSize >= 0 && o !== contentSize) {
+    fail("E-STREAM-TRUNCATED", `LZ4 frame produced ${o} bytes, expected ${contentSize}.`);
+  }
   return out.subarray(0, o);
 }
 
@@ -1024,7 +1031,7 @@ function inflateRawAt(input: Uint8Array, startOffset: number, maxOut: number): {
     return entry >>> 4;
   };
 
-  let out = new Uint8Array(Math.min(Math.max((len - startOffset) * 2, 256), maxOut, 16 * 1024 * 1024));
+  let out = new Uint8Array(Math.min(Math.max((len - startOffset) * 2, 256), maxOut, 64 * 1024));
   let o = 0;
   const grow = (need: number): void => {
     if (need > maxOut) fail("E-VALUE", `Deflate output exceeds maxOutputBytes (${maxOut}).`);
@@ -1133,8 +1140,11 @@ function inflateRawAt(input: Uint8Array, startOffset: number, maxOut: number): {
     if (bfinal === 1) break;
   }
 
-  return { out: out.subarray(0, o), consumed: pos - (bitLen >>> 3) - startOffset };
+  const resOut = o === 0 ? EMPTY_U8 : out.length > 4096 && o * 2 < out.length ? out.slice(0, o) : out.subarray(0, o);
+  return { out: resOut, consumed: pos - (bitLen >>> 3) - startOffset };
 }
+
+const EMPTY_U8 = new Uint8Array(0);
 
 /**
  * Pure-TS bounds-checked RFC 1951 raw DEFLATE decompressor.
@@ -1156,8 +1166,8 @@ export function gunzipSync(input: Uint8Array, options?: InflateOptions): Uint8Ar
   if (len < 10) fail("E-VALUE", "GZIP stream truncated in header.");
   let p = 0;
   let totalOut = 0;
-  let firstMember: Uint8Array | undefined;
-  let parts: Uint8Array[] | undefined;
+  let merged: Uint8Array | undefined;
+  let memberCount = 0;
 
   while (p < len) {
     const memberStart = p;
@@ -1204,23 +1214,26 @@ export function gunzipSync(input: Uint8Array, options?: InflateOptions): Uint8Ar
     if (actualCrc !== expectedCrc) fail("E-VALUE", "GZIP CRC-32 mismatch.");
     if ((out.byteLength >>> 0) !== expectedSize) fail("E-VALUE", "GZIP ISIZE mismatch.");
 
-    totalOut += out.byteLength;
-    if (firstMember === undefined) {
-      firstMember = out;
-    } else {
-      if (!parts) parts = [firstMember];
-      parts.push(out);
+    memberCount++;
+    if (memberCount === 1 && p === len) return out;
+    if (out.byteLength > 0) {
+      const nextTotal = totalOut + out.byteLength;
+      if (!merged) {
+        merged = new Uint8Array(Math.min(Math.max(nextTotal * 2, 256), maxOut));
+      } else if (nextTotal > merged.length) {
+        let cap = merged.length || 256;
+        while (cap < nextTotal) cap *= 2;
+        const grown = new Uint8Array(Math.min(cap, maxOut));
+        grown.set(merged.subarray(0, totalOut));
+        merged = grown;
+      }
+      merged.set(out, totalOut);
+      totalOut = nextTotal;
     }
   }
 
-  if (!parts) return firstMember!;
-  const merged = new Uint8Array(totalOut);
-  let off = 0;
-  for (const part of parts) {
-    merged.set(part, off);
-    off += part.byteLength;
-  }
-  return merged;
+  if (totalOut === 0 || !merged) return EMPTY_U8;
+  return merged.length > 4096 && totalOut * 2 < merged.length ? merged.slice(0, totalOut) : merged.subarray(0, totalOut);
 }
 
 /**

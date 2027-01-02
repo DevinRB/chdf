@@ -1626,24 +1626,69 @@ export function planMigration(
       const codecChanged = (dA?.codec ?? "") !== (dB?.codec ?? "");
       if (!typeChanged && !commentChanged && !defaultChanged && !codecChanged) continue;
 
-      const modifySql = `ALTER TABLE ${qtbl}${cluster} MODIFY COLUMN ${renderColumnAlterDef(cb, dB)}`;
-      if (typeChanged) {
-        const dtypeA = ca.dtype ?? parseDtype(ca.typeText);
-        const dtypeB = cb.dtype ?? parseDtype(cb.typeText);
-        const inKey = ca.keys.sorting || ca.keys.primary || tb.sortingKey.map(normalizeExprForCompare).includes(cb.name) || tb.primaryKey.map(normalizeExprForCompare).includes(cb.name);
-        const safe = isSafeWidening(dtypeA, dtypeB) && !(inKey && becomesNullable(dtypeA, dtypeB));
-        if (safe) {
-          modifyColOps.push(F({ kind: "modify_column", target: `${key}.${cb.name}`, sql: modifySql, destructive: false }));
-        } else if (allowDestructive) {
-          narrowColOps.push(F({ kind: "modify_column_narrowing", target: `${key}.${cb.name}`, sql: modifySql, destructive: true }));
+      const removedDefault = dA?.default !== undefined && dB?.default === undefined;
+      const removedCodec = (dA?.codec ?? "").length > 0 && (dB?.codec ?? "").length === 0;
+      const removedComment = (ca.comment ?? "").length > 0 && (cb.comment ?? "").length === 0;
+      const needsModify =
+        typeChanged ||
+        (defaultChanged && !removedDefault) ||
+        (codecChanged && !removedCodec) ||
+        (commentChanged && !removedComment);
+
+      let typeBlocked = false;
+      if (needsModify) {
+        const modifySql = `ALTER TABLE ${qtbl}${cluster} MODIFY COLUMN ${renderColumnAlterDef(cb, dB)}`;
+        if (typeChanged) {
+          const dtypeA = ca.dtype ?? parseDtype(ca.typeText);
+          const dtypeB = cb.dtype ?? parseDtype(cb.typeText);
+          const inKey = ca.keys.sorting || ca.keys.primary || tb.sortingKey.map(normalizeExprForCompare).includes(cb.name) || tb.primaryKey.map(normalizeExprForCompare).includes(cb.name);
+          const safe = isSafeWidening(dtypeA, dtypeB) && !(inKey && becomesNullable(dtypeA, dtypeB));
+          if (safe) {
+            modifyColOps.push(F({ kind: "modify_column", target: `${key}.${cb.name}`, sql: modifySql, destructive: false }));
+          } else if (allowDestructive) {
+            narrowColOps.push(F({ kind: "modify_column_narrowing", target: `${key}.${cb.name}`, sql: modifySql, destructive: true }));
+          } else {
+            typeBlocked = true;
+            const reason = inKey && becomesNullable(dtypeA, dtypeB)
+              ? `Changing key column ${key}.${cb.name} to Nullable requires table rebuild or allow_nullable_key.`
+              : `Changing column ${key}.${cb.name} from ${ca.typeText} to ${cb.typeText} may narrow or lose data; pass allowDestructive: true to emit MODIFY COLUMN.`;
+            blocked.push(F({ kind: "narrowing_column", target: `${key}.${cb.name}`, reason, sql: modifySql }));
+          }
         } else {
-          const reason = inKey && becomesNullable(dtypeA, dtypeB)
-            ? `Changing key column ${key}.${cb.name} to Nullable requires table rebuild or allow_nullable_key.`
-            : `Changing column ${key}.${cb.name} from ${ca.typeText} to ${cb.typeText} may narrow or lose data; pass allowDestructive: true to emit MODIFY COLUMN.`;
-          blocked.push(F({ kind: "narrowing_column", target: `${key}.${cb.name}`, reason, sql: modifySql }));
+          modifyColOps.push(F({ kind: "modify_column", target: `${key}.${cb.name}`, sql: modifySql, destructive: false }));
         }
-      } else {
-        modifyColOps.push(F({ kind: "modify_column", target: `${key}.${cb.name}`, sql: modifySql, destructive: false }));
+      }
+      if (!typeBlocked) {
+        if (removedDefault) {
+          modifyColOps.push(
+            F({
+              kind: "modify_column",
+              target: `${key}.${cb.name}`,
+              sql: `ALTER TABLE ${qtbl}${cluster} MODIFY COLUMN ${quote(cb.name)} REMOVE ${dA!.default!.kind}`,
+              destructive: false,
+            }),
+          );
+        }
+        if (removedCodec) {
+          modifyColOps.push(
+            F({
+              kind: "modify_column",
+              target: `${key}.${cb.name}`,
+              sql: `ALTER TABLE ${qtbl}${cluster} MODIFY COLUMN ${quote(cb.name)} REMOVE CODEC`,
+              destructive: false,
+            }),
+          );
+        }
+        if (removedComment) {
+          modifyColOps.push(
+            F({
+              kind: "modify_column",
+              target: `${key}.${cb.name}`,
+              sql: `ALTER TABLE ${qtbl}${cluster} MODIFY COLUMN ${quote(cb.name)} REMOVE COMMENT`,
+              destructive: false,
+            }),
+          );
+        }
       }
     }
 
@@ -1821,8 +1866,8 @@ export function planMigration(
     ...createTableOps,
     ...addColOps,
     ...modifyColOps,
-    ...addMetaOps,
     ...dropMetaOps,
+    ...addMetaOps,
     ...narrowColOps,
     ...dropColOps,
     ...dropTableOps,

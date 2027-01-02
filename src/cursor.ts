@@ -1,9 +1,151 @@
 // Pure, compiler-free, zero-`node:*` lossless keyset cursor encoding & decoding (spec §5.2, §12.2; L5, L8, L10; ADR 0240).
 // Shared by `src/result.ts` (`Table.nextCursor`), `src/frame.ts`, `src/local.ts`, `src/sealed.ts`, and `src/index.ts`.
 
-import type { CursorValue, DateValue, DecimalValue, InstantValue } from "../spec/contracts.ts";
-import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
+import type { CursorValue, DateTimePrecision, DateValue, DecimalValue, InstantValue } from "../spec/contracts.ts";
+import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail } from "./errors.ts";
+import { strict } from "./takes.ts";
+
+// Keep cursor.ts decoupled from format.ts and side-effect-free at module load so pack tree-shaking drops it when unused.
+const INSPECT = /* @__PURE__ */ Symbol.for("nodejs.util.inspect.custom");
+const DENO_INSPECT = /* @__PURE__ */ Symbol.for("Deno.customInspect");
+const JUPYTER_DISPLAY = /* @__PURE__ */ Symbol.for("Jupyter.display");
+const scalarJupyter = (plain: string): { readonly "text/plain": string; readonly "text/html": string } => ({
+  "text/plain": plain,
+  "text/html": `<pre><code>${plain}</code></pre>`,
+});
+
+let scalarStrictSealed = false;
+function attachDisplay(proto: object, fmt: (self: any) => string): void {
+  const plain = function (this: unknown): string { return fmt(this); };
+  const jupyter = function (this: unknown): { readonly "text/plain": string; readonly "text/html": string } {
+    return scalarJupyter(fmt(this));
+  };
+  Object.defineProperty(proto, INSPECT, { value: plain, writable: true, configurable: true });
+  Object.defineProperty(proto, DENO_INSPECT, { value: plain, writable: true, configurable: true });
+  Object.defineProperty(proto, JUPYTER_DISPLAY, { value: jupyter, writable: true, configurable: true });
+}
+function ensureScalarStrict(): void {
+  if (scalarStrictSealed) return;
+  scalarStrictSealed = true;
+  attachDisplay(DecimalValueImpl.prototype, (s: DecimalValueImpl) => `Decimal(${s.toString()})`);
+  attachDisplay(InstantValueImpl.prototype, (s: InstantValueImpl) => `Instant(${s.toISOString()})`);
+  attachDisplay(DateValueImpl.prototype, (s: DateValueImpl) => `Date(${s.toISOString()})`);
+  strict(DecimalValueImpl.prototype, { toString: 0, toJSON: 1, toNumber: 0, toFixed: 1 });
+  strict(InstantValueImpl.prototype, { toISOString: 0, toString: 0, toDate: 0, toJSON: 1 });
+  strict(DateValueImpl.prototype, { toISOString: 0, toString: 0, toDate: 0, toJSON: 1 });
+}
+
+// ---- Exact scalar value objects (§6.3, L5) ----------------------------------
+
+export class DecimalValueImpl implements DecimalValue {
+  readonly unscaled: bigint;
+  readonly scale: number;
+
+  constructor(unscaled: bigint, scale: number) {
+    ensureScalarStrict();
+    this.unscaled = unscaled;
+    this.scale = scale;
+    Object.freeze(this);
+  }
+
+  toString(): string {
+    return formatDecimal(this.unscaled, this.scale);
+  }
+
+  toJSON(_key?: string): string {
+    return this.toString();
+  }
+
+  toNumber(): number {
+    return Number(this.toString());
+  }
+
+  toFixed(digits?: number): string {
+    if (digits === undefined) return this.toString();
+    if (typeof digits !== "number" || !Number.isInteger(digits) || digits < 0 || digits > 100) {
+      fail("E-TYPE", `toFixed() digits must be an integer between 0 and 100, got ${String(digits)}.`);
+    }
+    if (digits === this.scale) return formatDecimal(this.unscaled, digits);
+    if (digits > this.scale) {
+      return formatDecimal(this.unscaled * 10n ** BigInt(digits - this.scale), digits);
+    }
+    const neg = this.unscaled < 0n;
+    const abs = neg ? -this.unscaled : this.unscaled;
+    const factor = 10n ** BigInt(this.scale - digits);
+    let q = abs / factor;
+    if ((abs % factor) * 2n >= factor) q += 1n;
+    return formatDecimal(neg && q > 0n ? -q : q, digits);
+  }
+}
+
+export class InstantValueImpl implements InstantValue {
+  readonly ticks: bigint;
+  readonly precision: DateTimePrecision;
+  readonly tz?: string;
+
+  constructor(ticks: bigint, precision: DateTimePrecision, tz?: string) {
+    ensureScalarStrict();
+    this.ticks = ticks;
+    this.precision = precision;
+    if (tz !== undefined) this.tz = tz;
+    Object.freeze(this);
+  }
+
+  get epochMs(): number {
+    if (this.precision <= 3) return Number(this.ticks * 10n ** BigInt(3 - this.precision));
+    const div = 10n ** BigInt(this.precision - 3);
+    let ms = this.ticks / div;
+    if (this.ticks % div < 0n) ms -= 1n;
+    return Number(ms);
+  }
+
+  toDate(): Date {
+    return new Date(this.epochMs);
+  }
+
+  toISOString(): string {
+    return instantISO(this.ticks, this.precision);
+  }
+
+  toJSON(_key?: string): string {
+    return this.toISOString();
+  }
+
+  toString(): string {
+    return this.toISOString();
+  }
+}
+
+export class DateValueImpl implements DateValue {
+  readonly days: number;
+
+  constructor(days: number) {
+    ensureScalarStrict();
+    this.days = days;
+    Object.freeze(this);
+  }
+
+  get epochMs(): number {
+    return this.days * 86_400_000;
+  }
+
+  toDate(): Date {
+    return new Date(this.epochMs);
+  }
+
+  toISOString(): string {
+    return civilDate(BigInt(this.days)).text;
+  }
+
+  toJSON(_key?: string): string {
+    return this.toISOString();
+  }
+
+  toString(): string {
+    return this.toISOString();
+  }
+}
 
 const B64URL_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
@@ -71,7 +213,9 @@ function setDataProp(obj: Record<string, unknown>, key: string, value: unknown):
 function encodeScalar(value: unknown, key: string): unknown {
   if (value === null || typeof value === "boolean" || typeof value === "string") return value;
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) fail("E-TYPE", `Cursor key ${JSON.stringify(key)} cannot contain non-finite number ${String(value)}.`);
+    if (!Number.isFinite(value)) {
+      return { $t: "f", v: Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity" };
+    }
     return Object.is(value, -0) ? 0 : value;
   }
   if (typeof value === "bigint") return { $t: "i", v: value.toString() };
@@ -89,19 +233,6 @@ function encodeScalar(value: unknown, key: string): unknown {
   fail("E-TYPE", `Cursor key ${JSON.stringify(key)} has unsupported value type for lossless cursor encoding.`);
 }
 
-export interface CursorValueFactories {
-  readonly makeDecimal?: (unscaled: bigint, scale: number) => DecimalValue;
-  readonly makeInstant?: (ticks: bigint, precision: number, timezone?: string) => InstantValue;
-  readonly makeDate?: (days: number) => DateValue;
-}
-
-let registeredFactories: CursorValueFactories = {};
-
-/** Register lossless value constructors from `src/result.ts` without introducing a circular runtime dependency. */
-export function registerCursorFactories(factories: CursorValueFactories): void {
-  registeredFactories = factories;
-}
-
 function decodeScalar(raw: unknown, key: string): CursorValue {
   if (raw === null || typeof raw === "boolean" || typeof raw === "string") return raw;
   if (typeof raw === "number") {
@@ -115,6 +246,11 @@ function decodeScalar(raw: unknown, key: string): CursorValue {
   const keys = Object.keys(raw);
   for (const k of keys) {
     if (FORBIDDEN_KEYS.has(k)) fail("E-TYPE", `Cursor token contains forbidden key ${JSON.stringify(k)}.`);
+  }
+  if (tag === "f" && keys.length === 2 && typeof raw["v"] === "string") {
+    if (raw["v"] === "NaN") return Number.NaN;
+    if (raw["v"] === "Infinity") return Number.POSITIVE_INFINITY;
+    if (raw["v"] === "-Infinity") return Number.NEGATIVE_INFINITY;
   }
   if (tag === "i" && keys.length === 2 && typeof raw["v"] === "string" && INT_STR_RE.test(raw["v"])) {
     return BigInt(raw["v"]);
@@ -134,8 +270,7 @@ function decodeScalar(raw: unknown, key: string): CursorValue {
     raw["s"] >= 0 &&
     raw["s"] <= 76
   ) {
-    if (!registeredFactories.makeDecimal) fail("E-INTERNAL", "Cursor DecimalValue factory is not registered.");
-    return registeredFactories.makeDecimal(BigInt(raw["u"]), raw["s"]);
+    return new DecimalValueImpl(BigInt(raw["u"]), raw["s"]);
   }
   if (
     tag === "inst" &&
@@ -148,8 +283,7 @@ function decodeScalar(raw: unknown, key: string): CursorValue {
     raw["p"] <= 9 &&
     (keys.length === 3 || typeof raw["tz"] === "string")
   ) {
-    if (!registeredFactories.makeInstant) fail("E-INTERNAL", "Cursor InstantValue factory is not registered.");
-    return registeredFactories.makeInstant(BigInt(raw["t"]), raw["p"], typeof raw["tz"] === "string" ? raw["tz"] : undefined);
+    return new InstantValueImpl(BigInt(raw["t"]), raw["p"] as DateTimePrecision, typeof raw["tz"] === "string" ? raw["tz"] : undefined);
   }
   if (
     tag === "cd" &&
@@ -157,8 +291,7 @@ function decodeScalar(raw: unknown, key: string): CursorValue {
     typeof raw["d"] === "number" &&
     Number.isSafeInteger(raw["d"])
   ) {
-    if (!registeredFactories.makeDate) fail("E-INTERNAL", "Cursor DateValue factory is not registered.");
-    return registeredFactories.makeDate(raw["d"]);
+    return new DateValueImpl(raw["d"]);
   }
   fail("E-TYPE", `Cursor token contains unrecognized value tag for key ${JSON.stringify(key)}.`);
 }
