@@ -1835,3 +1835,52 @@ test("L12 [fixture]: (Wave E2, #735) analytics sessionize(summarize: true) prese
     db.exec(`DROP TABLE IF EXISTS ${DB}.a735_ev`);
   }
 });
+
+test("§5.6, S1, L9 [fixture]: (#791, ADR 0261) analytics.userPaths preserves genuine NULL middle steps and cohortLtv handles Date cohortTime", () => {
+  const events = toLocal(
+    fromRows(
+      [
+        { user_id: "u1", ts: "2026-01-01T10:00:00Z", event: "view" },
+        { user_id: "u1", ts: "2026-01-01T10:01:00Z", event: null },
+        { user_id: "u1", ts: "2026-01-01T10:02:00Z", event: "buy" },
+        { user_id: "u2", ts: "2026-01-01T10:00:00Z", event: "view" },
+      ],
+      {
+        columns: {
+          user_id: t.String,
+          ts: t.DateTime("UTC"),
+          event: t.Nullable(t.String),
+        },
+      },
+    ),
+  ).withRoles({ entityKeys: ["user_id"], eventTime: "ts", uniqueOrder: true });
+  const paths = userPaths(events, { maxSteps: 3, topN: 10, minCount: 1 }).collect().toObjects();
+  assert.deepEqual(
+    paths.map((r) => r["path"]).sort(),
+    ["view", "view -> null -> buy"],
+  );
+
+  const orders = toLocal(
+    fromRows(
+      [
+        { user_id: "u1", cohort_day: "2026-01-15", ts: "2026-01-15T10:00:00Z", rev: 50 },
+        { user_id: "u1", cohort_day: "2026-01-15", ts: "2026-02-20T10:00:00Z", rev: 70 },
+      ],
+      {
+        columns: {
+          user_id: t.String,
+          cohort_day: t.Date,
+          ts: t.DateTime("UTC"),
+          rev: t.Float64,
+        },
+      },
+    ),
+  );
+  const ltv = cohortLtv(orders, { value: "rev", cohortTime: "cohort_day", unit: "month", maxAge: 2 })
+    .sortBy("age")
+    .collect()
+    .toObjects();
+  assert.ok(ltv.length >= 2);
+  assert.equal(Number(ltv[0]!["cumulative_value"]), 50);
+  assert.equal(Number(ltv[ltv.length - 1]!["cumulative_value"]), 120);
+});

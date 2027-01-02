@@ -4464,3 +4464,20 @@ test("L12 [fixture]: (Wave E2, #735) qf role-defaulted transforms preserve entit
     db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_br`);
   }
 });
+
+test("§5.6, S3 [fixture]: (#791, ADR 0261) qf.solveRoot returns boolean false (never null) for converged when residual is NULL", () => {
+  const inp = toLocal(
+    fromRows(
+      [{ id: 1, y: null as number | null }, { id: 2, y: 4 }],
+      { columns: { id: t.UInt8, y: t.Nullable(t.Float64) } },
+    ),
+  );
+  const out = inp
+    .pipe(solveRoot({ as: "x", f: (r, x) => x.mul(x).sub(r.y!), initial: 1.5 }))
+    .sortBy("id")
+    .collect()
+    .toObjects();
+  assert.equal(out[0]!["x_converged"], false);
+  assert.equal(out[1]!["x_converged"], true);
+  assert.ok(Math.abs(Number(out[1]!["x"]) - 2) < 1e-6);
+});

@@ -37,6 +37,7 @@ function collectOfflineRunnableExamples(): string[] {
     "chdb-parquet/index.ts",
     "ddl-and-writes/index.ts",
     "edge-lakehouse-parquet/index.ts",
+    "geo-spatial/index.ts",
     "grafana-and-dbt/mv-synthesis.ts",
     "mcp-analytics-agent/index.ts",
     "node-quickstart/index.ts",

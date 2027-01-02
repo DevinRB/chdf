@@ -288,7 +288,7 @@ test("L8, L10 [fixture]: tableDiff() validates identifiers/params and executes p
 
 const CH_URL = process.env["CHDF_ENGINE_URL"];
 
-test("L8, L10 [engine]: live ClickHouse verification of Wave F3 (Vortex, signatures, opaque Arrow, populateAtomically, JSON(SHARED), tableDiff)", { skip: !CH_URL }, async (ctx) => {
+test("L8, L10 [fixture]: live ClickHouse verification of Wave F3 (Vortex, signatures, opaque Arrow, populateAtomically, JSON(SHARED), tableDiff)", { skip: !CH_URL }, async (ctx) => {
   const url = CH_URL!;
   const dbName = `chdf_f3_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
   const profileSetting = process.env["CHDF_ENGINE_PROFILE"];

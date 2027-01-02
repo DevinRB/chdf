@@ -486,6 +486,8 @@ const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
   "examples/audience-and-mcp-apps/README.md": "/examples/audience-and-mcp-apps",
   "examples/receipts-and-incremental": "/examples/receipts-and-incremental",
   "examples/receipts-and-incremental/README.md": "/examples/receipts-and-incremental",
+  "examples/geo-spatial": "/examples/geo-spatial",
+  "examples/geo-spatial/README.md": "/examples/geo-spatial",
 };
 
 function mapRepoTarget(rawTarget: string, repoSourceFile: string): string {
@@ -1890,7 +1892,11 @@ Mint and verify immutable, hash-chained \`ALLOW\` / \`REFUSE\` proofs using HMAC
 
 Analyze any frame's IR and event-time clock roles with \`planIncrementalization()\` (\`ADR 0257\`) to route deterministically between ClickHouse incremental MVs, ClickHouse refreshable MVs, and Feldera/DBSP ANSI/Calcite SQL (\`emitFelderaSql()\`, L8 double-quoted DDL with \`LATENESS\`, or \`npx @chdf/chdf incremental\`).
 
-- See runnable examples: [Edge Lakehouse, Parquet, Dual-Exec & Contracts](/examples/edge-lakehouse-parquet), [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps), and [Cryptographic Receipts & Feldera/DBSP Incrementalization](/examples/receipts-and-incremental).
+## 8. Spatial Analytics, H3 & GeoParquet 1.1 (\`@chdf/chdf/geo\`, \`geo.*\`)
+
+Use native ClickHouse geo types (\`t.Point\`–\`t.MultiPolygon\`, \`t.H3Index\`), version-safe \`geo.*\` SQL builders, zero-dependency \`@chdf/chdf/geo\` spatial joins, M:N \`geoCrosswalk\`, pure-JS WKB/EWKB/WKT codecs (\`ADR 0260\`), and GeoParquet 1.1 \`bbox\` row-group pruning in \`@chdf/chdf/parquet\`.
+
+- See runnable examples: [Edge Lakehouse, Parquet, Dual-Exec & Contracts](/examples/edge-lakehouse-parquet), [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps), [Cryptographic Receipts & Feldera/DBSP Incrementalization](/examples/receipts-and-incremental), and [Spatial Analytics, H3 & GeoParquet 1.1](/examples/geo-spatial).
 `,
   );
 
@@ -2584,6 +2590,20 @@ ${readExample("receipts-and-incremental/index.ts")}
 `,
   );
 
+  write(
+    "examples/geo-spatial.md",
+    `${adaptRepoMarkdown(readExample("geo-spatial/README.md"), "examples/geo-spatial/README.md")}
+
+## \`examples/geo-spatial/index.ts\`
+
+\`\`\`ts
+${readExample("geo-spatial/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/geo-spatial/\`](https://github.com/DevinRB/chdf/tree/main/examples/geo-spatial).
+`,
+  );
+
   // ---- 7b. Cookbooks (#540) -------------------------------------------------
   write(
     "guide/cloud-bitemporal-cookbook.md",
@@ -2759,6 +2779,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
         { text: "Edge Lakehouse, Parquet & Contracts", link: "/examples/edge-lakehouse-parquet" },
         { text: "Audience Views, Mosaic & MCP Apps", link: "/examples/audience-and-mcp-apps" },
         { text: "Receipts & Feldera/DBSP", link: "/examples/receipts-and-incremental" },
+        { text: "Spatial, H3 & GeoParquet 1.1", link: "/examples/geo-spatial" },
         { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
         { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
         { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },

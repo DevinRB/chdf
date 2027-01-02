@@ -105,6 +105,7 @@ export const SANDBOX_ENV_DTS = `import type {
   validateRequest as _validateRequest,
   safeValidateRequest as _safeValidateRequest,
   fromRequest as _fromRequest,
+  geo as _geo,
   semanticOverlay as _semanticOverlay,
   toSource as _toSource,
   parseSource as _parseSource,
@@ -113,6 +114,19 @@ export const SANDBOX_ENV_DTS = `import type {
   camelCasePlugin as _camelCasePlugin,
   tenantRlsPlugin as _tenantRlsPlugin,
 } from "chdf";
+import type {
+  distanceDecay as _distanceDecay,
+  geoBboxFilter as _geoBboxFilter,
+  geoCrosswalk as _geoCrosswalk,
+  guardCoords as _guardCoords,
+  nearestNeighbors as _nearestNeighbors,
+  parseWkb as _parseWkb,
+  parseWkt as _parseWkt,
+  safeToH3 as _safeToH3,
+  spatialJoin as _spatialJoin,
+  toWkb as _toWkb,
+  toWkt as _toWkt,
+} from "chdf/geo";
 import type {
   defineTable as _defineTable,
   mapToLocalEngine as _mapToLocalEngine,
@@ -503,6 +517,30 @@ declare global {
   const planIncrementalization: typeof _planIncrementalization;
   /** Emit L8 double-quoted Feldera/DBSP ANSI/Calcite DDL and materialized view SQL (\`chdf/seal\`). */
   const emitFelderaSql: typeof _emitFelderaSql;
+  /** Core geospatial & H3 expression namespace (\`chdf\`). */
+  const geo: typeof _geo;
+  /** Guard valid finite WGS 84 lon/lat coordinates (\`chdf/geo\`). */
+  const guardCoords: typeof _guardCoords;
+  /** Version-safe H3 cell index expression (\`chdf/geo\`). */
+  const safeToH3: typeof _safeToH3;
+  /** Distance-based spatial join (\`chdf/geo\`). */
+  const spatialJoin: typeof _spatialJoin;
+  /** K-nearest-neighbor spatial join (\`chdf/geo\`). */
+  const nearestNeighbors: typeof _nearestNeighbors;
+  /** Fanout-safe M:N areal crosswalk rollup (\`chdf/geo\`). */
+  const geoCrosswalk: typeof _geoCrosswalk;
+  /** Distance-decay kernel weight (\`chdf/geo\`). */
+  const distanceDecay: typeof _distanceDecay;
+  /** Decode ISO WKB / PostGIS EWKB geometry bytes (\`chdf/geo\`). */
+  const parseWkb: typeof _parseWkb;
+  /** Encode GeoJSON geometry to ISO WKB or EWKB bytes (\`chdf/geo\`). */
+  const toWkb: typeof _toWkb;
+  /** Parse WKT geometry string to GeoJSON (\`chdf/geo\`). */
+  const parseWkt: typeof _parseWkt;
+  /** Format GeoJSON geometry as WKT (\`chdf/geo\`). */
+  const toWkt: typeof _toWkt;
+  /** Build antimeridian-aware bbox filter predicate (\`chdf/geo\`). */
+  const geoBboxFilter: typeof _geoBboxFilter;
   const toSource: typeof _toSource;
   const parseSource: typeof _parseSource;
   /** Plain-English explanation for any chdf function (e.g. \`help("wavg")\`, \`help("asofJoin")\`), or the full guide when called with no arguments. */
@@ -928,6 +966,18 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "createReceiptLedger",
   "planIncrementalization",
   "emitFelderaSql",
+  "geo",
+  "guardCoords",
+  "safeToH3",
+  "spatialJoin",
+  "nearestNeighbors",
+  "geoCrosswalk",
+  "distanceDecay",
+  "parseWkb",
+  "toWkb",
+  "parseWkt",
+  "toWkt",
+  "geoBboxFilter",
   "toSource",
   "parseSource",
   "help",

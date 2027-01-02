@@ -642,6 +642,7 @@ built     Builders.fnName
 built     ts.ohlcv
 built     ts.rollingStats
 built     ts.returns
+built     ts.ewma
 built     ts.zscore
 built     ts.vwap
 built     ts.lagFeatures

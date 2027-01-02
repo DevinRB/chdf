@@ -158,6 +158,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "ts.zscore": "rolling z-score helper expanding to core roll() (§5.6, decision 0097): test/packs-ts.test.ts holds it",
   "ts.vwap": "cumulative/rolling VWAP helper expanding to core wavg() (§5.6, decision 0097): test/packs-ts.test.ts holds it",
   "ts.lagFeatures": "lag feature helper expanding to core shift() (§5.6, decision 0097): test/packs-ts.test.ts holds it",
+  "ts.ewma": "EWMA helper expanding to core shift()/cumSum()/exp() (§5.6, #791, ADR 0261): test/packs-ts.test.ts holds it",
   "exact.wavg": "exact Int256 weighted average expanding to core Agg nodes (§17, decisions 0043, 0097): test/packs-exact.test.ts holds it",
   "exact.var": "exact Int256 variance expanding to core Agg nodes (§17, decisions 0043, 0097): test/packs-exact.test.ts holds it",
   "exact.std": "exact Int256 standard deviation expanding to core Agg nodes (§17, decisions 0043, 0097): test/packs-exact.test.ts holds it",

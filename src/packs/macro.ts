@@ -65,6 +65,7 @@ import {
   requireTemporalCol,
   requireTz,
   resolveByRole,
+  resolveOrderSpec,
   resolveTimeAlias,
   resolveTimeCol,
   safeRoles,
@@ -2488,7 +2489,7 @@ function buildConvertCurrency<
         const sBaseFxPrev = "__macro_fx_base_prev";
         joined = joined
           .assign((r) => ({
-            [sBaseFxPrev]: r[fxOutCol]!.cast(t.Float64).shift(1, { by: byList, orderBy: [asc(asOfCol)] } as never),
+            [sBaseFxPrev]: r[fxOutCol]!.cast(t.Float64).shift(1, { by: byList, orderBy: resolveOrderSpec(joined, asOfCol).map((c) => asc(c)) } as never),
           }))
           .assign((r) => {
             const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));

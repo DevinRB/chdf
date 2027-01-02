@@ -27,7 +27,7 @@ import {
   type TTime,
 } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
-import { ohlcv, rollingStats, returns, zscore, vwap, lagFeatures } from "../src/packs/ts.ts";
+import { ohlcv, rollingStats, returns, zscore, vwap, lagFeatures, ewma } from "../src/packs/ts.ts";
 import { engine } from "./fixture.ts";
 
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -123,7 +123,7 @@ test("§5.6, §14 [fixture]: chdf/packs/ts functions derive exact static schemas
   assert.equal(canonicalize(loadPlan(raw, { mode: "safe" })), raw);
   assert.equal(canonicalize(parseSource(toSource(bars.toIR()), { mode: "safe" })), raw);
   assert.equal(Object.isFrozen(ts), true);
-  assert.deepEqual(Object.keys(ts).sort(), ["lagFeatures", "ohlcv", "returns", "rollingStats", "vwap", "zscore"]);
+  assert.deepEqual(Object.keys(ts).sort(), ["ewma", "lagFeatures", "ohlcv", "returns", "rollingStats", "vwap", "zscore"]);
   assert.equal(ts.ohlcv, ohlcv);
   assert.equal(ts.rollingStats, rollingStats);
   assert.equal(ts.returns, returns);
@@ -209,6 +209,7 @@ test("§5.6 [fixture]: ts helpers validate Frame arguments (#412), returns kind,
     ts.zscore<TickSchema, "price">({ value: "price", rows: 2 }) as never,
     ts.vwap<TickSchema, "price", "qty">({ price: "price", size: "qty" }) as never,
     ts.lagFeatures<TickSchema, "price", [1]>({ value: "price", lags: [1] }) as never,
+    ts.ewma<TickSchema, "price">({ value: "price", rows: 2 }) as never,
   ];
   for (const fn of frameFns) {
     for (const bad of badFrames) {
@@ -216,8 +217,8 @@ test("§5.6 [fixture]: ts helpers validate Frame arguments (#412), returns kind,
     }
   }
 
-  // ts.returns validates kind ("simple" | "diff")
-  assert.equal(code(() => ts.returns<TickSchema, "price">({ value: "price", kind: "log" as never })), "E-TYPE");
+  // ts.returns validates kind ("simple" | "diff" | "log")
+  assert.equal(code(() => ts.returns<TickSchema, "price">({ value: "price", kind: "invalid" as never })), "E-TYPE");
   assert.equal(code(() => ts.returns<TickSchema, "price">({ value: "price", kind: 123 as never })), "E-TYPE");
 
   // Non-string prefix rejected in rollingStats and lagFeatures
@@ -577,4 +578,99 @@ test("§5.6, L1, L10 [fixture]: (#676) ts.* helpers validate columns upfront wit
     () => rollingStats(schemaless, { value: "price", rows: 2, orderBy: "ts" }),
     (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && e.message.includes("no known schema"),
   );
+});
+
+test("§5.6, S1, S3, L9, L12 [fixture]: (#791, ADR 0261) ts.returns log mode, validation guards, ohlcv tieBreakSeq inference, roles on all 7 helpers, and ts.ewma parity", () => {
+  const db = getDb();
+  db.exec(`CREATE DATABASE IF NOT EXISTS packs_ts`);
+  db.exec(`DROP TABLE IF EXISTS packs_ts.ts791_px`);
+  db.exec(`CREATE TABLE packs_ts.ts791_px (ts DateTime64(3, 'UTC'), seq UInt64, price Float64, qty UInt32) ENGINE = Memory`);
+  db.exec(`INSERT INTO packs_ts.ts791_px VALUES
+    ('2026-01-01 10:00:00.000', 1, 100.0, 10),
+    ('2026-01-01 10:00:00.000', 2, 110.0, 20),
+    ('2026-01-01 10:01:00.000', 3,   0.0, 15),
+    ('2026-01-01 10:02:00.000', 4, 121.0,  5)`);
+
+  try {
+    const tbl = tableRef("packs_ts", "ts791_px", {
+      ts: t.DateTime64(3, "UTC"),
+      seq: t.UInt64,
+      price: t.Float64,
+      qty: t.UInt32,
+    }).withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+    const loc = toLocal(
+      fromRows(
+        [
+          { ts: "2026-01-01T10:00:00.000Z", seq: 1n, price: 100.0, qty: 10 },
+          { ts: "2026-01-01T10:00:00.000Z", seq: 2n, price: 110.0, qty: 20 },
+          { ts: "2026-01-01T10:01:00.000Z", seq: 3n, price: 0.0, qty: 15 },
+          { ts: "2026-01-01T10:02:00.000Z", seq: 4n, price: 121.0, qty: 5 },
+        ],
+        { columns: { ts: t.DateTime64(3, "UTC"), seq: t.UInt64, price: t.Float64, qty: t.UInt32 } },
+      ),
+    ).withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+    // 1. ts.returns({ kind: "log" }) computes ln(cur/prev) and emits NULL when cur <= 0 or prev <= 0
+    const logCh = db.run(tbl.pipe(returns({ value: "price", kind: "log" })).sortBy("seq"));
+    const logLoc = returns(loc, { value: "price", kind: "log" }).sortBy("seq").collect().toObjects();
+    assert.equal(logCh[0]!["price_ret"], null);
+    // ClickHouse server vectorized SIMD log() has ~1e-9 relative error (decision 0127).
+    assert.ok(Math.abs(Number(logCh[1]!["price_ret"]) - Math.log(1.1)) < 1e-8);
+    assert.equal(logCh[2]!["price_ret"], null, "cur <= 0 yields NULL log return");
+    assert.equal(logCh[3]!["price_ret"], null, "prev <= 0 yields NULL log return");
+    assert.equal(logLoc[0]!["price_ret"], null);
+    assert.ok(Math.abs(Number(logLoc[1]!["price_ret"]) - Math.log(1.1)) < 1e-12);
+    assert.equal(logLoc[2]!["price_ret"], null);
+    assert.equal(logLoc[3]!["price_ret"], null);
+
+    // 2. Validation guards: periods <= 0, duplicate lags, window + orderBy
+    assert.equal(code(() => returns({ value: "price", periods: 0 } as never)), "E-TYPE");
+    assert.equal(code(() => returns({ value: "price", periods: -1 } as never)), "E-TYPE");
+    assert.equal(code(() => lagFeatures({ value: "price", lags: [1, 1] })), "E-TYPE");
+    assert.equal(code(() => rollingStats({ value: "price", window: "5m", orderBy: "ts" } as never)), "E-TYPE");
+    assert.equal(code(() => zscore({ value: "price", window: "5m", orderBy: "ts" } as never)), "E-TYPE");
+    assert.equal(code(() => vwap({ price: "price", size: "qty", window: "5m", orderBy: "ts" } as never)), "E-TYPE");
+
+    // 3. ohlcv picks up tieBreakSeq when `on` is omitted and inferred from eventTime
+    const inferredOhlcv = tbl.pipe(ohlcv({ every: "1m", price: "price", size: "qty" }));
+    const explicitOhlcv = tbl.pipe(ohlcv({ on: "ts", every: "1m", price: "price", size: "qty", orderBy: ["ts", "seq"] }));
+    assert.equal(planHash(inferredOhlcv.toIR()), planHash(explicitOhlcv.toIR()));
+    const bars = db.run(inferredOhlcv.sortBy("ts"));
+    assert.equal(Number(bars[0]!["open"]), 100);
+    assert.equal(Number(bars[0]!["close"]), 110);
+
+    // 4. withRoles() annotations attached on all 7 ts.* helpers
+    assert.ok((inferredOhlcv.roles().roles.measures ?? []).length > 0, "ohlcv must attach roles");
+    assert.ok((tbl.pipe(rollingStats({ value: "price", rows: 2 })).roles().roles.measures ?? []).length > 0, "rollingStats must attach roles");
+    assert.ok((tbl.pipe(returns({ value: "price", kind: "log" })).roles().roles.measures ?? []).length > 0, "returns must attach roles");
+    assert.ok((tbl.pipe(zscore({ value: "price", rows: 2 })).roles().roles.measures ?? []).length > 0, "zscore must attach roles");
+    assert.ok((tbl.pipe(vwap({ price: "price", size: "qty", rows: 2 })).roles().roles.measures ?? []).length > 0, "vwap must attach roles");
+    assert.ok((tbl.pipe(lagFeatures({ value: "price", lags: [1] })).roles().roles.measures ?? []).length > 0, "lagFeatures must attach roles");
+    assert.ok((tbl.pipe(ewma({ value: "price", rows: 2 })).roles().roles.measures ?? []).length > 0, "ewma must attach roles");
+
+    // 5. ts.ewma (rows & halflife, direct & pipe, CH vs LocalFrame parity, safe-mode IR round-trip)
+    const ewRowsDirect = ewma(tbl, { value: "price", rows: 3 }).sortBy("seq");
+    const ewRowsPipe = tbl.pipe(ts.ewma({ value: "price", rows: 3 })).sortBy("seq");
+    assert.equal(planHash(ewRowsDirect.toIR()), planHash(ewRowsPipe.toIR()));
+    assert.equal(planHash(loadPlan(canonicalize(ewRowsDirect.toIR()), { mode: "safe", allowFunctions: [] })), planHash(ewRowsDirect.toIR()));
+    const ewCh = db.run(ewRowsDirect);
+    const ewLoc = ewma(loc, { value: "price", rows: 3 }).sortBy("seq").collect().toObjects();
+    assert.equal(ewCh.length, 4);
+    assert.equal(ewLoc.length, 4);
+    for (let i = 0; i < 4; i++) {
+      // < 1e-8 relative tolerance on price ~100..121 for server SIMD exp() (decision 0127).
+      assert.ok(Math.abs(Number(ewCh[i]!["price_ewma"]) - Number(ewLoc[i]!["price_ewma"])) < 1e-6);
+    }
+
+    const ewHlCh = db.run(tbl.pipe(ewma({ value: "price", halflife: "1m" })).sortBy("seq"));
+    const ewHlLoc = loc.pipe(ewma({ value: "price", halflife: "1m" })).sortBy("seq").collect().toObjects();
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs(Number(ewHlCh[i]!["price_ewma"]) - Number(ewHlLoc[i]!["price_ewma"])) < 1e-6);
+    }
+    assert.equal(code(() => ewma({ value: "price" } as never)), "E-TYPE");
+    assert.equal(code(() => ewma({ value: "price", rows: 2, halflife: "1m" } as never)), "E-TYPE");
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS packs_ts.ts791_px`);
+  }
 });

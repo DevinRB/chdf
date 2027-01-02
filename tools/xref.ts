@@ -11,6 +11,7 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "ts-floor";
 import { dataProblems } from "./data.ts";
+import { EVIDENCE, parseLaws } from "./laws.ts";
 
 const defaultRoot = new URL("../", import.meta.url);
 const toDirUrl = (dir: string | URL): URL =>
@@ -239,6 +240,50 @@ export function runXref(rootDir: string | URL = defaultRoot): XrefResult {
     }
     for (const m of stripped.matchAll(/^\[[^\]\n]+\]:\s*(\S+)/gm)) {
       checkTarget(m[1]!, m.index);
+    }
+  }
+
+  // 9. Static test() law/rule labels and evidence tags across test/*.test.ts (runs in <1s vs waiting for full test suite).
+  const testDir = resolve(baseDir, "test");
+  if (existsSync(testDir)) {
+    const parsedLaws = parseLaws(laws);
+    const validLawIds = new Set(parsedLaws.laws.map((l) => l.id));
+    const validEvidence = new Set<string>(EVIDENCE);
+    const idPat = "[LS]\\d+(?:/[a-z][a-z-]*)?";
+    const labelPat = new RegExp(`^(${idPat}(?:, ${idPat})*)(?![\\w/])(?: \\[([^\\]]*)\\])?`);
+    for (const entry of readdirSync(testDir).filter((n) => n.endsWith(".test.ts")).sort()) {
+      const absTest = resolve(testDir, entry);
+      const sf = ts.createSourceFile(absTest, readFileSync(absTest, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const visit = (node: ts.Node): void => {
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "test" &&
+          node.arguments.length >= 1 &&
+          ts.isStringLiteral(node.arguments[0]!)
+        ) {
+          const title = node.arguments[0]!.text;
+          const m = labelPat.exec(title);
+          if (m) {
+            const line = sf.getLineAndCharacterOfPosition(node.arguments[0]!.getStart(sf)).line + 1;
+            const ids = m[1]!.split(", ");
+            for (const id of ids) {
+              if (!validLawIds.has(id)) {
+                problems.push(`test/${entry}:${line}: test "${title}" references unknown law/rule ID \`${id}\``);
+              }
+            }
+            if (m[2] !== undefined) {
+              for (const ev of m[2].split(",").map((s) => s.trim())) {
+                if (!validEvidence.has(ev)) {
+                  problems.push(`test/${entry}:${line}: test "${title}" declares unknown evidence \`${ev}\` (expected ${EVIDENCE.join(", ")})`);
+                }
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
     }
   }
 

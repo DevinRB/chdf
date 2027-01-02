@@ -1782,3 +1782,52 @@ test("L1, L10, L11 [fixture]: dist/cli.js check, seal, and run operate on frames
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("L8, L12 [fixture]: domain packs ban manual SQL string escaping and emit non-null boolean flags with role metadata (#791)", async () => {
+  const { readdirSync, readFileSync: readFs } = await import("node:fs");
+  const { join: joinPath } = await import("node:path");
+  const walk = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = joinPath(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walk(full));
+      else if (ent.isFile() && ent.name.endsWith(".ts")) out.push(full);
+    }
+    return out;
+  };
+  const packFiles = walk(joinPath(ROOT, "src", "packs"));
+  assert.ok(packFiles.length >= 7);
+  for (const file of packFiles) {
+    const text = readFs(file, "utf8");
+    assert.doesNotMatch(text, /\bfunction\s+escape\w*Sql\w*\s*\(/, `${file} must not define manual SQL string escaping helpers`);
+    assert.doesNotMatch(text, /'\$\{[^}]*\}'/, `${file} must not interpolate JS values inside single-quoted SQL literals`);
+  }
+
+  const { t, tableRef, ts } = await import("../src/index.ts");
+  const { otel } = await import("../src/packs/otel.ts");
+  const { ops } = await import("../src/packs/ops.ts");
+
+  const ticks = tableRef("m", "ticks", { ts: t.DateTime64(3, "UTC"), price: t.Float64 }).withRoles({ eventTime: "ts", uniqueOrder: true });
+  assert.ok((ts.ewma(ticks, { value: "price", rows: 5 }).roles().roles.measures ?? []).length > 0);
+
+  const spans = tableRef("m", "spans", { Timestamp: t.DateTime64(3, "UTC"), ServiceName: t.String, StatusCode: t.String });
+  const br = otel.burnRateAlert(spans);
+  assert.ok((br.roles().roles.measures ?? []).length > 0);
+  for (const col of br.info().fields.filter((c) => c.name.startsWith("is_") || c.name.startsWith("has_"))) {
+    assert.equal(col.nullable, false, `otel.burnRateAlert column ${col.name} must be non-nullable Bool`);
+  }
+
+  const frames = [
+    ["ops.liveQueries", ops.liveQueries(tableRef("system", "processes", { query_id: t.String, user: t.String, query: t.String, elapsed: t.Float64, read_rows: t.UInt64, read_bytes: t.UInt64, memory_usage: t.Int64, peak_memory_usage: t.Int64, is_cancelled: t.UInt8 }))],
+    ["ops.queryErrors", ops.queryErrors(tableRef("system", "errors", { name: t.String, code: t.Int32, value: t.UInt64, last_error_time: t.DateTime("UTC"), last_error_message: t.String, remote: t.UInt8 }))],
+    ["ops.dictionaryHealth", ops.dictionaryHealth(tableRef("system", "dictionaries", { database: t.String, name: t.String, status: t.String, bytes_allocated: t.UInt64, element_count: t.UInt64, last_exception: t.String, last_successful_update_time: t.DateTime("UTC") }))],
+    ["ops.diskCacheHealth", ops.diskCacheHealth(tableRef("system", "disks", { name: t.String, free_space: t.UInt64, total_space: t.UInt64 }))],
+    ["ops.replicaHealth", ops.replicaHealth(tableRef("system", "replicas", { database: t.String, table: t.String, is_readonly: t.UInt8, is_session_expired: t.UInt8, queue_size: t.UInt32, absolute_delay: t.UInt32, total_replicas: t.UInt8, active_replicas: t.UInt8, zookeeper_exception: t.String }))],
+  ] as const;
+  for (const [label, frame] of frames) {
+    assert.ok((frame.roles().roles.measures ?? []).length > 0, `${label} must attach role measures`);
+    for (const col of frame.info().fields.filter((c) => c.name.startsWith("is_") || c.name.startsWith("has_"))) {
+      assert.equal(col.nullable, false, `${label} column ${col.name} must be non-nullable Bool`);
+    }
+  }
+});

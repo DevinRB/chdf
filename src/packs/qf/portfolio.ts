@@ -42,6 +42,7 @@ import {
   requireTemporalCol,
   requireTz,
   resolveByRole,
+  resolveOrderSpec,
   resolveTimeAlias,
   resolveTimeCol,
   safeRoles,
@@ -1208,7 +1209,7 @@ export const periodReturns: {
         });
         const shiftScope = {
           ...(byList.length > 0 ? { by: byList } : {}),
-          orderBy: [asc(periodCol)],
+          orderBy: resolveOrderSpec(perPeriod, periodCol).map((c) => asc(c)),
         };
         out = perPeriod
           .assign((r) => ({

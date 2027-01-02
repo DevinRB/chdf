@@ -2334,19 +2334,26 @@ export const userPaths: {
       requireCol(frame, entityCol, { caller: "analytics.userPaths", label: "entity" });
       requireCol(frame, timeCol, { caller: "analytics.userPaths", label: "time" });
       requireCol(frame, eventCol, { caller: "analytics.userPaths", label: "event" });
-      if (tieBreakCol !== undefined) requireCol(frame, tieBreakCol, { caller: "analytics.userPaths", label: "tieBreak" });
+      const curRoles = safeRoles(frame);
+      const effectiveTieBreak = tieBreakCol ?? curRoles?.roles.tieBreakSeq;
+      if (effectiveTieBreak !== undefined) requireCol(frame, effectiveTieBreak, { caller: "analytics.userPaths", label: "tieBreak" });
 
-      const orderBy = tieBreakCol !== undefined ? [asc(timeCol), asc(tieBreakCol)] : [asc(timeCol)];
+      const orderBy =
+        effectiveTieBreak !== undefined && effectiveTieBreak !== timeCol
+          ? [asc(timeCol), asc(effectiveTieBreak)]
+          : [asc(timeCol)];
       const win = { by: [entityCol], orderBy };
       const staged = (frame as Frame<S>).untyped()
         .assign((r) => {
           const ev = r[eventCol]!.cast(t.String);
+          const present = lit(1, t.UInt8);
           const rec: Record<string, C.RowValue> = {
             __up_rn: rowNumber(win),
-            __up_s0: ev,
+            __up_s0: ev.fillNull("null"),
           };
           for (let k = 1; k < maxSteps; k++) {
             rec[`__up_s${k}`] = ev.shift(-k, win);
+            rec[`__up_h${k}`] = present.shift(-k, win);
           }
           return rec;
         })
@@ -2354,9 +2361,10 @@ export const userPaths: {
         .assign((r) => {
           let pathExpr = r["__up_s0"]!.cast(t.String);
           for (let k = 1; k < maxSteps; k++) {
-            const sk = r[`__up_s${k}`]!.cast(t.String);
+            const sk = r[`__up_s${k}`]!.cast(t.String).fillNull("null");
+            const hk = r[`__up_h${k}`]!;
             pathExpr = when(
-              [[sk.notNull(), pathExpr.str.concat(sep, sk)]],
+              [[hk.notNull(), pathExpr.str.concat(sep, sk)]],
               pathExpr,
             );
           }
@@ -2424,9 +2432,9 @@ export const cohortLtv: {
       const timeRt = requireTemporalCol(frame, timeCol, "analytics.cohortLtv", "time");
       requireCol(frame, valueCol, { numeric: true, caller: "analytics.cohortLtv", label: "value" });
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.cohortLtv", label: "by" });
-      if (explicitCohortTime !== undefined) {
-        requireTemporalCol(frame, explicitCohortTime, "analytics.cohortLtv", "cohortTime");
-      }
+      const cohortTimeRt = explicitCohortTime !== undefined
+        ? requireTemporalCol(frame, explicitCohortTime, "analytics.cohortLtv", "cohortTime")
+        : timeRt;
 
       const base = retractNonAdditiveMeasure((frame as Frame<S>).untyped(), valueCol);
       const bucketKey = "__cltv_bucket";
@@ -2439,7 +2447,7 @@ export const cohortLtv: {
             .select((r) => {
               const rec: Record<string, C.RowValue> = { [entityCol]: r[entityCol]! };
               for (const k of byCols) rec[k] = r[k]!;
-              rec["cohort"] = retentionBucketExpr(r[explicitCohortTime]!, cfg.every, dur, timeRt, tz, "monday");
+              rec["cohort"] = retentionBucketExpr(r[explicitCohortTime]!, cfg.every, dur, cohortTimeRt, tz, "monday");
               return rec;
             })
             .groupBy([entityCol, ...byCols])

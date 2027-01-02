@@ -1,0 +1,28 @@
+-- domain-packs-ewma-log-returns-and-sre-wave-g4: How do open issues trend under causal ts.ewma and log returns alongside verified otel.burnRateAlert, ops.liveQueries, and ops.queryErrors diagnostics?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .assign(score: number.cast(Float64).add(10:Float64))
+--     .assign(score_ret: case([score.cast(Float64).gt(0:Float64).and(score.shift(1, by: [number], orderBy: [number.asc()]).cast(Float64).gt(0:Float64)), score.cast(Float64).div(score.shift(1, by: [number], orderBy: [number.asc()]).cast(Float64)).ln()], else: null:Nullable(Float64)))
+--     .withRoles(measures: [['score_ret', { kind: 'nonAdditive', reason: 'Returns cannot be summed or re-averaged without compounding.' }]])
+--     .assign(score_ewma: score.ewm(halflife: { rows: 3 }, orderBy: [created_at.asc()]).cum(by: [number], orderBy: [number.asc()]))
+--     .withRoles(measures: [['score_ewma', { kind: 'nonAdditive', reason: 'EWMA cannot be summed or re-averaged across groups.' }]])
+--     .select(number: number, title: title, log_ret: score_ret.round(decimals: 6), ewma_score: score_ewma.round(decimals: 6))
+--     .sortBy(number.asc())
+--     .limit(5)
+-- plan 2884c199a7f912ef73618aad91af7401
+SELECT _chdf_1.`_chdf_a0` AS `number`, _chdf_1.`_chdf_a1` AS `title`, roundBankers(_chdf_1.`_chdf_a2`, {_chdf_p4:Int8}) AS `log_ret`, roundBankers(_chdf_1.`_chdf_a3`, {_chdf_p4:Int8}) AS `ewma_score` FROM (SELECT _chdf_0.`number` AS `_chdf_a0`, _chdf_0.`title` AS `_chdf_a1`, multiIf(((toFloat64((toFloat64(_chdf_0.`number`) + {_chdf_p1:Float64})) > {_chdf_p2:Float64}) AND (toFloat64(lagInFrame(toNullable((toFloat64(_chdf_0.`number`) + {_chdf_p1:Float64})), 1, NULL) OVER (PARTITION BY _chdf_0.`number` ORDER BY _chdf_0.`number` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) > {_chdf_p2:Float64})), log((toFloat64(toFloat64((toFloat64(_chdf_0.`number`) + {_chdf_p1:Float64}))) / toFloat64(toFloat64(lagInFrame(toNullable((toFloat64(_chdf_0.`number`) + {_chdf_p1:Float64})), 1, NULL) OVER (PARTITION BY _chdf_0.`number` ORDER BY _chdf_0.`number` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))))), CAST(NULL AS Nullable(Float64))) AS `_chdf_a2`, arrayMap(_chdf_x -> if(empty(_chdf_x), NULL, arrayMap(_chdf_w -> arraySum(arrayMap((_chdf_y, _chdf_v) -> tupleElement(_chdf_y, 2) * _chdf_v, _chdf_x, _chdf_w)) / arraySum(_chdf_w), [arrayMap(_chdf_j -> exp2((_chdf_j - length(_chdf_x)) / {_chdf_p3:Float64}), arrayEnumerate(_chdf_x))])[1]), [arraySort(groupArray((tuple(_chdf_0.`created_at`), (toFloat64(_chdf_0.`number`) + {_chdf_p1:Float64}))) OVER (PARTITION BY _chdf_0.`number` ORDER BY _chdf_0.`number` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))])[1] AS `_chdf_a3` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST LIMIT 5
+-- _chdf_p0 String = "open"
+-- _chdf_p1 Float64 = "10"
+-- _chdf_p2 Float64 = "0"
+-- _chdf_p3 Float64 = "3"
+-- _chdf_p4 Int8 = "6"
+-- on the fixture:
+--   number	title	log_ret	ewma_score
+--   3	E1: Namespaces and completion	\N	13
+--   4	E2: Codecs	\N	14
+--   5	E7: Plan hash	\N	15
+--   6	A1: Canonical values	\N	16
+--   7	A2: Plan nodes and loadPlan	\N	17

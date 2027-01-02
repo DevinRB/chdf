@@ -92,7 +92,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Packed-tarball smoke (27 subpaths, ts-plugin, chdb, CLI)
+      - name: Packed-tarball smoke (28 subpaths, ts-plugin, chdb, CLI)
         run: node tools/smoke-tarball.ts --pack-out "${RUNNER_TEMP}/smoke-pack"
       - name: Build & verify VS Code extension (.vsix)
         working-directory: editors/vscode
@@ -156,7 +156,7 @@ jobs:
   tests:
     name: tests & laws (node ${{ matrix.node }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

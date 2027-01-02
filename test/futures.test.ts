@@ -2011,3 +2011,54 @@ test("L12 [fixture]: (Wave E2, #735) futures row-preserving transforms retain de
     .sortBy("market", "dt");
   assert.ok(cotRole.sql().sql.includes("cot_index"));
 });
+
+test("§5.6, S1, L12 [fixture]: (#791, ADR 0261) futures.cheapestToDeliver deduplicates duplicate rows, passes checkCausal(), and marks invoice_price nonAdditive", () => {
+  const ctdTbl = tableRef(DB, "f791_ctd", {
+    contract: t.String,
+    dt: t.Date,
+    bond_id: t.String,
+    clean: t.Float64,
+    fut: t.Float64,
+    cf: t.Float64,
+    days: t.UInt16,
+    repo: t.Float64,
+  });
+  const q = cheapestToDeliver(ctdTbl, {
+    contract: "contract",
+    on: "dt",
+    bondId: "bond_id",
+    cleanPrice: "clean",
+    futuresPrice: "fut",
+    conversionFactor: "cf",
+    daysToDelivery: "days",
+    repoRate: "repo",
+  });
+  assert.equal(q.checkCausal().ok, true);
+  const invRole = (q.roles().roles.measures ?? []).find(([col]) => col === "invoice_price")?.[1];
+  assert.equal(invRole?.kind, "nonAdditive");
+
+  const dupRows = toLocal(
+    fromRows(
+      [
+        { contract: "TYM6", dt: "2026-03-03", bond_id: "BOND_A", clean: 99, fut: 110, cf: 0.9, days: 60, repo: 0.04 },
+        { contract: "TYM6", dt: "2026-03-03", bond_id: "BOND_A", clean: 99, fut: 110, cf: 0.9, days: 60, repo: 0.04 },
+        { contract: "TYM6", dt: "2026-03-03", bond_id: "BOND_B", clean: 98, fut: 110, cf: 0.895, days: 60, repo: 0.04 },
+      ],
+      { columns: { contract: t.String, dt: t.Date, bond_id: t.String, clean: t.Float64, fut: t.Float64, cf: t.Float64, days: t.UInt16, repo: t.Float64 } },
+    ),
+  );
+  const out = cheapestToDeliver(dupRows, {
+    contract: "contract",
+    on: "dt",
+    bondId: "bond_id",
+    cleanPrice: "clean",
+    futuresPrice: "fut",
+    conversionFactor: "cf",
+    daysToDelivery: "days",
+    repoRate: "repo",
+  })
+    .collect()
+    .toObjects();
+  assert.equal(out.length, 1);
+  assert.equal(out[0]!["bond_id"], "BOND_B");
+});

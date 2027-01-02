@@ -508,4 +508,16 @@ export function isPeriodEndExpr(
   return eom.and(monthEnd.eq(qtrEnd as never));
 }
 
-
+/**
+ * Resolve primary time/order column plus optional `roles.tieBreakSeq` tie-breaker.
+ * Leaves explicit `orderBy` untouched; when omitted, appends `tieBreakSeq` when distinct from `primary`.
+ */
+export function resolveOrderSpec(
+  frame: AnyFrame,
+  primary: string,
+  explicitOrderBy?: readonly unknown[],
+): readonly string[] {
+  if (explicitOrderBy && explicitOrderBy.length > 0) return [];
+  const tieBreak = safeRoles(frame)?.roles.tieBreakSeq;
+  return tieBreak !== undefined && tieBreak !== primary ? [primary, tieBreak] : [primary];
+}
