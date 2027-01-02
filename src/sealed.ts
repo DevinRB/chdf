@@ -68,6 +68,7 @@ import {
   civilDate,
   daysFromCivil,
   formatDecimal,
+  geoWireDtype,
   IPV4_RE,
   isDateValue,
   isDecimalValue,
@@ -619,7 +620,7 @@ function validateManifestCore(raw: unknown): SealManifest {
       : target === "views"
         ? ["view"]
         : target === "static"
-          ? ["artifact", "format", "rowCount"]
+          ? ["artifact", "format", "rowCount", "contentHash"]
           : ["route"];
   const allowedEntryKeys = new Set([
     ...BASE_KEYS,
@@ -746,7 +747,22 @@ function validateManifestCore(raw: unknown): SealManifest {
         }
         rowCount = item["rowCount"];
       }
-      entries.push(Object.freeze({ ...base, artifact, format, ...(rowCount !== undefined ? { rowCount } : {}) }));
+      let contentHash: string | undefined;
+      if (item["contentHash"] !== undefined) {
+        if (typeof item["contentHash"] !== "string" || !HASH_RE.test(item["contentHash"])) {
+          fail("E-IR", `entry.contentHash in ${alias} must be a 64-character lowercase SHA-256 hex digest.`);
+        }
+        contentHash = item["contentHash"];
+      }
+      entries.push(
+        Object.freeze({
+          ...base,
+          artifact,
+          format,
+          ...(rowCount !== undefined ? { rowCount } : {}),
+          ...(contentHash !== undefined ? { contentHash } : {}),
+        }),
+      );
     } else {
       const sql = item["sql"];
       if (typeof sql !== "string" || !sql.trim() || /\0/.test(sql)) fail("E-IR", `entry.sql in ${alias} must be a non-empty SQL string.`);
@@ -2332,6 +2348,32 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       }
     };
 
+    const hasDynamicAuth = Boolean(
+      options.auth &&
+        (("token" in options.auth && typeof options.auth.token === "function") ||
+          ("headers" in options.auth && typeof options.auth.headers === "function")),
+    );
+    const resolveDynamicAuthKey = async (): Promise<string> => {
+      const auth = options.auth;
+      if (!hasDynamicAuth || !auth) return "";
+      if ("token" in auth) {
+        if (typeof auth.token === "function") {
+          const tok = await auth.token();
+          return `token:${hashStringHex(String(tok ?? ""))}`;
+        }
+        return "";
+      }
+      if ("headers" in auth) {
+        const hdrs: unknown = auth.headers;
+        if (typeof hdrs === "function") {
+          const h = await (hdrs as () => unknown)();
+          return `headers:${hashStringHex(JSON.stringify(sortedHeaderPairs(validateHeaders(h))))}`;
+        }
+        return "";
+      }
+      return "";
+    };
+
     const mergeExecParams = (
       params?: Readonly<Record<string, BindValue>>,
       execOptions?: ExecOptions,
@@ -2356,10 +2398,11 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
 
       const hdrKey = validatedReqHeaders ? hashStringHex(JSON.stringify(sortedHeaderPairs(validatedReqHeaders))) : "";
       const ttl = entry.cacheTtlSeconds;
-      const cacheKey =
-        cacheCfg.enabled && cacheMode !== "bypass" && cacheMode !== false && ttl && ttl > 0
-          ? `${clientScope}\0${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}\0${hdrKey}`
-          : undefined;
+      const cacheEligible = Boolean(cacheCfg.enabled && cacheMode !== "bypass" && cacheMode !== false && ttl && ttl > 0);
+      const dynAuthKey = cacheEligible && hasDynamicAuth ? await resolveDynamicAuthKey() : "";
+      const cacheKey = cacheEligible
+        ? `${clientScope}\0${dynAuthKey}\0${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}\0${hdrKey}`
+        : undefined;
 
       if (cacheKey && cacheMode === "default") {
         const hit = memCache.get(cacheKey);
@@ -2654,10 +2697,53 @@ function parseWireArray(raw: string, what: string): readonly (string | null)[] {
       items.push(val);
     } else {
       const start = i;
-      while (i < end && s[i] !== ",") i++;
+      let bracketDepth = 0;
+      let parenDepth = 0;
+      let braceDepth = 0;
+      while (i < end) {
+        const ch = s[i]!;
+        if (ch === "'") {
+          i++;
+          let closed = false;
+          while (i < end) {
+            const c = s[i++]!;
+            if (c === "\\" && i < end) {
+              i++;
+            } else if (c === "'") {
+              closed = true;
+              break;
+            }
+          }
+          if (!closed) fail("E-TYPE", `${what}: unterminated quoted literal in wire array.`);
+          continue;
+        }
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") {
+          if (bracketDepth === 0) fail("E-TYPE", `${what}: unbalanced "]" in wire array.`);
+          bracketDepth--;
+        } else if (ch === "(") parenDepth++;
+        else if (ch === ")") {
+          if (parenDepth === 0) fail("E-TYPE", `${what}: unbalanced ")" in wire array.`);
+          parenDepth--;
+        } else if (ch === "{") braceDepth++;
+        else if (ch === "}") {
+          if (braceDepth === 0) fail("E-TYPE", `${what}: unbalanced "}" in wire array.`);
+          braceDepth--;
+        } else if (ch === "," && bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+          break;
+        }
+        i++;
+      }
+      if (bracketDepth !== 0 || parenDepth !== 0 || braceDepth !== 0) {
+        fail("E-TYPE", `${what}: unbalanced nested delimiter in wire array.`);
+      }
       const token = s.slice(start, i).trim();
       if (!token) fail("E-TYPE", `${what}: empty element in wire array.`);
-      items.push(token === "NULL" ? null : unescapeWireText(token));
+      if (token.startsWith("[") || token.startsWith("(") || token.startsWith("{")) {
+        items.push(token);
+      } else {
+        items.push(token === "NULL" ? null : unescapeWireText(token));
+      }
     }
     while (i < end && (s[i] === " " || s[i] === "\t")) i++;
     if (i < end) {
@@ -4602,6 +4688,49 @@ function decodeBase64Strict(text: string): Uint8Array {
   return bytes;
 }
 
+function encodeBase64Std(bytes: Uint8Array): string {
+  const b64 = bytesToBase64Url(bytes).replace(/-/g, "+").replace(/_/g, "/");
+  const rem = b64.length % 4;
+  return rem === 0 ? b64 : `${b64}${"=".repeat(4 - rem)}`;
+}
+
+function staticDatasetContentHash(ds: unknown): string {
+  return sha256Hex(`chdf-static-dataset-v1\n${canonicalJson(ds)}`);
+}
+
+const STATIC_DECIMAL_RE = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+function parseStaticDecimal(raw: unknown, scale: number, colName: string): DecimalValueImpl {
+  if (isDecimalValue(raw)) return raw as DecimalValueImpl;
+  const text = typeof raw === "number" ? (Number.isFinite(raw) ? String(raw) : fail("E-IR", `Invalid non-finite static Decimal value in column ${JSON.stringify(colName)}.`)) : String(raw).trim();
+  const m = STATIC_DECIMAL_RE.exec(text);
+  if (!m) {
+    fail("E-IR", `Invalid static Decimal value ${JSON.stringify(raw)} in column ${JSON.stringify(colName)}.`);
+  }
+  const neg = m[1] === "-";
+  const intPart = m[2] ?? "";
+  const fracPart = m[3] ?? m[4] ?? "";
+  const expVal = m[5] !== undefined ? Number(m[5]) : 0;
+  if (!Number.isSafeInteger(expVal) || Math.abs(expVal) > 1000) {
+    fail("E-IR", `Decimal exponent out of range in static column ${JSON.stringify(colName)}.`);
+  }
+  const digits = `${intPart}${fracPart}`;
+  const shift = expVal - fracPart.length + scale;
+  let scaledDigits: string;
+  if (shift >= 0) {
+    scaledDigits = `${digits}${"0".repeat(shift)}`;
+  } else {
+    const cut = digits.length + shift;
+    const dropped = cut <= 0 ? digits : digits.slice(cut);
+    if (/[^0]/.test(dropped)) {
+      fail("E-IR", `Static Decimal value ${JSON.stringify(raw)} in column ${JSON.stringify(colName)} exceeds scale ${scale}.`);
+    }
+    scaledDigits = cut <= 0 ? "0" : digits.slice(0, cut);
+  }
+  const u = BigInt(scaledDigits || "0");
+  return new DecimalValueImpl(neg && u !== 0n ? -u : u, scale);
+}
+
 let staticUtf8Encoder: TextEncoder | undefined;
 
 function coerceStaticCell(raw: unknown, dtype: ChDtype, colName: string): unknown {
@@ -4615,17 +4744,7 @@ function coerceStaticCell(raw: unknown, dtype: ChDtype, colName: string): unknow
   if (inner.kind === "float") return typeof raw === "number" ? raw : Number(raw);
   if (inner.kind === "bool") return typeof raw === "boolean" ? raw : raw === 1 || raw === "true" || raw === "1";
   if (inner.kind === "decimal") {
-    if (isDecimalValue(raw)) return raw;
-    const text = String(raw);
-    const neg = text.startsWith("-");
-    const body = neg ? text.slice(1) : text;
-    const dot = body.indexOf(".");
-    const intPart = dot >= 0 ? body.slice(0, dot) : body;
-    const fracRaw = dot >= 0 ? body.slice(dot + 1) : "";
-    const frac = fracRaw.slice(0, inner.scale).padEnd(inner.scale, "0");
-    const digits = `${intPart}${frac}` || "0";
-    const u = BigInt(digits);
-    return new DecimalValueImpl(neg ? -u : u, inner.scale);
+    return parseStaticDecimal(raw, inner.scale, colName);
   }
   if (inner.kind === "date") {
     if (isDateValue(raw)) return raw;
@@ -4640,6 +4759,47 @@ function coerceStaticCell(raw: unknown, dtype: ChDtype, colName: string): unknow
     const s = String(raw);
     const iso = s.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(s) ? s : `${s.replace(" ", "T")}Z`;
     return new InstantValueImpl(parseInstantTicks(iso, precision, `static column ${colName}`), precision, tz);
+  }
+  if (inner.kind === "array") {
+    if (!Array.isArray(raw)) fail("E-IR", `Expected array for static column ${JSON.stringify(colName)}.`);
+    return Object.freeze(raw.map((el) => coerceStaticCell(el, inner.item, colName)));
+  }
+  if (inner.kind === "tuple") {
+    if (Array.isArray(raw)) {
+      return Object.freeze(inner.elements.map((el, i) => coerceStaticCell(raw[i], el.dtype, colName)));
+    }
+    if (isPlain(raw) && inner.elements.every((el) => el.name !== undefined)) {
+      return Object.freeze(inner.elements.map((el) => coerceStaticCell(raw[el.name!], el.dtype, colName)));
+    }
+    fail("E-IR", `Expected tuple array for static column ${JSON.stringify(colName)}.`);
+  }
+  if (inner.kind === "map") {
+    const out = new Map<unknown, unknown>();
+    if (raw instanceof Map) {
+      for (const [k, v] of raw.entries()) {
+        out.set(coerceStaticCell(k, inner.key, colName), coerceStaticCell(v, inner.value, colName));
+      }
+      return out;
+    }
+    if (isPlain(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        out.set(coerceStaticCell(k, inner.key, colName), coerceStaticCell(v, inner.value, colName));
+      }
+      return out;
+    }
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (!Array.isArray(entry) || entry.length !== 2) {
+          fail("E-IR", `Expected [key, value] pair in static Map column ${JSON.stringify(colName)}.`);
+        }
+        out.set(coerceStaticCell(entry[0], inner.key, colName), coerceStaticCell(entry[1], inner.value, colName));
+      }
+      return out;
+    }
+    fail("E-IR", `Expected Map or plain object for static column ${JSON.stringify(colName)}.`);
+  }
+  if (inner.kind === "geo" && inner.geo !== "Geometry") {
+    return coerceStaticCell(raw, geoWireDtype(inner.geo), colName);
   }
   return raw;
 }
@@ -4809,6 +4969,7 @@ export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSeal
     }
 
     const typedOpts = opts as StaticSealedClientOptions;
+    const requireSignedContent = typedOpts.verifyKey !== undefined || typedOpts.publicKey !== undefined;
     const baseUrl = typedOpts.baseUrl !== undefined ? validateBaseUrl(typedOpts.baseUrl) : undefined;
     const doFetch = typedOpts.fetch ?? globalThis.fetch;
     const baseHeaders = typedOpts.headers !== undefined ? validateHeaders(typedOpts.headers, "createStaticSealedClient({ headers })") : undefined;
@@ -4822,6 +4983,25 @@ export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSeal
     }
     const queries = Object.freeze(byAlias);
     const datasets = rawDatasets as Readonly<Record<string, StaticSealedDataset>>;
+    for (const k of Object.keys(rawDatasets)) {
+      if (!byHash.has(k)) {
+        fail("E-MANIFEST", `Unexpected static dataset key ${JSON.stringify(k)} not present in manifest.`);
+      }
+    }
+    for (const entry of manifest.queries) {
+      const ds = Object.prototype.hasOwnProperty.call(datasets, entry.hash) ? datasets[entry.hash] : undefined;
+      if (ds !== undefined) {
+        if (entry.contentHash !== undefined) {
+          const actual = staticDatasetContentHash(ds);
+          if (!constantTimeEqualHex(entry.contentHash, actual)) {
+            fail("E-MANIFEST", `Static dataset contentHash mismatch for ${JSON.stringify(entry.alias)} (tampered dataset payload).`);
+          }
+        } else if (requireSignedContent) {
+          fail("E-MANIFEST", `Signed static manifest entry ${JSON.stringify(entry.alias)} is missing contentHash (ADR 0262).`);
+        }
+      }
+    }
+
     const cacheCfg = resolveCacheConfig(typedOpts.cache);
     const fetchedCache = new Map<string, Table>();
     let hits = 0;
@@ -4873,15 +5053,40 @@ export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSeal
       return arrow.decode(bytes, meta, expectedCols);
     };
 
+    const enforceStaticBudget = (tbl: Table, budget: ReturnType<typeof validateBudget> | undefined): void => {
+      if (!budget) return;
+      if (budget.maxResultRows !== undefined && tbl.numRows > budget.maxResultRows) {
+        failResultRowsBudget(tbl.numRows, budget.maxResultRows);
+      }
+      if (budget.maxResultBytes !== undefined) {
+        const bytes = BYTE_SIZE in (tbl as unknown as Record<symbol, unknown>) ? (tbl as unknown as TableImpl)[BYTE_SIZE]() : 0;
+        if (bytes > budget.maxResultBytes) failResultBytesBudget(bytes, budget.maxResultBytes);
+      }
+    };
+
+    const mergeStaticParams = (
+      params?: Readonly<Record<string, BindValue>>,
+      execOptions?: ExecOptions,
+    ): Readonly<Record<string, BindValue>> | undefined => {
+      if (execOptions?.params === undefined) return params;
+      if (!isPlain(execOptions.params)) fail("E-TYPE", "options.params must be a plain object.");
+      return params === undefined ? execOptions.params : { ...params, ...execOptions.params };
+    };
+
     const execStatic = async (entry: SealedStaticEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
-      const sealedCall = bindSealedParams(entry, params);
+      const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
+      const cacheMode = validateCacheMode(execOptions?.cache);
+      const sealedCall = bindSealedParams(entry, mergeStaticParams(params, execOptions));
       const queryId = validateQueryId(execOptions?.queryId) ?? randomQueryId("chdf-static");
       if (ensureVerified) await ensureVerified();
       const paramKey = canonicalStaticParamKey(sealedCall);
       const cacheKey = `${entry.hash}\0${paramKey}`;
-      if (cacheCfg.enabled && execOptions?.cache !== "bypass" && execOptions?.cache !== false) {
+      const shouldReadCache = cacheCfg.enabled && cacheMode === "default";
+      const shouldWriteCache = cacheCfg.enabled && (cacheMode === "default" || cacheMode === "refresh");
+      if (shouldReadCache) {
         const hit = fetchedCache.get(cacheKey);
         if (hit && (!(IS_DETACHED in (hit as unknown as Record<symbol, unknown>)) || !(hit as unknown as TableImpl)[IS_DETACHED]())) {
+          enforceStaticBudget(hit, budget);
           hits++;
           return hit;
         }
@@ -4901,6 +5106,9 @@ export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSeal
           } else {
             rows = ds.rows;
           }
+          if (budget?.maxResultRows !== undefined && rows.length > budget.maxResultRows) {
+            failResultRowsBudget(rows.length, budget.maxResultRows);
+          }
           table = rowsToStaticTable(entry, rows, queryId);
         } else {
           let b64: string;
@@ -4912,13 +5120,20 @@ export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSeal
           } else {
             b64 = ds.data;
           }
-          table = decodeArrowBytes(entry, decodeBase64Strict(b64), queryId);
+          const rawBytes = decodeBase64Strict(b64);
+          if (budget?.maxResultBytes !== undefined && rawBytes.byteLength > budget.maxResultBytes) {
+            failResultBytesBudget(rawBytes.byteLength, budget.maxResultBytes);
+          }
+          table = decodeArrowBytes(entry, rawBytes, queryId);
         }
       } else {
         if (!baseUrl) {
           fail("E-OFFLINE", `Static bundle has no embedded dataset for ${JSON.stringify(entry.alias)} and no { baseUrl } was configured.`, {
             suggestion: "Bake datasets with seal(..., { target: \"static\", staticData }) or pass { baseUrl } to createStaticSealedClient().",
           });
+        }
+        if (requireSignedContent && entry.contentHash === undefined) {
+          fail("E-MANIFEST", `Signed static manifest entry ${JSON.stringify(entry.alias)} lacks contentHash; refusing unauthenticated external fetch (ADR 0262).`);
         }
         if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
         const url = `${baseUrl.href.replace(/\/+$/, "")}/${entry.artifact}`;
@@ -4929,15 +5144,35 @@ export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSeal
         });
         if (!res.ok) fail("E-NETWORK", `Failed to fetch static artifact ${entry.artifact}: HTTP ${res.status}.`, { httpStatus: res.status });
         if (entry.format === "arrow") {
-          table = decodeArrowBytes(entry, new Uint8Array(await res.arrayBuffer()), queryId);
+          const arrowBytes = new Uint8Array(await res.arrayBuffer());
+          if (entry.contentHash !== undefined) {
+            const actual = staticDatasetContentHash({ format: "arrow", encoding: "base64", data: encodeBase64Std(arrowBytes) });
+            if (!constantTimeEqualHex(entry.contentHash, actual)) {
+              fail("E-MANIFEST", `Fetched static Arrow artifact ${entry.artifact} failed contentHash verification.`);
+            }
+          }
+          if (budget?.maxResultBytes !== undefined && arrowBytes.byteLength > budget.maxResultBytes) {
+            failResultBytesBudget(arrowBytes.byteLength, budget.maxResultBytes);
+          }
+          table = decodeArrowBytes(entry, arrowBytes, queryId);
         } else {
           const payload = (await res.json()) as unknown;
           const rows = Array.isArray(payload) ? payload : isPlain(payload) && Array.isArray(payload["rows"]) ? payload["rows"] : fail("E-IR", `Static JSON artifact ${entry.artifact} must be an array of rows.`);
+          if (entry.contentHash !== undefined) {
+            const actual = staticDatasetContentHash({ format: "json", rows });
+            if (!constantTimeEqualHex(entry.contentHash, actual)) {
+              fail("E-MANIFEST", `Fetched static JSON artifact ${entry.artifact} failed contentHash verification.`);
+            }
+          }
+          if (budget?.maxResultRows !== undefined && rows.length > budget.maxResultRows) {
+            failResultRowsBudget(rows.length, budget.maxResultRows);
+          }
           table = rowsToStaticTable(entry, rows as readonly Readonly<Record<string, unknown>>[], queryId);
         }
       }
-      if (cacheCfg.enabled) {
-        if (fetchedCache.size >= cacheCfg.maxEntries) {
+      enforceStaticBudget(table, budget);
+      if (shouldWriteCache) {
+        if (fetchedCache.size >= cacheCfg.maxEntries && !fetchedCache.has(cacheKey)) {
           const oldest = fetchedCache.keys().next().value;
           if (oldest !== undefined) fetchedCache.delete(oldest);
         }

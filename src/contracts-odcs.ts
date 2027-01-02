@@ -22,13 +22,13 @@ import type {
   WhereExpr,
 } from "../spec/contracts.ts";
 import { ident, illFormed, userName } from "./classify.ts";
-import { connectionTransport, frameTransport } from "./connect.ts";
+import { applyConnectionFramePlugins, connectionTransport, frameTransport, hasStrictTenantRls } from "./connect.ts";
 import { parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { Fr, isFrame } from "./frame.ts";
 import { randomQueryId } from "./http-wire.ts";
 import { parseTypeSpec } from "./load.ts";
-import { bakedLiteralSql } from "./mv.ts";
+import { inlineSqlParams } from "./mv.ts";
 import { IR_VERSION } from "./plan.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { COMPILER_VERSION, quote } from "./sql.ts";
@@ -1315,11 +1315,7 @@ function resolveTargetFromSql(target: DataCheckTarget, binder: ParamBinder): str
     if (compiled.unbound.length > 0) {
       fail("E-PARAM", `runDataChecks() frame has unbound parameter(s): ${compiled.unbound.map((p) => p.name).join(", ")}.`);
     }
-    let querySql = compiled.sql;
-    for (const p of compiled.params) {
-      const slot = `{${p.name}:${p.type}}`;
-      querySql = querySql.split(slot).join(bakedLiteralSql(p.type, p.value));
-    }
+    const querySql = inlineSqlParams(compiled.sql, compiled.params);
     void binder;
     return `(${querySql}) AS \`_chdf_chk\``;
   }
@@ -1507,12 +1503,7 @@ async function readAllBytes(batches: AsyncIterable<Uint8Array>): Promise<Uint8Ar
 }
 
 function inlineParams(sql: string, params: readonly BoundParam[]): string {
-  let out = sql;
-  for (const p of params) {
-    const slot = `{${p.name}:${p.type}}`;
-    out = out.split(slot).join(bakedLiteralSql(p.type, p.value));
-  }
-  return out;
+  return inlineSqlParams(sql, params);
 }
 
 async function executeSingleSelect(
@@ -1591,6 +1582,36 @@ function numOrZero(value: unknown): number {
   return n ?? 0;
 }
 
+function resolveConnTargetFrame(conn: unknown, target: DataCheckTarget): Fr | undefined {
+  if (conn === null || typeof conn !== "object") return undefined;
+  const dbMap = (conn as { readonly db?: Record<string, Record<string, unknown>> }).db;
+  if (!dbMap || typeof dbMap !== "object") return undefined;
+  if (typeof target === "string") {
+    const trimmed = target.trim();
+    const dot = trimmed.indexOf(".");
+    if (dot >= 0) {
+      const db = trimmed.slice(0, dot);
+      const tbl = trimmed.slice(dot + 1);
+      const candidate = Object.hasOwn(dbMap, db) && dbMap[db] && Object.hasOwn(dbMap[db]!, tbl) ? dbMap[db]![tbl] : undefined;
+      return isFrame(candidate) ? (candidate as Fr) : undefined;
+    }
+    const matches: Fr[] = [];
+    for (const dbObj of Object.values(dbMap)) {
+      if (dbObj && typeof dbObj === "object" && Object.hasOwn(dbObj, trimmed) && isFrame(dbObj[trimmed])) {
+        matches.push(dbObj[trimmed] as Fr);
+      }
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  if (isPlainRecord(target) && typeof target["database"] === "string" && typeof target["table"] === "string") {
+    const db = target["database"];
+    const tbl = target["table"];
+    const candidate = Object.hasOwn(dbMap, db) && dbMap[db] && Object.hasOwn(dbMap[db]!, tbl) ? dbMap[db]![tbl] : undefined;
+    return isFrame(candidate) ? (candidate as Fr) : undefined;
+  }
+  return undefined;
+}
+
 /**
  * Execute all Pandera-style vectorized data quality checks against ClickHouse in a **single `SELECT`**
  * (L8-parameterized, live-verified on ClickHouse 26.8 and 26.12; ADR 0251).
@@ -1601,8 +1622,20 @@ export async function runDataChecks(
   options: DataCheckOptions = {},
 ): Promise<DataCheckReport> {
   if (!isPlainRecord(options as unknown)) fail("E-TYPE", "runDataChecks() options must be a plain object.");
-  const compiled = compileDataChecks(target, checks, { where: options.where });
   const conn = options.connection ?? (isFrame(target) ? target : undefined);
+  let effectiveTarget: DataCheckTarget = target;
+  if (isFrame(target)) {
+    effectiveTarget = applyConnectionFramePlugins(options.connection ?? target, target as Fr) as unknown as DataCheckTarget;
+  } else if (options.connection && hasStrictTenantRls(options.connection)) {
+    const resolved = resolveConnTargetFrame(options.connection, target);
+    if (!resolved) {
+      fail("E-ROLE", `tenantRlsPlugin: runDataChecks() cannot verify unknown target ${JSON.stringify(target)} under mandatory tenant isolation.`, {
+        suggestion: "Pass a catalog table handle from conn.db.<database>.<table> or add the table to exemptTables.",
+      });
+    }
+    effectiveTarget = applyConnectionFramePlugins(options.connection, resolved) as unknown as DataCheckTarget;
+  }
+  const compiled = compileDataChecks(effectiveTarget, checks, { where: options.where });
   const row = await executeSingleSelect(conn, compiled, options.signal);
   const totalCount = numOrZero(row["_chdf_total"]);
 

@@ -7654,12 +7654,14 @@ export interface SealedDirectEntry extends SealedEntryBase {
   readonly settings: readonly (readonly [name: string, value: string])[];
 }
 
-/** Precomputed static bundle entry: zero server or DDL required at runtime (ADR 0249). */
+/** Precomputed static bundle entry: zero server or DDL required at runtime (ADR 0249, 0262). */
 export interface SealedStaticEntry extends SealedEntryBase {
   /** Relative artifact path inside the static bundle (e.g. `"data/<hash>.json"` or `"data/<hash>.arrow"`). */
   readonly artifact: string;
   readonly format: "json" | "arrow";
   readonly rowCount?: number;
+  /** SHA-256 hex digest binding the precomputed dataset/artifact content into the signed manifest (ADR 0262). */
+  readonly contentHash?: string;
 }
 
 /** Frozen v1.0 / v1.1 sealed query manifest (§12.2, §12.4, decisions 0142, 0195, 0249). */

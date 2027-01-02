@@ -13,6 +13,7 @@ import type {
   CompiledQuery,
   ConnectOptions,
   Connection,
+  ConnectionPlugin,
   DynamicCatalog,
   DynamicSchema,
   ExecOptions,
@@ -36,6 +37,8 @@ import { specOf } from "./catalog.ts";
 import {
   connectImpl,
   connectionSnapshot,
+  forwardConnectionMetadata,
+  hasStrictTenantRls,
   inferInlineSpecs,
   introspectSnapshot,
   rebuildConnectionCatalog,
@@ -1340,6 +1343,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
 
   const wrapLocal = (initialConn: Connection<C>, activeRoles?: readonly RoleOverlayInput[]): LocalConnection<C> => {
     let currentConn = initialConn;
+    let wrapperRef: object | undefined;
 
     const refreshInternal = async (replacedTarget?: { readonly database?: string; readonly table: string }): Promise<void> => {
       if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
@@ -1378,6 +1382,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         nextSnap,
         activeRoles,
       ) as unknown as Connection<C>;
+      if (wrapperRef) forwardConnectionMetadata(wrapperRef, currentConn);
     };
 
     const refreshFn = takes("refresh", 0, (): Promise<void> => refreshInternal());
@@ -1567,6 +1572,9 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       doctor: () => currentConn.doctor(),
       exec: async (...args: unknown[]) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        if (hasStrictTenantRls(currentConn)) {
+          return (currentConn.exec as (...a: unknown[]) => unknown)(...args);
+        }
         if (typeof args[0] === "string") return execStmt(args[0], args[1]);
         return (currentConn.exec as (...a: unknown[]) => unknown)(...args);
       },
@@ -1626,6 +1634,9 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       annotate: takes("annotate", 1, (overlays: readonly RoleOverlayInput[]) =>
         wrapLocal(currentConn.annotate(overlays), [...(activeRoles ?? []), ...overlays]),
       ),
+      withPlugin: takes("withPlugin", 1, (plugin: ConnectionPlugin) =>
+        wrapLocal(currentConn.withPlugin(plugin), activeRoles),
+      ),
       observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params columns", async (
         tables: readonly TableName[],
         obsOptions?: ExecOptions & { readonly columns?: readonly string[] },
@@ -1636,7 +1647,9 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       out[Symbol.asyncDispose] = disconnectFn;
     }
     const frozen = Object.freeze(out) as unknown as LocalConnection<C>;
+    wrapperRef = frozen;
     registerConnectionTransport(frozen, transport);
+    forwardConnectionMetadata(frozen, currentConn);
     return frozen;
   };
 

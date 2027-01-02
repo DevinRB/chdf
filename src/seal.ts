@@ -64,6 +64,7 @@ import {
 import {
   bakedLiteralSql,
   checkMvLatencyGuard,
+  inlineSqlSlots,
   planMvVde,
   synthesizeBackfill,
   synthesizeMv,
@@ -158,7 +159,6 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const GUARDED_OPTIONAL_RE = /\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*1|\(\(\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*0\s+AND\s+\{_chdf_set_/;
 
 const quoteIdent = (name: string): string => quote(name);
-const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Walk a plan IR tree iteratively (L13) and return true if any unsafe `raw` or `rawQuery` node appears (skipping credential-safe external sources registered in `SAFE_SOURCE_NODES`; decision 0227). */
 function containsRawSql(root: unknown): boolean {
@@ -176,7 +176,7 @@ function containsRawSql(root: unknown): boolean {
   return false;
 }
 
-/** Inline author-baked compiler params and rewrite unresolved relative times into a single `now` param (§11.3, §12.2). */
+/** Inline author-baked compiler params and rewrite unresolved relative times into a single `now` param (§11.3, §12.2, ADR 0262). */
 function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
   readonly sql: string;
   readonly parameters: readonly {
@@ -187,11 +187,9 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
     readonly serverOnly?: true;
   }[];
 } {
-  let sql = compiled.sql;
+  const replacements = new Map<string, string>();
   for (const p of compiled.params) {
-    const slot = `{${p.name}:${p.type}}`;
-    const literal = bakedLiteralSql(p.type, p.value);
-    sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => literal);
+    replacements.set(`{${p.name}:${p.type}}`, bakedLiteralSql(p.type, p.value));
   }
 
   const parameters = compiled.unbound.map((u) => ({
@@ -225,7 +223,7 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
           rel.back.ns === "0"
             ? `{${nowName}:DateTime64(9, 'UTC')}`
             : `addNanoseconds({${nowName}:DateTime64(9, 'UTC')}, CAST('-${rel.back.ns}' AS Int64))`;
-        sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => replacement);
+        replacements.set(slot, replacement);
       } else {
         const baseName = `${nowName}_${rel.name.replace(/^_chdf_/, "")}`;
         let pName = baseName;
@@ -235,13 +233,14 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
           pName = `${baseName}_${idx}`;
         }
         used.add(pName);
-        sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => `{${pName}:${rel.type}}`);
+        replacements.set(slot, `{${pName}:${rel.type}}`);
         parameters.push({ name: pName, type: rel.type, required: true });
       }
     }
     if (addedNow) parameters.push({ name: nowName, type: "DateTime64(9, 'UTC')", required: true });
   }
 
+  const sql = inlineSqlSlots(compiled.sql, replacements);
   return { sql, parameters };
 }
 
@@ -702,6 +701,7 @@ function serializeStaticDatasets(
   readonly datasets: Readonly<Record<string, StaticSealedDataset>>;
   readonly rowCounts: ReadonlyMap<string, number>;
   readonly formats: ReadonlyMap<string, "json" | "arrow">;
+  readonly contentHashes: ReadonlyMap<string, string>;
   readonly artifacts: Record<string, string>;
 } {
   const defaultFormat: "json" | "arrow" = options.staticFormat ?? "json";
@@ -715,7 +715,10 @@ function serializeStaticDatasets(
   const datasets: Record<string, StaticSealedDataset> = {};
   const rowCounts = new Map<string, number>();
   const formats = new Map<string, "json" | "arrow">();
+  const contentHashes = new Map<string, string>();
   const artifacts: Record<string, string> = {};
+  const hashDataset = (ds: StaticSealedDataset): string =>
+    sha256Hex(`chdf-static-dataset-v1\n${canonicalStaticJson(ds)}`);
 
   for (const r of records) {
     const raw = rawMap && Object.prototype.hasOwnProperty.call(rawMap, r.alias) ? rawMap[r.alias] : undefined;
@@ -725,8 +728,10 @@ function serializeStaticDatasets(
     }
     if (raw instanceof Uint8Array) {
       const b64 = encodeBase64(raw);
-      datasets[r.hash] = Object.freeze({ format: "arrow" as const, encoding: "base64" as const, data: b64 });
+      const ds: StaticSealedDataset = Object.freeze({ format: "arrow" as const, encoding: "base64" as const, data: b64 });
+      datasets[r.hash] = ds;
       formats.set(r.hash, "arrow");
+      contentHashes.set(r.hash, hashDataset(ds));
       artifacts[`data/${r.hash}.arrow.b64`] = b64;
       continue;
     }
@@ -738,9 +743,11 @@ function serializeStaticDatasets(
       }
       const bytes = arrow.encode(raw as Table);
       const b64 = encodeBase64(bytes);
-      datasets[r.hash] = Object.freeze({ format: "arrow" as const, encoding: "base64" as const, data: b64 });
+      const ds: StaticSealedDataset = Object.freeze({ format: "arrow" as const, encoding: "base64" as const, data: b64 });
+      datasets[r.hash] = ds;
       rowCounts.set(r.hash, (raw as Table).numRows);
       formats.set(r.hash, "arrow");
+      contentHashes.set(r.hash, hashDataset(ds));
       artifacts[`data/${r.hash}.arrow.b64`] = b64;
       continue;
     }
@@ -758,12 +765,14 @@ function serializeStaticDatasets(
       fail("E-TYPE", `staticData[${JSON.stringify(r.alias)}] must be a row array, Table, or Arrow Uint8Array.`);
     }
     const frozenRows = Object.freeze(rows);
-    datasets[r.hash] = Object.freeze({ format: "json" as const, rows: frozenRows });
+    const ds: StaticSealedDataset = Object.freeze({ format: "json" as const, rows: frozenRows });
+    datasets[r.hash] = ds;
     rowCounts.set(r.hash, frozenRows.length);
     formats.set(r.hash, "json");
+    contentHashes.set(r.hash, hashDataset(ds));
     artifacts[`data/${r.hash}.json`] = `${JSON.stringify(frozenRows, null, 2)}\n`;
   }
-  return { datasets: Object.freeze(datasets), rowCounts, formats, artifacts };
+  return { datasets: Object.freeze(datasets), rowCounts, formats, contentHashes, artifacts };
 }
 
 const DEFAULT_ARTIFACT_FILES: Readonly<Record<Exclude<SealTarget, "mv">, string>> = {
@@ -933,12 +942,14 @@ function sealSingleTarget(
     if (options.target === "static") {
       const fmt = staticPayload!.formats.get(r.hash) ?? "json";
       const rc = staticPayload!.rowCounts.get(r.hash);
+      const contentHash = staticPayload!.contentHashes.get(r.hash);
       const ext = fmt === "arrow" ? "arrow" : "json";
       return {
         ...base,
         artifact: `data/${r.hash}.${ext}`,
         format: fmt,
         ...(rc !== undefined ? { rowCount: rc } : {}),
+        ...(contentHash !== undefined ? { contentHash } : {}),
       } as SealedStaticEntry;
     }
     return { ...base, sql: r.sql, settings: r.settings } as SealedDirectEntry;

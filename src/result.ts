@@ -553,6 +553,7 @@ strict(ColumnImpl.prototype, { get: 1, getBytes: 1, toBytes: 0, toFloat64Array: 
 export const WITH_META = Symbol("withMeta");
 export const SLICE = Symbol("slice");
 export const PROJECT_COLUMNS = Symbol("projectColumns");
+export const RENAME_COLUMNS = Symbol("renameColumns");
 export const IS_DETACHED = Symbol("isDetached");
 export const BYTE_SIZE = Symbol("byteSize");
 export const ON_DETACH = Symbol("onDetach");
@@ -629,6 +630,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   readonly #state: DetachState;
   readonly #inits: readonly ColumnInit[];
   readonly #shared: { refs: number };
+  readonly #cursorKeys: ReadonlyMap<string, string> | undefined;
 
   constructor(
     numRows: number,
@@ -636,6 +638,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     meta: ResultMeta,
     state: DetachState = { detached: false },
     shared: { refs: number } = { refs: 1 },
+    cursorKeys?: ReadonlyMap<string, string>,
   ) {
     this.#state = state;
     this.#shared = shared;
@@ -645,6 +648,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     this.#columns = Object.freeze(this.#cols.map((c) => c.info));
     this.#byName = new Map(this.#cols.map((c) => [c.info.name, c]));
     this.#meta = Object.freeze(meta);
+    this.#cursorKeys = cursorKeys;
   }
 
   /** @internal True once `detach()` has invalidated this table's buffers (§9.7). */
@@ -687,7 +691,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
       ...(this.#state.listeners?.size ? { listeners: new Set(this.#state.listeners) } : {}),
     };
     this.#shared.refs++;
-    return new TableImpl<S>(this.#numRows, this.#inits, { ...this.#meta, ...patch }, nextState, this.#shared);
+    return new TableImpl<S>(this.#numRows, this.#inits, { ...this.#meta, ...patch }, nextState, this.#shared, this.#cursorKeys);
   }
 
   #sliceRange(from: number, to: number, metaPatch: Partial<ResultMeta> | undefined, shareDetachState: boolean): TableImpl<S> {
@@ -713,10 +717,10 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     });
     const nextMeta = metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta;
     if (shareDetachState) {
-      return new TableImpl<S>(n, sliced, nextMeta, this.#state, this.#shared);
+      return new TableImpl<S>(n, sliced, nextMeta, this.#state, this.#shared, this.#cursorKeys);
     }
     this.#shared.refs++;
-    return new TableImpl<S>(n, sliced, nextMeta, { detached: false }, this.#shared);
+    return new TableImpl<S>(n, sliced, nextMeta, { detached: false }, this.#shared, this.#cursorKeys);
   }
 
   /** @internal Zero-copy prefix view over the first `limit` rows, sharing buffers and detach state (§9.5, L6). */
@@ -734,7 +738,48 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
       if (!init) fail("E-NAME", `Column ${JSON.stringify(name)} not found.`);
       return init;
     });
-    return new TableImpl<S>(this.#numRows, projected, this.#meta, this.#state, this.#shared);
+    let nextCursorKeys: Map<string, string> | undefined;
+    if (this.#cursorKeys?.size) {
+      nextCursorKeys = new Map();
+      for (const name of names) {
+        const orig = this.#cursorKeys.get(name);
+        if (orig !== undefined) nextCursorKeys.set(name, orig);
+      }
+    }
+    return new TableImpl<S>(
+      this.#numRows,
+      projected,
+      this.#meta,
+      this.#state,
+      this.#shared,
+      nextCursorKeys?.size ? nextCursorKeys : undefined,
+    );
+  }
+
+  /** @internal Zero-copy column rename preserving readBytes, extraBuffers, validity, storage, and SQL cursor key mapping (ADR 0262). */
+  [RENAME_COLUMNS](names: readonly string[]): TableImpl<S> {
+    checkDetached(this.#state);
+    if (names.length !== this.#inits.length) {
+      fail("E-TYPE", `renameColumns expects ${this.#inits.length} column names, got ${names.length}.`);
+    }
+    const nextCursorKeys = new Map<string, string>();
+    const renamed: ColumnInit[] = this.#inits.map((init, i) => {
+      const nextName = names[i]!;
+      const origName = this.#cursorKeys?.get(init.info.name) ?? init.info.name;
+      if (origName !== nextName) nextCursorKeys.set(nextName, origName);
+      return {
+        ...init,
+        info: Object.freeze({ ...init.info, name: nextName }),
+      };
+    });
+    return new TableImpl<S>(
+      this.#numRows,
+      renamed,
+      this.#meta,
+      this.#state,
+      this.#shared,
+      nextCursorKeys.size > 0 ? nextCursorKeys : undefined,
+    );
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }
@@ -988,19 +1033,38 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     if (!Array.isArray(keys) || keys.length === 0) {
       fail("E-TYPE", "Table.nextCursor() requires a non-empty array of sort key column names.");
     }
-    const cols: Column<ColType>[] = [];
+    const cols: { readonly cursorKey: string; readonly col: Column<ColType> }[] = [];
     for (const k of keys) {
       if (typeof k !== "string" || !k) {
         fail("E-TYPE", `Table.nextCursor() key names must be non-empty strings, got ${String(k)}.`);
       }
-      cols.push(this.col(k as keyof S & string) as unknown as Column<ColType>);
+      const direct = this.#byName.get(k);
+      if (direct) {
+        cols.push({ cursorKey: this.#cursorKeys?.get(k) ?? k, col: direct as unknown as Column<ColType> });
+        continue;
+      }
+      let matched: ColumnImpl<ColType> | undefined;
+      if (this.#cursorKeys) {
+        for (const [renamed, orig] of this.#cursorKeys) {
+          if (orig === k) {
+            matched = this.#byName.get(renamed);
+            break;
+          }
+        }
+      }
+      if (matched) {
+        cols.push({ cursorKey: k, col: matched as unknown as Column<ColType> });
+      } else {
+        // Delegate to this.col() to raise the standard E-NAME diagnostic with suggestions.
+        cols.push({ cursorKey: k, col: this.col(k as keyof S & string) as unknown as Column<ColType> });
+      }
     }
     if (this.#numRows === 0) return null;
     const lastIdx = this.#numRows - 1;
     const cursor: Record<string, CursorValue> = {};
-    for (let i = 0; i < keys.length; i++) {
-      Object.defineProperty(cursor, keys[i]!, {
-        value: cols[i]!.get(lastIdx) as CursorValue,
+    for (let i = 0; i < cols.length; i++) {
+      Object.defineProperty(cursor, cols[i]!.cursorKey, {
+        value: cols[i]!.col.get(lastIdx) as CursorValue,
         enumerable: true,
         writable: true,
         configurable: true,

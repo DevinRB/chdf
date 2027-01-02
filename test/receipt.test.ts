@@ -454,7 +454,7 @@ test("L8, L10, L11 [fixture]: live MCP server with receipts enabled emits ALLOW/
     assert.equal(textDump.includes("internal-a"), false);
     assert.equal(textDump.includes("SELECT "), false);
 
-    // createMcpHandler shares one ledger across per-request authorize() contexts.
+    // createMcpHandler isolates per-tenant ledgers across per-request authorize() contexts (ADR 0262, #801).
     const handler = createMcpHandler({
       model,
       conn,
@@ -485,19 +485,41 @@ test("L8, L10, L11 [fixture]: live MCP server with receipts enabled emits ALLOW/
         }),
       }),
     );
-    const hRead = await handler(
+    const hReadT2 = await handler(
       new Request("https://example.invalid/mcp", {
         method: "POST",
         headers: { "content-type": "application/json", "x-tenant": "t2" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: MCP_RECEIPTS_RESOURCE_URI } }),
       }),
     );
-    const hBody = (await hRead.json()) as { result: { contents: [{ text: string }] } };
-    const hChain = JSON.parse(hBody.result.contents[0].text) as { receipts: Array<{ tenantId?: string }> };
+    const hBodyT2 = (await hReadT2.json()) as { result: { contents: [{ text: string }] } };
+    const hChainT2 = JSON.parse(hBodyT2.result.contents[0].text) as {
+      receipts: Array<{ tenantId?: string }>;
+      verification: { ok: boolean };
+    };
     assert.deepEqual(
-      hChain.receipts.map((r) => r.tenantId),
-      ["t1", "t2"],
+      hChainT2.receipts.map((r) => r.tenantId),
+      ["t2"],
     );
+    assert.equal(hChainT2.verification.ok, true);
+
+    const hReadT1 = await handler(
+      new Request("https://example.invalid/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-tenant": "t1" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: MCP_RECEIPTS_RESOURCE_URI } }),
+      }),
+    );
+    const hBodyT1 = (await hReadT1.json()) as { result: { contents: [{ text: string }] } };
+    const hChainT1 = JSON.parse(hBodyT1.result.contents[0].text) as {
+      receipts: Array<{ tenantId?: string }>;
+      verification: { ok: boolean };
+    };
+    assert.deepEqual(
+      hChainT1.receipts.map((r) => r.tenantId),
+      ["t1"],
+    );
+    assert.equal(hChainT1.verification.ok, true);
 });
 
 test("L10 [fixture]: CLI chdf verify-receipt validates single JSON, array JSON, ledger export, and NDJSON via file and stdin", async () => {

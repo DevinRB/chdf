@@ -6,12 +6,12 @@
 
 import type { AnyFrame, Plan as ContractPlan, PlanNode as ContractPlanNode, Transport } from "../spec/contracts.ts";
 import { ident } from "./classify.ts";
-import { connectionTransport } from "./connect.ts";
+import { applyConnectionFramePlugins, connectionTransport, hasStrictTenantRls } from "./connect.ts";
 import { fail } from "./errors.ts";
 import type { Node, SortKey } from "./expr.ts";
 import { isFrame, sourceColsOf, type Fr } from "./frame.ts";
 import { randomQueryId } from "./http-wire.ts";
-import { bakedLiteralSql } from "./mv.ts";
+import { inlineSqlParams } from "./mv.ts";
 import { IR_VERSION, canonicalText, planHash, type Plan, type PlanNode } from "./plan.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { COMPILER_VERSION, quote, userName } from "./sql.ts";
@@ -981,19 +981,39 @@ async function runDiffQueryRows(
   return fail("E-CAPABILITY", "tableDiff() requires a live Connection, Transport, or queryable session.");
 }
 
-function resolveSideSql(side: TableDiffSide, label: string): { readonly sql: string; readonly cols?: readonly string[]; readonly isTable: boolean } {
+function resolveConnTableFrame(conn: unknown, rawName: string): Fr | undefined {
+  if (conn === null || typeof conn !== "object") return undefined;
+  const dbMap = (conn as { readonly db?: Record<string, Record<string, unknown>> }).db;
+  if (!dbMap || typeof dbMap !== "object") return undefined;
+  const trimmed = rawName.trim();
+  const dot = trimmed.indexOf(".");
+  if (dot >= 0) {
+    const db = trimmed.slice(0, dot);
+    const tbl = trimmed.slice(dot + 1);
+    const candidate = Object.hasOwn(dbMap, db) && dbMap[db] && Object.hasOwn(dbMap[db]!, tbl) ? dbMap[db]![tbl] : undefined;
+    return isFrame(candidate) ? (candidate as Fr) : undefined;
+  }
+  const matches: Fr[] = [];
+  for (const dbObj of Object.values(dbMap)) {
+    if (dbObj && typeof dbObj === "object" && Object.hasOwn(dbObj, trimmed) && isFrame(dbObj[trimmed])) {
+      matches.push(dbObj[trimmed] as Fr);
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function resolveSideSql(
+  side: TableDiffSide,
+  label: string,
+  conn: unknown,
+): { readonly sql: string; readonly cols?: readonly string[]; readonly isTable: boolean } {
   if (isFrame(side)) {
-    const fr = side as Fr;
+    const fr = applyConnectionFramePlugins(conn, side as Fr);
     const compiled = fr.sql();
     if (compiled.unbound.length > 0) {
       fail("E-PARAM", `tableDiff() ${label} frame has unbound parameter(s): ${compiled.unbound.map((p) => p.name).join(", ")}.`);
     }
-    let querySql = compiled.sql;
-    for (const p of compiled.params) {
-      const slot = `{${p.name}:${p.type}}`;
-      const litSql = bakedLiteralSql(p.type, p.value);
-      querySql = querySql.split(slot).join(litSql);
-    }
+    const querySql = inlineSqlParams(compiled.sql, compiled.params);
     return {
       sql: `(${querySql})`,
       cols: fr.cols.length > 0 ? fr.cols.map((c) => c.name) : undefined,
@@ -1003,11 +1023,20 @@ function resolveSideSql(side: TableDiffSide, label: string): { readonly sql: str
   if (typeof side === "string") {
     const trimmed = side.trim();
     const dot = trimmed.indexOf(".");
+    if (dot === 0 || dot === trimmed.length - 1 || (dot > 0 && trimmed.indexOf(".", dot + 1) >= 0)) {
+      fail("E-NAME", `tableDiff() ${label} table ${JSON.stringify(side)} must be "table" or "database.table".`);
+    }
+    if (hasStrictTenantRls(conn)) {
+      const resolvedFrame = resolveConnTableFrame(conn, trimmed);
+      if (!resolvedFrame) {
+        fail("E-ROLE", `tenantRlsPlugin: tableDiff() cannot verify unknown table ${JSON.stringify(side)} under mandatory tenant isolation.`, {
+          suggestion: "Pass a catalog table handle from conn.db.<database>.<table> or add the table to exemptTables.",
+        });
+      }
+      return resolveSideSql(resolvedFrame as unknown as TableDiffSide, label, conn);
+    }
     if (dot < 0) {
       return { sql: quote(ident(trimmed)), isTable: true };
-    }
-    if (dot === 0 || dot === trimmed.length - 1 || trimmed.indexOf(".", dot + 1) >= 0) {
-      fail("E-NAME", `tableDiff() ${label} table ${JSON.stringify(side)} must be "table" or "database.table".`);
     }
     return {
       sql: `${quote(ident(trimmed.slice(0, dot)))}.${quote(ident(trimmed.slice(dot + 1)))}`,
@@ -1068,8 +1097,8 @@ export async function tableDiff(
     fail("E-TYPE", `tableDiff() sampleLimit must be a non-negative integer, got ${String(options.sampleLimit)}.`);
   }
 
-  const leftSide = resolveSideSql(left, "left");
-  const rightSide = resolveSideSql(right, "right");
+  const leftSide = resolveSideSql(left, "left", conn);
+  const rightSide = resolveSideSql(right, "right", conn);
 
   let compareCols: readonly string[];
   if (options.columns !== undefined) {

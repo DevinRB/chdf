@@ -81,15 +81,138 @@ export function bakedLiteralSql(type: string, value: BoundParam["value"]): strin
   return `CAST('${escapeSqlString(s)}' AS ${cleanType})`;
 }
 
+/**
+ * Single-pass, quote- and comment-aware ClickHouse `{name:Type}` placeholder replacer (L8, ADR 0262).
+ * Skips single-quoted strings (`'...'`), backtick/double-quoted identifiers, `--` line comments,
+ * and `/* ... *\/` block comments, and never rescans substituted literal values.
+ */
+export function inlineSqlSlots(sql: string, replacements: ReadonlyMap<string, string>): string {
+  if (replacements.size === 0 || !sql.includes("{")) return sql;
+  const n = sql.length;
+  let out = "";
+  let chunkStart = 0;
+  let i = 0;
+
+  while (i < n) {
+    const ch = sql[i]!;
+    if (ch === "'" || ch === "`" || ch === '"') {
+      const q = ch;
+      i++;
+      while (i < n) {
+        const c = sql[i]!;
+        if (c === "\\" && i + 1 < n) {
+          i += 2;
+        } else if (c === q) {
+          i++;
+          if (i < n && sql[i] === q) {
+            i++;
+          } else {
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "-" && i + 1 < n && sql[i + 1] === "-") {
+      i += 2;
+      while (i < n && sql[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && sql[i + 1] === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (sql[i] === "/" && i + 1 < n && sql[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (sql[i] === "*" && i + 1 < n && sql[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "{") {
+      let j = i + 1;
+      if (j < n && /[A-Za-z_]/.test(sql[j]!)) {
+        j++;
+        while (j < n && /[A-Za-z0-9_]/.test(sql[j]!)) j++;
+        if (j < n && sql[j] === ":") {
+          j++;
+          let parenDepth = 0;
+          let matchedEnd = -1;
+          while (j < n) {
+            const c = sql[j]!;
+            if (c === "'") {
+              j++;
+              while (j < n) {
+                if (sql[j] === "\\" && j + 1 < n) {
+                  j += 2;
+                } else if (sql[j] === "'") {
+                  j++;
+                  if (j < n && sql[j] === "'") j++;
+                  else break;
+                } else {
+                  j++;
+                }
+              }
+              continue;
+            }
+            if (c === "(") {
+              parenDepth++;
+              j++;
+            } else if (c === ")") {
+              if (parenDepth === 0) break;
+              parenDepth--;
+              j++;
+            } else if (c === "}" && parenDepth === 0) {
+              matchedEnd = j;
+              break;
+            } else if (c === "{" && parenDepth === 0) {
+              break;
+            } else {
+              j++;
+            }
+          }
+          if (matchedEnd > i) {
+            const token = sql.slice(i, matchedEnd + 1);
+            const rep = replacements.get(token);
+            if (rep !== undefined) {
+              out += sql.slice(chunkStart, i) + rep;
+              chunkStart = matchedEnd + 1;
+            }
+            i = matchedEnd + 1;
+            continue;
+          }
+        }
+      }
+    }
+    i++;
+  }
+
+  return chunkStart === 0 ? sql : out + sql.slice(chunkStart);
+}
+
+/** Inline all author-baked literal parameters in a SQL string in a single safe pass (L8, ADR 0262). */
+export function inlineSqlParams(
+  sql: string,
+  params: readonly { readonly name: string; readonly type: string; readonly value: BoundParam["value"] }[] | undefined,
+): string {
+  if (!params || params.length === 0) return sql;
+  const replacements = new Map<string, string>();
+  for (const p of params) {
+    replacements.set(`{${p.name}:${p.type}}`, bakedLiteralSql(p.type, p.value));
+  }
+  return inlineSqlSlots(sql, replacements);
+}
+
 /** Inline all author-baked literal parameters in a compiled SQL query (L8). */
 function inlineBakedParams(compiled: Compiled): string {
-  let sql = compiled.sql;
-  for (const p of compiled.params) {
-    const slot = `{${p.name}:${p.type}}`;
-    const literal = bakedLiteralSql(p.type, p.value);
-    sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => literal);
-  }
-  return sql;
+  return inlineSqlParams(compiled.sql, compiled.params);
 }
 
 const rtSqlType = (rt: RType): string => {
@@ -2877,14 +3000,7 @@ function extractSelectFromViewDdl(viewDdl: string): string {
 }
 
 function inlineGuardParams(sql: string, params: readonly BoundParam[] | undefined): string {
-  if (!params || params.length === 0) return sql;
-  let out = sql;
-  for (const p of params) {
-    const slot = `{${p.name}:${p.type}}`;
-    const lit = bakedLiteralSql(p.type, p.value);
-    out = out.split(slot).join(lit);
-  }
-  return out;
+  return inlineSqlParams(sql, params);
 }
 
 async function runGuardQueryRows(
