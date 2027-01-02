@@ -20,6 +20,7 @@ import type {
   ExecResult,
   ExecStatement,
   Frame,
+  GeoKind,
   InferredInlineSchema,
   InlineRowOf,
   RoleOverlayInput,
@@ -45,6 +46,7 @@ import {
   registerConnectionTransport,
   registerTransportWriter,
 } from "./connect.ts";
+import { isValidUtf8 } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
 import {
@@ -72,7 +74,7 @@ import {
 import { getExternalPartTable, quote as quoteChdbIdent, userName, type ExternalTablePart } from "./sql.ts";
 import { given, takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings, type TransportWriter } from "./transport.ts";
-import { t, type RType, type TypeSpecImpl } from "./types.ts";
+import { sqlTypeText, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
 import { checkExternalBudgets, civilDate, instantWire, paramText as wireParamText, validateDatabaseName, validateExternalTableName, wireParams } from "./wire.ts";
 import type { SeedCatalogOptions, SeedCatalogResult } from "./ddl.ts";
@@ -507,7 +509,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
   };
 
   const tryBuildArrowColumns = (part: ExternalTablePart): ChdbArrowColumnInput[] | null => {
-    if (part.rowCount === 0) return null;
+    if (part.rowCount === 0 || part.format === "RowBinary") return null;
     const tbl = getExternalPartTable(part) as ResultTable | undefined;
     if (!tbl || tbl.numRows !== part.rowCount || tbl.columns.length === 0) return null;
     const out: ChdbArrowColumnInput[] = [];
@@ -665,7 +667,13 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
           session.query(`CREATE TEMPORARY TABLE ${quoteChdbIdent(part.name)} (${part.structure}) ENGINE = Memory`, "Null");
           tempNames.push(part.name);
           if (part.rowCount > 0) {
-            if (typeof session.insert === "function") {
+            if (part.format === "RowBinary") {
+              const tbl = getExternalPartTable(part) as ResultTable | undefined;
+              if (!tbl) {
+                fail("E-INTERNAL", `Missing backing Table for RowBinary external table ${JSON.stringify(part.name)}.`);
+              }
+              await insertTableIntoChdb(session, quoteChdbIdent(part.name), tbl);
+            } else if (typeof session.insert === "function") {
               await session.insert({ table: part.name, values: part.body, format: "JSONEachRow" });
             } else {
               const payload = new TextDecoder().decode(part.body);
@@ -1124,34 +1132,219 @@ const isInstantVal = (v: unknown): v is { readonly ticks: bigint; readonly preci
   typeof (v as { precision?: unknown }).precision === "number" &&
   typeof (v as { toISOString?: unknown }).toISOString === "function";
 
-/** Parameter wire type for `loadTable()` columnar binding (Decimal/Float pass as String then CAST for exact precision and NaN/Infinity). */
-function loadParamType(rt: RType): string {
+const CHDB_HEX_LUT: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const CHDB_UTF8_ENC = new TextEncoder();
+
+function bytesToHexChdb(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) out += CHDB_HEX_LUT[bytes[i]!]!;
+  return out;
+}
+
+const GEOM_PARAM_TYPE =
+  "Tuple(Int8, Tuple(Float64, Float64), Array(Tuple(Float64, Float64)), Array(Array(Tuple(Float64, Float64))), Array(Tuple(Float64, Float64)), Array(Array(Tuple(Float64, Float64))), Array(Array(Array(Tuple(Float64, Float64)))))";
+const EMPTY_GEO_PT = new TupleParam([0, 0]);
+const EMPTY_GEOM_NULL = new TupleParam([-1, EMPTY_GEO_PT, [], [], [], [], []]);
+const GEOM_VARIANT_TAG: Readonly<Record<string, number>> = {
+  Point: 0,
+  LineString: 1,
+  Polygon: 2,
+  MultiPoint: 3,
+  MultiLineString: 4,
+  MultiPolygon: 5,
+};
+
+function geoWireParamType(geo: GeoKind): string {
+  switch (geo) {
+    case "Point": return "Tuple(Float64, Float64)";
+    case "Ring":
+    case "LineString":
+    case "MultiPoint": return "Array(Tuple(Float64, Float64))";
+    case "Polygon":
+    case "MultiLineString": return "Array(Array(Tuple(Float64, Float64)))";
+    case "MultiPolygon": return "Array(Array(Array(Tuple(Float64, Float64))))";
+    case "Geometry": return GEOM_PARAM_TYPE;
+  }
+}
+
+function hasBinaryBytesValue(value: unknown): boolean {
+  if (value instanceof Uint8Array) return true;
+  if (Array.isArray(value)) return value.some(hasBinaryBytesValue);
+  if (value instanceof Map) {
+    for (const [k, v] of value.entries()) {
+      if (hasBinaryBytesValue(k) || hasBinaryBytesValue(v)) return true;
+    }
+  } else if (value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    for (const v of Object.values(value)) {
+      if (hasBinaryBytesValue(v)) return true;
+    }
+  }
+  return false;
+}
+
+function rtContainsString(rt: RType): boolean {
+  if (rt.kind === "string") return true;
+  if (rt.kind === "array") return rt.item ? rtContainsString(rt.item) : true;
+  if (rt.kind === "map") return (rt.key ? rtContainsString(rt.key) : true) || (rt.item ? rtContainsString(rt.item) : true);
+  if (rt.kind === "tuple") return (rt.elements ?? []).some(rtContainsString);
+  return false;
+}
+
+function needsColumnarTransform(rt: RType, hexBinary: boolean): boolean {
+  if (rt.kind === "geo") return true;
+  if (rt.kind === "string" && hexBinary) return true;
+  if (rt.kind === "array") return needsColumnarTransform(rt.item ?? t.String.rt, hexBinary);
+  if (rt.kind === "map") return needsColumnarTransform(rt.key ?? t.String.rt, hexBinary) || needsColumnarTransform(rt.item ?? t.String.rt, hexBinary);
+  if (rt.kind === "tuple") return (rt.elements ?? []).some((el) => needsColumnarTransform(el, hexBinary));
+  return false;
+}
+
+/** Parameter wire type for columnar `chdb` binding (Decimal/Float pass as String then CAST; binary as hex String; geo as native Tuple/Array/Variant-tuple). */
+function loadParamType(rt: RType, hexBinary = false): string {
   const wrap = (inner: string): string => (rt.nullable ? `Nullable(${inner})` : inner);
-  if (rt.kind === "decimal" || rt.kind === "float") {
-    return wrap("String");
+  if (rt.kind === "h3") return wrap("UInt64");
+  if (rt.kind === "geo") return geoWireParamType(rt.geo!);
+  if (rt.kind === "string" && hexBinary) return wrap("String");
+  if (rt.kind === "decimal" || rt.kind === "float") return wrap("String");
+  if (rt.kind === "array") return `Array(${loadParamType(rt.item ?? t.String.rt, hexBinary)})`;
+  if (rt.kind === "map") return `Map(${loadParamType(rt.key ?? t.String.rt, hexBinary)}, ${loadParamType(rt.item ?? t.String.rt, hexBinary)})`;
+  if (rt.kind === "tuple") return `Tuple(${(rt.elements ?? []).map((el: RType) => loadParamType(el, hexBinary)).join(", ")})`;
+  return wrap(sqlTypeText(rt.text));
+}
+
+function buildColumnarSelectExpr(exprSql: string, rt: RType, hexBinary: boolean, depth = 0): string {
+  const sqlT = sqlTypeText(rt.nullable && !rt.text.startsWith("Nullable(") && rt.kind !== "array" && rt.kind !== "map" && rt.kind !== "geo" ? `Nullable(${rt.text})` : rt.text);
+  if (!needsColumnarTransform(rt, hexBinary)) {
+    const pType = loadParamType(rt, hexBinary);
+    return pType === sqlT ? exprSql : `CAST(${exprSql} AS ${sqlT})`;
+  }
+  if (rt.kind === "geo") {
+    if (rt.geo === "Geometry") {
+      return `multiIf(${exprSql}.1 = 0, CAST(CAST(${exprSql}.2 AS Point) AS Geometry), ${exprSql}.1 = 1, CAST(CAST(${exprSql}.3 AS LineString) AS Geometry), ${exprSql}.1 = 2, CAST(CAST(${exprSql}.4 AS Polygon) AS Geometry), ${exprSql}.1 = 3, CAST(CAST(${exprSql}.5 AS MultiPoint) AS Geometry), ${exprSql}.1 = 4, CAST(CAST(${exprSql}.6 AS MultiLineString) AS Geometry), ${exprSql}.1 = 5, CAST(CAST(${exprSql}.7 AS MultiPolygon) AS Geometry), CAST(NULL AS Geometry))`;
+    }
+    return `CAST(${exprSql} AS ${rt.geo!})`;
+  }
+  if (rt.kind === "string" && hexBinary) {
+    const fixedMatch = /^FixedString\((\d+)\)$/.exec(rt.text.replace(/^Nullable\((.*)\)$/, "$1"));
+    if (fixedMatch) {
+      const n = fixedMatch[1]!;
+      return `CAST(unhex(${exprSql}) AS ${rt.nullable ? `Nullable(FixedString(${n}))` : `FixedString(${n})`})`;
+    }
+    return `unhex(${exprSql})`;
   }
   if (rt.kind === "array") {
-    return `Array(${loadParamType(rt.item ?? t.String.rt)})`;
+    const v = `_v${depth}`;
+    return `arrayMap(${v} -> ${buildColumnarSelectExpr(v, rt.item ?? t.String.rt, hexBinary, depth + 1)}, ${exprSql})`;
   }
   if (rt.kind === "map") {
-    return `Map(${loadParamType(rt.key ?? t.String.rt)}, ${loadParamType(rt.item ?? t.String.rt)})`;
+    const kRt = rt.key ?? t.String.rt;
+    const vRt = rt.item ?? t.String.rt;
+    const kExpr = needsColumnarTransform(kRt, hexBinary)
+      ? `arrayMap(_k${depth} -> ${buildColumnarSelectExpr(`_k${depth}`, kRt, hexBinary, depth + 1)}, mapKeys(${exprSql}))`
+      : `mapKeys(${exprSql})`;
+    const vExpr = needsColumnarTransform(vRt, hexBinary)
+      ? `arrayMap(_v${depth} -> ${buildColumnarSelectExpr(`_v${depth}`, vRt, hexBinary, depth + 1)}, mapValues(${exprSql}))`
+      : `mapValues(${exprSql})`;
+    return `mapFromArrays(${kExpr}, ${vExpr})`;
   }
   if (rt.kind === "tuple") {
-    return `Tuple(${(rt.elements ?? []).map((el: RType) => loadParamType(el)).join(", ")})`;
+    const els = rt.elements ?? [];
+    const inner = els.map((el, j) => buildColumnarSelectExpr(`${exprSql}.${j + 1}`, el, hexBinary, depth + 1)).join(", ");
+    return `CAST(tuple(${inner}) AS ${sqlT})`;
   }
-  return wrap(rt.text);
+  return `CAST(${exprSql} AS ${sqlT})`;
+}
+
+function bindGeoTuple(value: unknown, geo: GeoKind, colName: string): unknown {
+  const toPt = (raw: unknown): TupleParam => {
+    if (!Array.isArray(raw) || raw.length !== 2) {
+      fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${geo}) expected a [lon, lat] pair.`);
+    }
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${geo}) coordinates must be finite numbers.`);
+    }
+    return new TupleParam([x, y]);
+  };
+  const toSeq = (raw: unknown): TupleParam[] => {
+    if (!Array.isArray(raw)) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${geo}) expected an array of points.`);
+    return raw.map(toPt);
+  };
+  const toRings = (raw: unknown): TupleParam[][] => {
+    if (!Array.isArray(raw)) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${geo}) expected an array of rings.`);
+    return raw.map(toSeq);
+  };
+  switch (geo) {
+    case "Point": return toPt(value);
+    case "Ring":
+    case "LineString":
+    case "MultiPoint": return toSeq(value);
+    case "Polygon":
+    case "MultiLineString": return toRings(value);
+    case "MultiPolygon": {
+      if (!Array.isArray(value)) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${geo}) expected an array of polygons.`);
+      return value.map(toRings);
+    }
+    case "Geometry": {
+      if (value === null || value === undefined) return EMPTY_GEOM_NULL;
+      if (typeof value !== "object" || Array.isArray(value)) {
+        fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (Geometry) expected { type, coordinates } or null.`);
+      }
+      const g = value as { readonly type?: unknown; readonly coordinates?: unknown };
+      const tag = typeof g.type === "string" ? GEOM_VARIANT_TAG[g.type] : undefined;
+      if (tag === undefined) {
+        fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (Geometry) has unsupported type ${JSON.stringify(g.type)}.`);
+      }
+      const coords = g.coordinates;
+      return new TupleParam([
+        tag,
+        tag === 0 ? toPt(coords) : EMPTY_GEO_PT,
+        tag === 1 ? toSeq(coords) : [],
+        tag === 2 ? toRings(coords) : [],
+        tag === 3 ? toSeq(coords) : [],
+        tag === 4 ? toRings(coords) : [],
+        tag === 5 ? (Array.isArray(coords) ? coords.map(toRings) : fail("E-TYPE", `Invalid MultiPolygon in ${JSON.stringify(colName)}.`)) : [],
+      ]);
+    }
+  }
 }
 
 /** Validate and convert one `loadTable()` cell into a native `chdb` parameter value (L8, exact types, zero double-escaping). */
-function bindLoadCell(value: unknown, rt: RType, colName: string): unknown {
+function bindLoadCell(value: unknown, rt: RType, colName: string, hexBinary = false): unknown {
+  if (rt.kind === "geo" && rt.geo === "Geometry") {
+    return bindGeoTuple(value, "Geometry", colName);
+  }
   if (value === null || value === undefined) {
     if (!rt.nullable) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${rt.text}) is not Nullable.`);
     return null;
   }
+  if (rt.kind === "geo") {
+    return bindGeoTuple(value, rt.geo!, colName);
+  }
+  if (rt.kind === "string" && hexBinary) {
+    let bytes: Uint8Array;
+    if (value instanceof Uint8Array) bytes = value;
+    else if (typeof value === "string") bytes = CHDB_UTF8_ENC.encode(value);
+    else return fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a string or Uint8Array.`);
+    const fixedMatch = /^FixedString\((\d+)\)$/.exec(rt.text.replace(/^Nullable\((.*)\)$/, "$1"));
+    if (fixedMatch) {
+      const fixedLen = Number(fixedMatch[1]!);
+      if (bytes.byteLength > fixedLen) {
+        fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${rt.text}) value of ${bytes.byteLength} bytes exceeds FixedString(${fixedLen}).`);
+      }
+      if (bytes.byteLength < fixedLen) {
+        const padded = new Uint8Array(fixedLen);
+        padded.set(bytes);
+        bytes = padded;
+      }
+    }
+    return bytesToHexChdb(bytes);
+  }
   if (rt.kind === "array") {
     if (!Array.isArray(value)) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected an array.`);
     const itemRt = rt.item ?? t.String.rt;
-    return value.map((el) => bindLoadCell(el, itemRt, colName));
+    return value.map((el) => bindLoadCell(el, itemRt, colName, hexBinary));
   }
   if (rt.kind === "map") {
     const entries =
@@ -1164,7 +1357,7 @@ function bindLoadCell(value: unknown, rt: RType, colName: string): unknown {
     const kRt = rt.key ?? t.String.rt;
     const vRt = rt.item ?? t.String.rt;
     const out = new Map<unknown, unknown>();
-    for (const [k, v] of entries) out.set(bindLoadCell(k, kRt, colName), bindLoadCell(v, vRt, colName));
+    for (const [k, v] of entries) out.set(bindLoadCell(k, kRt, colName, hexBinary), bindLoadCell(v, vRt, colName, hexBinary));
     return out;
   }
   if (rt.kind === "tuple") {
@@ -1208,7 +1401,7 @@ function bindLoadCell(value: unknown, rt: RType, colName: string): unknown {
     } else {
       fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a ${items.length}-element tuple${hasAllNames ? " or plain object" : ""}.`);
     }
-    return new TupleParam(items.map((elRt: RType, i: number) => bindLoadCell(rawItems[i], elRt, colName)));
+    return new TupleParam(items.map((elRt: RType, i: number) => bindLoadCell(rawItems[i], elRt, colName, hexBinary)));
   }
   if (rt.kind === "float" && typeof value === "number" && !Number.isFinite(value)) {
     return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
@@ -1225,12 +1418,98 @@ function bindLoadCell(value: unknown, rt: RType, colName: string): unknown {
   const canon = canonical(value, rt, `loadTable() column ${JSON.stringify(colName)}`);
   if (canon === null) return null;
   if (typeof canon !== "string") return canon;
-  if (rt.kind === "int") return BigInt(canon);
+  if (rt.kind === "int" || rt.kind === "h3") return BigInt(canon);
   if (rt.kind === "bool") return canon === "true";
   if (rt.kind === "decimal" || rt.kind === "float") return canon;
   if (rt.kind === "date") return civilDate(BigInt(canon)).text;
   if (rt.kind === "time") return instantWire(BigInt(canon), rt.precision ?? 0);
   return canon;
+}
+
+interface ColumnarLoadSpec {
+  readonly name: string;
+  readonly rt: RType;
+  readonly typeText: string;
+  readonly paramType: string;
+  readonly hexBinary: boolean;
+}
+
+function buildColumnarInsertSql(targetSql: string, cols: readonly ColumnarLoadSpec[]): string {
+  const colList = cols.map((c) => quoteChdbIdent(c.name)).join(", ");
+  const paramDecls = cols.map((c, i) => `{_chdf_c${i}:Array(${c.paramType})}`).join(", ");
+  const selectCols = cols.map((c, i) => buildColumnarSelectExpr(`_t.${i + 1}`, c.rt, c.hexBinary)).join(", ");
+  return `INSERT INTO ${targetSql} (${colList}) SELECT ${selectCols} FROM (SELECT arrayJoin(arrayZip(${paramDecls})) AS _t)`;
+}
+
+function prepareTableColumnarLoad(
+  tbl: ResultTable<Schema>,
+): { readonly cols: readonly ColumnarLoadSpec[]; readonly batches: readonly Record<string, readonly unknown[]>[] } {
+  const numRows = tbl.numRows;
+  if (tbl.columns.length === 0) {
+    fail("E-TYPE", "loadTable() requires a Table with at least one column.");
+  }
+  const cols: ColumnarLoadSpec[] = [];
+  const colHandles: ReturnType<ResultTable<Schema>["col"]>[] = [];
+  for (const colInfo of tbl.columns) {
+    const clean = userName(colInfo.name, "A column");
+    const spec = specOf(colInfo.dtype);
+    if (!spec) {
+      fail("E-TYPE", `loadTable() cannot create a Memory table column for unsupported ClickHouse type ${JSON.stringify(colInfo.typeText)} on ${JSON.stringify(clean)}.`);
+    }
+    const handle = tbl.col(clean as never);
+    let hexBinary = false;
+    if (spec.rt.kind === "string" && numRows > 0) {
+      for (let r = 0; r < numRows; r++) {
+        const rawBytes = handle.getBytes(r);
+        if (rawBytes !== null && !isValidUtf8(rawBytes)) {
+          hexBinary = true;
+          break;
+        }
+      }
+    } else if (numRows > 0 && rtContainsString(spec.rt)) {
+      for (let r = 0; r < numRows; r++) {
+        if (hasBinaryBytesValue(handle.get(r))) {
+          hexBinary = true;
+          break;
+        }
+      }
+    }
+    cols.push({
+      name: clean,
+      rt: spec.rt,
+      typeText: sqlTypeText(spec.text),
+      paramType: loadParamType(spec.rt, hexBinary),
+      hexBinary,
+    });
+    colHandles.push(handle);
+  }
+  const batches: Record<string, readonly unknown[]>[] = [];
+  for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
+    const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
+    const rec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
+    for (let ci = 0; ci < cols.length; ci++) {
+      const c = cols[ci]!;
+      const handle = colHandles[ci]!;
+      const arr = new Array<unknown>(end - start);
+      const readRawBytes = c.hexBinary && c.rt.kind === "string";
+      for (let r = start; r < end; r++) {
+        const rawVal = readRawBytes ? handle.getBytes(r) : handle.get(r);
+        arr[r - start] = bindLoadCell(rawVal, c.rt, c.name, c.hexBinary);
+      }
+      rec[`_chdf_c${ci}`] = arr;
+    }
+    batches.push(rec);
+  }
+  return { cols, batches };
+}
+
+async function insertTableIntoChdb(session: ChdbSessionLike, targetSql: string, tbl: ResultTable<Schema>): Promise<void> {
+  if (tbl.numRows === 0) return;
+  const { cols, batches } = prepareTableColumnarLoad(tbl);
+  const insertSql = buildColumnarInsertSql(targetSql, cols);
+  for (const batch of batches) {
+    await session.queryBindAsync(insertSql, batch as Record<string, unknown>, { format: "Null" });
+  }
 }
 
 function isResultTableLike(v: unknown): v is ResultTable<Schema> {
@@ -1426,42 +1705,16 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
           : validateDatabaseName(opts["database"], "loadTable({ database })");
       const targetDb = explicitDb ?? defaultTargetDb;
 
-      const cols: { readonly name: string; readonly rt: RType; readonly typeText: string; readonly paramType: string }[] = [];
-      let numRows: number;
-      let batchParams: Record<string, readonly unknown[]>[];
+      let cols: ColumnarLoadSpec[] = [];
+      let batchParams: readonly Record<string, readonly unknown[]>[];
 
       if (isResultTableLike(tableOrRows)) {
         if (opts["columns"] !== undefined) {
           fail("E-TYPE", "loadTable() does not accept { columns } when loading a Table (the Table already has a schema).");
         }
-        numRows = tableOrRows.numRows;
-        if (tableOrRows.columns.length === 0) {
-          fail("E-TYPE", "loadTable() requires a Table with at least one column.");
-        }
-        for (const colInfo of tableOrRows.columns) {
-          const clean = userName(colInfo.name, "A column");
-          const spec = specOf(colInfo.dtype);
-          if (!spec) {
-            fail("E-TYPE", `loadTable() cannot create a Memory table column for unsupported ClickHouse type ${JSON.stringify(colInfo.typeText)} on ${JSON.stringify(clean)}.`);
-          }
-          cols.push({ name: clean, rt: spec.rt, typeText: spec.text, paramType: loadParamType(spec.rt) });
-        }
-        const colHandles = cols.map((c) => tableOrRows.col(c.name as never));
-        batchParams = [];
-        for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
-          const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
-          const rec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
-          for (let ci = 0; ci < cols.length; ci++) {
-            const c = cols[ci]!;
-            const handle = colHandles[ci]!;
-            const arr = new Array<unknown>(end - start);
-            for (let r = start; r < end; r++) {
-              arr[r - start] = bindLoadCell(handle.get(r), c.rt, c.name);
-            }
-            rec[`_chdf_c${ci}`] = arr;
-          }
-          batchParams.push(rec);
-        }
+        const prepared = prepareTableColumnarLoad(tableOrRows);
+        cols = [...prepared.cols];
+        batchParams = prepared.batches;
       } else if (Array.isArray(tableOrRows)) {
         let colSpecs: Record<string, TypeSpecImpl>;
         if (opts["columns"] === undefined) {
@@ -1475,15 +1728,31 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         }
         const specEntries = Object.entries(colSpecs);
         if (!specEntries.length) fail("E-TYPE", "loadTable() requires at least one column.");
+        const numRows = tableOrRows.length;
         for (const [colName, spec] of specEntries) {
           if (!spec || typeof spec !== "object" || !("rt" in spec)) {
             fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} needs a type from t.`);
           }
           const clean = userName(colName, "A column");
-          cols.push({ name: clean, rt: spec.rt, typeText: spec.text, paramType: loadParamType(spec.rt) });
+          let hexBinary = false;
+          if (numRows > 0 && rtContainsString(spec.rt)) {
+            for (let r = 0; r < numRows; r++) {
+              const rowObj = tableOrRows[r];
+              if (rowObj && typeof rowObj === "object" && !Array.isArray(rowObj) && hasBinaryBytesValue((rowObj as Record<string, unknown>)[clean])) {
+                hexBinary = true;
+                break;
+              }
+            }
+          }
+          cols.push({
+            name: clean,
+            rt: spec.rt,
+            typeText: sqlTypeText(spec.text),
+            paramType: loadParamType(spec.rt, hexBinary),
+            hexBinary,
+          });
         }
-        numRows = tableOrRows.length;
-        batchParams = [];
+        const batchesOut: Record<string, readonly unknown[]>[] = [];
         for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
           const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
           const colArrays: unknown[][] = cols.map(() => new Array<unknown>(end - start));
@@ -1495,13 +1764,14 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
             const rec = rowObj as Record<string, unknown>;
             for (let ci = 0; ci < cols.length; ci++) {
               const c = cols[ci]!;
-              colArrays[ci]![r - start] = bindLoadCell(Object.hasOwn(rec, c.name) ? rec[c.name] : undefined, c.rt, c.name);
+              colArrays[ci]![r - start] = bindLoadCell(Object.hasOwn(rec, c.name) ? rec[c.name] : undefined, c.rt, c.name, c.hexBinary);
             }
           }
           const paramsRec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
           for (let ci = 0; ci < cols.length; ci++) paramsRec[`_chdf_c${ci}`] = colArrays[ci]!;
-          batchParams.push(paramsRec);
+          batchesOut.push(paramsRec);
         }
+        batchParams = batchesOut;
       } else {
         fail("E-TYPE", "loadTable() takes a Table or an array of row objects.");
       }
@@ -1522,12 +1792,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       await transport.exec(`CREATE TABLE ${targetSql} (${colDefs}) ENGINE = Memory`);
 
       if (batchParams.length > 0) {
-        const colList = cols.map((c) => quoteChdbIdent(c.name)).join(", ");
-        const paramDecls = cols.map((c, i) => `{_chdf_c${i}:Array(${c.paramType})}`).join(", ");
-        const selectCols = cols
-          .map((c, i) => (c.paramType === c.typeText ? `_t.${i + 1}` : `CAST(_t.${i + 1} AS ${c.typeText})`))
-          .join(", ");
-        const insertSql = `INSERT INTO ${targetSql} (${colList}) SELECT ${selectCols} FROM (SELECT arrayJoin(arrayZip(${paramDecls})) AS _t)`;
+        const insertSql = buildColumnarInsertSql(targetSql, cols);
         for (const batch of batchParams) {
           await transport.exec(insertSql, batch);
         }

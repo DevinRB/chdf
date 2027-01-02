@@ -30,6 +30,7 @@ import {
   defer,
   descSpec,
   dictGetImpl,
+  geo,
   interpolated,
   isBool,
   isDeferred,
@@ -51,6 +52,7 @@ import {
   type Grain,
   type WindowSpecImpl,
 } from "./expr.ts";
+import { GEO_OP_NAMES, isGeoOp } from "./geo-ops.ts";
 import { MAX_DEPTH, parseTypeSpec } from "./load.ts";
 import { ANY, BOOL, nullable, t, type TypeSpecImpl } from "./types.ts";
 
@@ -117,6 +119,7 @@ const START = /[\p{L}_]/u;
 const PART = /[\p{L}0-9_]/u;
 const NUMBER = /^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/;
 const FN = /^fn\.[\p{L}_][\p{L}0-9_]*$/u;
+const GEO_FN = /^geo\.[\p{L}_][\p{L}0-9_]*$/u;
 /** Explicit formula hints for common aliases/names whose Levenshtein distance misses built-ins or helpers (decision 0224). */
 const FORMULA_FN_HINTS: Readonly<Record<string, string>> = Object.freeze({
   safediv: "Use divOrNull(a, b) or divOrZero(a, b) for safe division.",
@@ -157,10 +160,13 @@ function unknownFnHint(name: string): string | undefined {
       const dot = key.indexOf(".");
       if (dot > 0 && key.slice(dot + 1).toLowerCase() === low && !nsMatches.includes(key)) nsMatches.push(key);
     }
+    for (const g of GEO_OP_NAMES) {
+      if (g.toLowerCase() === low) nsMatches.push(`geo.${g}`);
+    }
     if (nsMatches.length === 1) return `Did you mean ${nsMatches[0]}?`;
     if (nsMatches.length > 1) return `Did you mean ${nsMatches[0]} (or ${nsMatches.slice(1).join(", ")})?`;
   }
-  const near = nearest(name, [...Object.keys(BUILTINS), ...REDUCTIONS, ...EXTRA_FNS]);
+  const near = nearest(name, [...Object.keys(BUILTINS), ...REDUCTIONS, ...EXTRA_FNS, ...GEO_OP_NAMES.map((g) => `geo.${g}`)]);
   return near ? `Did you mean ${near}?` : undefined;
 }
 
@@ -458,7 +464,13 @@ export function parseFormula(strings: readonly string[]): Formula {
       if (token.kind === "dotted") wrong(`uses member access ${token.text}, which is not supported in formulas`, "Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.", at);
       return { kind: "name", text: token.text, at };
     }
-    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !EXTRA_FNS.has(token.text) && !FN.test(token.text)) {
+    if (
+      !Object.hasOwn(BUILTINS, token.text) &&
+      !REDUCTION_SET.has(token.text) &&
+      !EXTRA_FNS.has(token.text) &&
+      !FN.test(token.text) &&
+      !(GEO_FN.test(token.text) && isGeoOp(token.text.slice(4)))
+    ) {
       const hint = unknownFnHint(token.text);
       fail("E-NAME", `Formula ${JSON.stringify(shown(strings))} calls unknown function ${token.text} at character ${at + 1} (spec §5.4).`, {
         suggestion: `${hint ? `${hint} ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
@@ -1490,6 +1502,10 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         const { pos } = splitArgs(node.args, `${node.name}()`);
         const args = pos.map(build);
         if (node.name.startsWith("fn.")) return serverCall(node.name.slice(3), args.map((arg) => (arg instanceof Ex ? arg : valueOf(arg))), false);
+        if (node.name.startsWith("geo.")) {
+          const opName = node.name.slice(4);
+          return (geo as Record<string, (...a: unknown[]) => Ex>)[opName]!(...args.map((arg) => (arg instanceof Ex ? arg : valueOf(arg))));
+        }
         if (node.name === "now") {
           if (args.length !== 0) return fail("E-TYPE", `now() takes no arguments, got ${args.length}.`);
           return NOW;

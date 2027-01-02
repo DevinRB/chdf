@@ -26,6 +26,7 @@ import type {
 import { ident } from "./classify.ts";
 import { fail } from "./errors.ts";
 import {
+  Ex,
   ascSpec,
   count as countImpl,
   geo as geoImpl,
@@ -37,7 +38,7 @@ import {
 } from "./expr.ts";
 import { Fr } from "./frame.ts";
 import { parseTypeSpec } from "./load.ts";
-import { t as tImpl } from "./types.ts";
+import { ANY, t as tImpl } from "./types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as (value: unknown, spec: unknown) => any;
@@ -46,6 +47,7 @@ const law = lawImpl as unknown as typeof import("../spec/contracts.ts").law;
 const when = whenImpl as unknown as (cond: unknown, thenVal: unknown, elseVal: unknown) => any;
 const count = countImpl as unknown as () => unknown;
 const rowNumber = (opts?: unknown): unknown => ranking("rowNumber", opts);
+const rank = (opts?: unknown): unknown => ranking("rank", opts);
 const asc = ascSpec as unknown as (col: string) => unknown;
 
 type AnyExpr = any;
@@ -54,11 +56,16 @@ type DualFrame = AnyFrame | LocalFrame<any>;
 
 // ---- Shared Constants & Helpers ---------------------------------------------
 
-/** Average H3 hexagon edge length in meters by resolution `0..12`. */
+/** Average H3 hexagon edge length in meters by resolution `0..15`. */
 const H3_AVG_EDGE_M: readonly number[] = Object.freeze([
   1_107_712.591, 418_676.005, 158_244.655, 59_810.857, 22_606.379,
   8_544.408, 3_229.482, 1_220.629, 461.354, 174.375, 65.907, 24.910, 9.415,
+  3.559, 1.345, 0.509,
 ]);
+
+/** Conservative minimum-reach ratio vs average H3 edge near icosahedron pentagons (empirically `< 0.805`). */
+const H3_PENTAGON_MIN_FACTOR = 0.75;
+const MAX_AUTO_KRING = 20;
 
 const MAX_MERCATOR_LAT = 85.05112877980659;
 const DEG2RAD = Math.PI / 180;
@@ -71,6 +78,12 @@ const isLocalFrameLike = (f: unknown): boolean =>
 const isExprLike = (v: unknown): boolean =>
   v !== null && typeof v === "object" && ("expr" in v || "node" in v || typeof (v as { eq?: unknown }).eq === "function");
 
+const rowCol = (r: Record<string, AnyExpr>, name: string): AnyExpr =>
+  r[name] ?? new Ex(Object.freeze({ kind: "col", name }), "row", ANY);
+
+const sideCol = (r: Record<string, AnyExpr>, name: string, side: "left" | "right"): AnyExpr =>
+  r[name] ?? new Ex(Object.freeze({ kind: "col", name, side }), "row", ANY);
+
 function asNumExpr(v: number | AnyExpr, label: string): AnyExpr {
   if (typeof v === "number") {
     if (!Number.isFinite(v)) fail("E-TYPE", `${label} must be a finite number, got ${String(v)}.`);
@@ -81,15 +94,29 @@ function asNumExpr(v: number | AnyExpr, label: string): AnyExpr {
 }
 
 function chooseH3Res(maxDistanceM: number): number {
-  for (let res = 10; res >= 0; res--) {
-    if (H3_AVG_EDGE_M[res]! * 1.2 >= maxDistanceM) return res;
+  for (let res = H3_AVG_EDGE_M.length - 1; res >= 0; res--) {
+    if (H3_AVG_EDGE_M[res]! * H3_PENTAGON_MIN_FACTOR >= maxDistanceM) return res;
   }
   return 0;
 }
 
 function chooseKRing(maxDistanceM: number, h3Res: number): number {
-  const edge = H3_AVG_EDGE_M[Math.max(0, Math.min(12, Math.trunc(h3Res)))]!;
-  return Math.max(1, Math.min(20, Math.ceil(maxDistanceM / (edge * 1.2))));
+  if (!Number.isInteger(h3Res) || h3Res < 0 || h3Res >= H3_AVG_EDGE_M.length) {
+    fail("E-VALUE", `spatialJoin() h3Res must be an integer in [0, 15], got ${String(h3Res)}.`);
+  }
+  const safeEdge = H3_AVG_EDGE_M[h3Res]! * H3_PENTAGON_MIN_FACTOR;
+  const required = Math.max(1, Math.ceil(maxDistanceM / safeEdge));
+  if (required > MAX_AUTO_KRING) {
+    const suggestedRes = chooseH3Res(maxDistanceM);
+    fail(
+      "E-VALUE",
+      `spatialJoin() at h3Res=${h3Res} with maxDistanceM=${maxDistanceM} requires kRing=${required} (exceeds automatic safety limit ${MAX_AUTO_KRING}).`,
+      {
+        suggestion: `Use a coarser h3Res (e.g. h3Res: ${suggestedRes}), pass an explicit kRing: ${required}, or use strategy: "grid".`,
+      },
+    );
+  }
+  return required;
 }
 
 function hasCol(frame: DynFrame, col: string): boolean {
@@ -104,33 +131,42 @@ function hasCol(frame: DynFrame, col: string): boolean {
   return false;
 }
 
-function makeTempCol(frame: DynFrame, base: string): string {
+function makeTempCol(base: string, ...sources: readonly (DynFrame | string | undefined)[]): string {
+  const reserved = new Set<string>();
+  const frames: DynFrame[] = [];
+  for (const s of sources) {
+    if (typeof s === "string") reserved.add(s);
+    else if (s) frames.push(s);
+  }
   let name = base;
   let i = 0;
-  while (hasCol(frame, name)) {
+  while (reserved.has(name) || frames.some((f) => hasCol(f, name))) {
     name = `${base}_${++i}`;
   }
   return name;
 }
 
-function suffixCol(name: string, suffix: string, left: DynFrame): string {
-  return hasCol(left, name) ? `${name}${suffix}` : name;
+function suffixCol(name: string, suffix: string, left: DynFrame, knownLeftCols?: readonly string[]): string {
+  return hasCol(left, name) || Boolean(knownLeftCols?.includes(name)) ? `${name}${suffix}` : name;
 }
 
 // ---- 1. Hygiene & H3 Index Helpers ------------------------------------------
 
 /**
  * Boolean row guard ensuring `(lon, lat)` are both finite and within WGS 84 bounds
- * (`lon ∈ [-180, 180]`, `lat ∈ [-90, 90]`).
+ * (`lon ∈ [-180, 180]`, `lat ∈ [-90, 90]`). Always returns non-nullable `Bool` (`NULL` → `false`).
  */
 export function guardCoords(lon: AnyExpr, lat: AnyExpr): Expr<TBool, false> {
-  return lon
+  const lonF = lon.cast(t.Float64);
+  const latF = lat.cast(t.Float64);
+  return lonF
     .isFinite()
-    .and(lat.isFinite())
-    .and(lon.ge(-180))
-    .and(lon.le(180))
-    .and(lat.ge(-90))
-    .and(lat.le(90)) as unknown as Expr<TBool, false>;
+    .and(latF.isFinite())
+    .and(lonF.ge(-180))
+    .and(lonF.le(180))
+    .and(latF.ge(-90))
+    .and(latF.le(90))
+    .fillNull(false) as unknown as Expr<TBool, false>;
 }
 
 /** Boolean row guard checking `geo.h3IsValid(cell)`. */
@@ -149,17 +185,32 @@ export function safeToH3(lon: AnyExpr, lat: AnyExpr, res: number | AnyExpr): Exp
   return when(valid, h3Expr, lit(null, t.Nullable(t.H3Index))) as unknown as Expr<TH3Index, true>;
 }
 
-/** Cast a `UInt64`, `bigint`, `number`, or hex `String` expression/literal into branded `Expr<TH3Index>`. */
+/** Cast a `UInt64`, `bigint`, safe integer `number`, or hex `String` expression/literal into branded `Expr<TH3Index>`. */
 export function h3Index(cell: string | bigint | number | AnyExpr): Expr<TH3Index, false> {
   if (typeof cell === "string") {
     return geo.stringToH3(lit(cell, t.String) as never) as unknown as Expr<TH3Index, false>;
   }
-  if (typeof cell === "bigint" || typeof cell === "number") {
+  if (typeof cell === "bigint") {
+    if (cell < 0n || cell > 0xffff_ffff_ffff_ffffn) {
+      fail("E-VALUE", `h3Index() bigint ${cell.toString()} is outside UInt64 range.`);
+    }
+    return lit(cell, t.H3Index) as unknown as Expr<TH3Index, false>;
+  }
+  if (typeof cell === "number") {
+    if (!Number.isSafeInteger(cell) || cell < 0) {
+      fail(
+        "E-VALUE",
+        `h3Index() numeric literal ${String(cell)} must be a non-negative safe integer; pass a bigint or hex string for 64-bit H3 indices (L5).`,
+      );
+    }
     return lit(BigInt(cell), t.H3Index) as unknown as Expr<TH3Index, false>;
   }
-  const rt = (cell as { readonly expr?: { readonly rt?: { readonly kind?: string } } }).expr?.rt;
+  const rt = (cell as { readonly rt?: { readonly kind?: string } })?.rt;
   if (rt?.kind === "string") {
     return geo.stringToH3(cell as never) as unknown as Expr<TH3Index, false>;
+  }
+  if (rt?.kind === "h3") {
+    return cell as unknown as Expr<TH3Index, false>;
   }
   return cell.cast(t.H3Index) as unknown as Expr<TH3Index, false>;
 }
@@ -229,16 +280,19 @@ export function spatialJoin<L extends DualFrame, R extends DualFrame>(
       );
     }
     const h3Res = options.h3Res ?? 7;
-    const cellKey = makeTempCol(lf, "__chdf_geo_h3");
-    const cellsArr = makeTempCol(rf, "__chdf_geo_cells");
+    if (!Number.isInteger(h3Res) || h3Res < 0 || h3Res >= H3_AVG_EDGE_M.length) {
+      fail("E-VALUE", `spatialJoin(pointInPolygon) h3Res must be an integer in [0, 15], got ${String(options.h3Res)}.`);
+    }
+    const cellKey = makeTempCol("__chdf_geo_h3", lf, rf, options.leftPoint, options.leftLon, options.leftLat, options.rightPolygon);
+    const cellsArr = makeTempCol("__chdf_geo_cells", lf, rf, cellKey, options.leftPoint, options.leftLon, options.leftLat, options.rightPolygon);
     const leftPrep = lf.assign((r: Record<string, AnyExpr>) => {
-      const lonExpr = hasPt ? geo.lon(r[options.leftPoint!] as never) : r[options.leftLon!]!;
-      const latExpr = hasPt ? geo.lat(r[options.leftPoint!] as never) : r[options.leftLat!]!;
+      const lonExpr = hasPt ? geo.lon(rowCol(r, options.leftPoint!) as never) : rowCol(r, options.leftLon!);
+      const latExpr = hasPt ? geo.lat(rowCol(r, options.leftPoint!) as never) : rowCol(r, options.leftLat!);
       return { [cellKey]: geo.toH3(lonExpr as never, latExpr as never, lit(h3Res, t.UInt8) as never) };
     });
     const rightPrep = rf
       .assign((r: Record<string, AnyExpr>) => ({
-        [cellsArr]: geo.h3PolygonToCells(r[options.rightPolygon] as never, lit(h3Res, t.UInt8) as never, "overlap"),
+        [cellsArr]: geo.h3PolygonToCells(rowCol(r, options.rightPolygon) as never, lit(h3Res, t.UInt8) as never, "overlap"),
       }))
       .explode(cellsArr, { as: cellKey })
       .drop(cellsArr);
@@ -252,8 +306,10 @@ export function spatialJoin<L extends DualFrame, R extends DualFrame>(
         suffix,
         expect: "m:m",
         where: (l: Record<string, AnyExpr>, r: Record<string, AnyExpr>) => {
-          const ptExpr = lPtName ? l[lPtName]! : geo.point(l[lLonName!] as never, l[lLatName!] as never);
-          return geo.pointInPolygon(ptExpr as never, r[options.rightPolygon] as never);
+          const ptExpr = lPtName
+            ? sideCol(l, lPtName, "left")
+            : geo.point(sideCol(l, lLonName!, "left") as never, sideCol(l, lLatName!, "left") as never);
+          return geo.pointInPolygon(ptExpr as never, sideCol(r, options.rightPolygon, "right") as never);
         },
       })
       .drop(cellKey);
@@ -267,27 +323,42 @@ export function spatialJoin<L extends DualFrame, R extends DualFrame>(
   }
   const distanceCol = options.distanceCol ?? "distance_m";
   const strategy = options.strategy ?? (isLocal ? "grid" : "h3");
-  const rLonName = suffixCol(rightLon, suffix, lf);
-  const rLatName = suffixCol(rightLat, suffix, lf);
+  const knownLeft = [leftLon, leftLat];
+  const rLonName = suffixCol(rightLon, suffix, lf, knownLeft);
+  const rLatName = suffixCol(rightLat, suffix, lf, knownLeft);
 
   if (strategy === "h3" && !isLocal) {
     const h3Res = options.h3Res ?? chooseH3Res(maxDistanceM);
-    const kRing = options.kRing ?? chooseKRing(maxDistanceM, h3Res);
-    const cellKey = makeTempCol(lf, "__chdf_geo_h3");
-    const ringArr = makeTempCol(rf, "__chdf_geo_ring");
+    let kRing: number;
+    if (options.kRing !== undefined) {
+      if (!Number.isInteger(options.kRing) || options.kRing < 0) {
+        fail("E-VALUE", `spatialJoin() kRing must be a non-negative integer, got ${String(options.kRing)}.`);
+      }
+      if (!Number.isInteger(h3Res) || h3Res < 0 || h3Res >= H3_AVG_EDGE_M.length) {
+        fail("E-VALUE", `spatialJoin() h3Res must be an integer in [0, 15], got ${String(h3Res)}.`);
+      }
+      kRing = options.kRing;
+    } else {
+      kRing = chooseKRing(maxDistanceM, h3Res);
+    }
+    const cellKey = makeTempCol("__chdf_geo_h3", lf, rf, leftLon, leftLat, rightLon, rightLat, distanceCol);
+    const ringArr = makeTempCol("__chdf_geo_ring", lf, rf, cellKey, leftLon, leftLat, rightLon, rightLat, distanceCol);
     const leftPrep = lf.assign((r: Record<string, AnyExpr>) => ({
-      [cellKey]: geo.toH3(r[leftLon] as never, r[leftLat] as never, lit(h3Res, t.UInt8) as never),
+      [cellKey]: geo.toH3(rowCol(r, leftLon) as never, rowCol(r, leftLat) as never, lit(h3Res, t.UInt8) as never),
     }));
     const rightPrep = rf
       .assign((r: Record<string, AnyExpr>) => ({
-        [ringArr]: geo.h3KRing(geo.toH3(r[rightLon] as never, r[rightLat] as never, lit(h3Res, t.UInt8) as never), lit(kRing, t.UInt16) as never),
+        [ringArr]: geo.h3KRing(
+          geo.toH3(rowCol(r, rightLon) as never, rowCol(r, rightLat) as never, lit(h3Res, t.UInt8) as never),
+          lit(kRing, t.UInt16) as never,
+        ),
       }))
       .explode(ringArr, { as: cellKey })
       .drop(ringArr);
     const lLonRef = leftLon;
     const lLatRef = leftLat;
-    const rLonRef = suffixCol(rightLon, suffix, leftPrep);
-    const rLatRef = suffixCol(rightLat, suffix, leftPrep);
+    const rLonRef = suffixCol(rightLon, suffix, leftPrep, knownLeft);
+    const rLatRef = suffixCol(rightLat, suffix, leftPrep, knownLeft);
     const joined = leftPrep
       .join(rightPrep, {
         on: [cellKey],
@@ -295,10 +366,22 @@ export function spatialJoin<L extends DualFrame, R extends DualFrame>(
         suffix,
         expect: "m:m",
         where: (l: Record<string, AnyExpr>, r: Record<string, AnyExpr>) =>
-          geo.haversineM(l[lLonRef] as never, l[lLatRef] as never, r[rightLon] as never, r[rightLat] as never).le(maxDistanceM),
+          geo
+            .haversineM(
+              sideCol(l, lLonRef, "left") as never,
+              sideCol(l, lLatRef, "left") as never,
+              sideCol(r, rightLon, "right") as never,
+              sideCol(r, rightLat, "right") as never,
+            )
+            .le(maxDistanceM),
       })
       .assign((r: Record<string, AnyExpr>) => ({
-        [distanceCol]: geo.haversineM(r[lLonRef] as never, r[lLatRef] as never, r[rLonRef] as never, r[rLatRef] as never),
+        [distanceCol]: geo.haversineM(
+          rowCol(r, lLonRef) as never,
+          rowCol(r, lLatRef) as never,
+          rowCol(r, rLonRef) as never,
+          rowCol(r, rLatRef) as never,
+        ),
       }))
       .drop(cellKey);
     return joined as never;
@@ -307,15 +390,15 @@ export function spatialJoin<L extends DualFrame, R extends DualFrame>(
   // Portable latitude-band degree grid prefilter (works identically on LocalFrame & ClickHouse).
   // Expanding 3 latitude bands `[b-1, b, b+1]` handles poles and antimeridian with zero false negatives.
   const cellLatDeg = Math.max(1e-6, maxDistanceM / EARTH_METERS_PER_DEG_LAT);
-  const bucketKey = makeTempCol(lf, "__chdf_geo_latb");
-  const bandsKey = makeTempCol(rf, "__chdf_geo_latbands");
+  const bucketKey = makeTempCol("__chdf_geo_latb", lf, rf, leftLon, leftLat, rightLon, rightLat, distanceCol);
+  const bandsKey = makeTempCol("__chdf_geo_latbands", lf, rf, bucketKey, leftLon, leftLat, rightLon, rightLat, distanceCol);
   const offsets = lit([-1n, 0n, 1n], t.Array(t.Int64)) as unknown as DynFrame;
   const leftPrep = lf.assign((r: Record<string, AnyExpr>) => ({
-    [bucketKey]: r[leftLat]!.cast(t.Float64).div(cellLatDeg).floor().cast(t.Int64),
+    [bucketKey]: rowCol(r, leftLat).cast(t.Float64).div(cellLatDeg).floor().cast(t.Int64),
   }));
   const rightPrep = rf
     .assign((r: Record<string, AnyExpr>) => {
-      const b = r[rightLat]!.cast(t.Float64).div(cellLatDeg).floor().cast(t.Int64);
+      const b = rowCol(r, rightLat).cast(t.Float64).div(cellLatDeg).floor().cast(t.Int64);
       return { [bandsKey]: offsets.arr.map((d: AnyExpr) => b.add(d)) };
     })
     .explode(bandsKey, { as: bucketKey })
@@ -327,10 +410,22 @@ export function spatialJoin<L extends DualFrame, R extends DualFrame>(
       suffix,
       expect: "m:m",
       where: (l: Record<string, AnyExpr>, r: Record<string, AnyExpr>) =>
-        geo.haversineM(l[leftLon] as never, l[leftLat] as never, r[rightLon] as never, r[rightLat] as never).le(maxDistanceM),
+        geo
+          .haversineM(
+            sideCol(l, leftLon, "left") as never,
+            sideCol(l, leftLat, "left") as never,
+            sideCol(r, rightLon, "right") as never,
+            sideCol(r, rightLat, "right") as never,
+          )
+          .le(maxDistanceM),
     })
     .assign((r: Record<string, AnyExpr>) => ({
-      [distanceCol]: geo.haversineM(r[leftLon] as never, r[leftLat] as never, r[rLonName] as never, r[rLatName] as never),
+      [distanceCol]: geo.haversineM(
+        rowCol(r, leftLon) as never,
+        rowCol(r, leftLat) as never,
+        rowCol(r, rLonName) as never,
+        rowCol(r, rLatName) as never,
+      ),
     }))
     .drop(bucketKey);
   return joined as never;
@@ -365,28 +460,35 @@ export function nearestNeighbors<L extends DualFrame, R extends DualFrame>(
   const rankCol = options.rankCol ?? "nn_rank";
   const suffix = options.suffix ?? "_r";
   let tieBreak = options.tieBreak;
+  let provenUniquePair = false;
   if (!tieBreak) {
     try {
       const rRoles = (right as unknown as DynFrame).roles?.()?.roles;
       const eKeys = rRoles?.uniqueKeys === true && Array.isArray(rRoles.entityKeys) ? rRoles.entityKeys : undefined;
       if (eKeys && eKeys.length > 0) {
-        tieBreak = eKeys.map((k: string) => suffixCol(k, suffix, left as unknown as DynFrame));
+        tieBreak = eKeys.map((ek: string) => suffixCol(ek, suffix, left as unknown as DynFrame));
+        const lRoles = (left as unknown as DynFrame).roles?.()?.roles;
+        const lKeys = lRoles?.uniqueKeys === true && Array.isArray(lRoles.entityKeys) ? lRoles.entityKeys : undefined;
+        if (lKeys && lKeys.length > 0 && lKeys.every((lk: string) => byCols.includes(lk))) {
+          provenUniquePair = true;
+        }
       }
     } catch {
-      // Untyped or role-less right frame.
+      // Untyped or role-less frame.
     }
   }
   const orderBy = [asc(distanceCol), ...(tieBreak ?? []).map((c) => asc(c))];
   let joined = spatialJoin(left, right, { ...options, distanceCol, suffix }) as unknown as DynFrame;
-  if (tieBreak && tieBreak.length > 0 && typeof joined.expect === "function") {
-    const uniqCols = [...new Set([...byCols, ...tieBreak])];
+  const useRowNumber = provenUniquePair && Boolean(tieBreak && tieBreak.length > 0 && typeof joined.expect === "function");
+  if (useRowNumber) {
+    const uniqCols = [...new Set([...byCols, ...tieBreak!])];
     joined = joined.expect(law.unique(...(uniqCols as [string, ...string[]])), { check: true });
   }
   return joined
     .assign(() => ({
-      [rankCol]: rowNumber({ by: byCols, orderBy }),
+      [rankCol]: (useRowNumber ? rowNumber : rank)({ by: byCols, orderBy }),
     }))
-    .filter((r: Record<string, AnyExpr>) => r[rankCol]!.le(k)) as never;
+    .filter((r: Record<string, AnyExpr>) => rowCol(r, rankCol).le(k)) as never;
 }
 
 // ---- 3. Fanout-Safe Areal Interpolation / Crosswalk -------------------------
@@ -423,7 +525,9 @@ export function geoCrosswalk<S extends DualFrame, C extends DualFrame>(
   const ratioCols = options.ratioCols ?? [];
   const how = options.how ?? "inner";
   const suffix = options.suffix ?? "_xw";
-  const wCol = suffixCol(options.weightCol, suffix, sf);
+  const wCol = options.weightCol === options.sourceKey
+    ? options.weightCol
+    : suffixCol(options.weightCol, suffix, sf, [options.sourceKey, ...additiveCols, ...ratioCols]);
 
   const joined = sf.join(cf, {
     on: [options.sourceKey],
@@ -432,17 +536,20 @@ export function geoCrosswalk<S extends DualFrame, C extends DualFrame>(
     expect: "m:m",
   });
 
-  const groupKeys = targetKeys.map((k) => suffixCol(k, suffix, sf));
+  const groupKeys = targetKeys.map((k) =>
+    k === options.sourceKey ? k : suffixCol(k, suffix, sf, [options.sourceKey, ...additiveCols, ...ratioCols]),
+  );
   const out = joined.groupBy(...groupKeys).agg((r: Record<string, AnyExpr>) => {
+    const wExpr = rowCol(r, wCol);
     const outObj: Record<string, unknown> = {
-      crosswalk_weight_sum: r[wCol]!.sum(),
-      crosswalk_source_count: count(),
+      crosswalk_weight_sum: wExpr.sum(),
+      crosswalk_source_count: wExpr.count(),
     };
     for (const col of additiveCols) {
-      outObj[col] = r[col]!.mul(r[wCol]!).sum();
+      outObj[col] = rowCol(r, col).mul(wExpr).sum();
     }
     for (const col of ratioCols) {
-      outObj[col] = r[col]!.wavg(r[wCol]!);
+      outObj[col] = rowCol(r, col).wavg(wExpr);
     }
     return outObj;
   });
@@ -530,14 +637,17 @@ export function spatialAccessibility<O extends DualFrame, D extends DualFrame>(
   const outputCol = options.outputCol ?? "accessibility";
   const decay = options.decay ?? { kind: "exponential", scale: options.maxDistanceM / 3 };
   const suffix = options.suffix ?? "_dst";
-  const massName = options.massCol ? suffixCol(options.massCol, suffix, origins as unknown as DynFrame) : undefined;
+  const massName = options.massCol
+    ? suffixCol(options.massCol, suffix, origins as unknown as DynFrame, [...originKeys, options.leftLon, options.leftLat])
+    : undefined;
   const joined = spatialJoin(origins, destinations, { ...options, distanceCol, suffix }) as unknown as DynFrame;
   const out = joined.groupBy(...originKeys).agg((r: Record<string, AnyExpr>) => {
-    const w = distanceDecay(r[distanceCol]!, decay);
-    const term = massName ? w.mul(r[massName]!.cast(t.Float64)) : w;
+    const distExpr = rowCol(r, distanceCol);
+    const w = distanceDecay(distExpr, decay);
+    const term = massName ? w.mul(rowCol(r, massName).cast(t.Float64)) : w;
     return {
       [outputCol]: term.sum(),
-      reachable_count: count(),
+      reachable_count: distExpr.count(),
     };
   });
   return (
@@ -562,9 +672,9 @@ export function weightedCentroid<F extends DualFrame>(
   const f = frame as unknown as DynFrame;
   const grouped = options.by && options.by.length > 0 ? f.groupBy(...options.by) : f;
   const out = grouped.agg((r: Record<string, AnyExpr>) => ({
-    lon: r[options.lonCol]!.wavg(r[options.weightCol]!),
-    lat: r[options.latCol]!.wavg(r[options.weightCol]!),
-    weight_sum: r[options.weightCol]!.sum(),
+    lon: rowCol(r, options.lonCol).wavg(rowCol(r, options.weightCol)),
+    lat: rowCol(r, options.latCol).wavg(rowCol(r, options.weightCol)),
+    weight_sum: rowCol(r, options.weightCol).sum(),
   }));
   return (
     typeof out.withRoles === "function"
@@ -597,8 +707,8 @@ export interface HotspotsGetisOrdOptions {
 
 /**
  * Compute Getis-Ord `G_i*` spatial hotspot z-scores over H3 `gridDisk` (`h3KRing`) neighborhoods
- * on ClickHouse. Emits `h3Col`, `value`, `neighbor_count`, `neighbor_sum`, `gi_z`, and
- * `hotspot_class` (`"hot_99" | "hot_95" | "cold_99" | "cold_95" | "ns"`).
+ * on ClickHouse. Emits `h3Col`, `value` (or `cell_value` if `h3Col === "value"`), `neighbor_count`,
+ * `neighbor_sum`, `gi_z`, and `hotspot_class` (`"hot_99" | "hot_95" | "cold_99" | "cold_95" | "ns"`).
  */
 export function hotspotsGetisOrd<F extends Frame<any>>(
   frame: F,
@@ -615,22 +725,29 @@ export function hotspotsGetisOrd<F extends Frame<any>>(
     fail("E-CAPABILITY", "hotspotsGetisOrd() uses H3 gridDisk on ClickHouse and is not supported on LocalFrame.");
   }
 
-  // Collapse input to unique (h3Col, cell_val) pairs so duplicate rows cannot inflate W_i or N.
+  const cellValCol = makeTempCol("__chdf_gi_val", f, h3Col, valueCol, zCol);
+  const cellValNbCol = `${cellValCol}_nb`;
+  const neighborKey = makeTempCol("__chdf_gi_nbr", f, h3Col, valueCol, zCol, cellValCol, cellValNbCol);
+  const ringCol = makeTempCol("__chdf_gi_ring", f, h3Col, valueCol, zCol, cellValCol, cellValNbCol, neighborKey);
+  const gN = makeTempCol("__chdf_gi_n", f, h3Col, valueCol, zCol, cellValCol);
+  const gMean = makeTempCol("__chdf_gi_mean", f, h3Col, valueCol, zCol, cellValCol, gN);
+  const gStd = makeTempCol("__chdf_gi_std", f, h3Col, valueCol, zCol, cellValCol, gN, gMean);
+  const outValCol = h3Col === "value" || zCol === "value" ? makeTempCol("cell_value", f, h3Col, zCol) : "value";
+
+  // Collapse input to unique (h3Col, cellValCol) pairs so duplicate rows cannot inflate W_i or N.
   const agg = f.groupBy(h3Col).agg((r: Record<string, AnyExpr>) => ({
-    cell_val: r[valueCol]!.cast(t.Float64).sum(),
+    [cellValCol]: rowCol(r, valueCol).cast(t.Float64).sum(),
   }));
 
   const globalStats = agg.agg((r: Record<string, AnyExpr>) => ({
-    _g_n: count(),
-    _g_mean: r["cell_val"]!.mean(),
-    _g_std: r["cell_val"]!.std({ ddof: 0 }),
+    [gN]: count(),
+    [gMean]: rowCol(r, cellValCol).mean(),
+    [gStd]: rowCol(r, cellValCol).std({ ddof: 0 }),
   }));
 
-  const neighborKey = "__chdf_gi_nbr";
-  const ringCol = "__chdf_gi_ring";
   const expanded = agg
     .assign((r: Record<string, AnyExpr>) => ({
-      [ringCol]: geo.h3KRing(r[h3Col] as never, lit(kRing, t.UInt16) as never),
+      [ringCol]: geo.h3KRing(rowCol(r, h3Col) as never, lit(kRing, t.UInt16) as never),
     }))
     .explode(ringCol, { as: neighborKey })
     .drop(ringCol);
@@ -639,21 +756,21 @@ export function hotspotsGetisOrd<F extends Frame<any>>(
     .join(agg, { on: { [neighborKey]: h3Col }, how: "inner", suffix: "_nb", expect: "m:1" })
     .groupBy(h3Col)
     .agg((r: Record<string, AnyExpr>) => ({
-      neighbor_sum: r["cell_val_nb"]!.sum(),
+      neighbor_sum: rowCol(r, cellValNbCol).sum(),
       neighbor_count: count(),
-      value: r["cell_val"]!.any(),
+      [outValCol]: rowCol(r, cellValCol).any(),
     }));
 
   const withGlobal = nbStats
     .crossJoin(globalStats)
     .assign((r: Record<string, AnyExpr>) => {
-      const n = r["_g_n"]!.cast(t.Float64);
-      const w = r["neighbor_count"]!.cast(t.Float64);
-      const mean = r["_g_mean"]!.cast(t.Float64);
-      const std = r["_g_std"]!.cast(t.Float64);
+      const n = rowCol(r, gN).cast(t.Float64);
+      const w = rowCol(r, "neighbor_count").cast(t.Float64);
+      const mean = rowCol(r, gMean).cast(t.Float64);
+      const std = rowCol(r, gStd).cast(t.Float64);
       const denomVar = n.mul(w).sub(w.mul(w)).div(n.sub(1).nullIf(0));
       const denom = std.mul(denomVar.sqrt()).nullIf(0);
-      const z = r["neighbor_sum"]!.sub(mean.mul(w)).div(denom).fillNull(0);
+      const z = rowCol(r, "neighbor_sum").sub(mean.mul(w)).div(denom).fillNull(0);
       return {
         [zCol]: z,
         hotspot_class: when(
@@ -671,7 +788,7 @@ export function hotspotsGetisOrd<F extends Frame<any>>(
         ),
       };
     })
-    .drop("_g_n", "_g_mean", "_g_std");
+    .drop(gN, gMean, gStd);
 
   return withGlobal as Frame<DynamicSchema>;
 }
@@ -684,8 +801,13 @@ export function lonLatToTile(
   lat: number,
   zoom: number,
 ): { readonly z: number; readonly x: number; readonly y: number } {
-  const z = Math.max(0, Math.min(22, Math.trunc(zoom)));
-  const n = 2 ** z;
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+    fail("E-VALUE", `lonLatToTile() requires finite lon/lat, got (${String(lon)}, ${String(lat)}).`);
+  }
+  if (!Number.isInteger(zoom) || zoom < 0 || zoom > 22) {
+    fail("E-VALUE", `lonLatToTile() zoom must be an integer in [0, 22], got ${String(zoom)}.`);
+  }
+  const n = 2 ** zoom;
   const clampedLat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
   const latRad = clampedLat * DEG2RAD;
   const x = Math.max(0, Math.min(n - 1, Math.floor(((lon + 180) / 360) * n)));
@@ -693,12 +815,12 @@ export function lonLatToTile(
     0,
     Math.min(n - 1, Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n)),
   );
-  return Object.freeze({ z, x, y });
+  return Object.freeze({ z: zoom, x, y });
 }
 
 /**
  * Pure-JS geographic bounding box `[minLon, minLat, maxLon, maxLat]` for a Slippy Map tile `(z, x, y)`
- * matching ClickHouse `MVTBoundingBox(z, x, y, margin)`.
+ * matching ClickHouse `MVTBoundingBox(z, x, y, margin)` in Web Mercator tile units.
  */
 export function slippyTileBbox(
   z: number,
@@ -706,16 +828,25 @@ export function slippyTileBbox(
   y: number,
   margin = 0,
 ): readonly [minLon: number, minLat: number, maxLon: number, maxLat: number] {
+  if (!Number.isInteger(z) || z < 0 || z > 22) {
+    fail("E-VALUE", `slippyTileBbox() zoom must be an integer in [0, 22], got ${String(z)}.`);
+  }
   const n = 2 ** z;
-  const rawMinLon = (x / n) * 360 - 180;
-  const rawMaxLon = ((x + 1) / n) * 360 - 180;
+  if (!Number.isInteger(x) || x < 0 || x >= n) {
+    fail("E-VALUE", `slippyTileBbox() x must be an integer in [0, ${n - 1}] for z=${z}, got ${String(x)}.`);
+  }
+  if (!Number.isInteger(y) || y < 0 || y >= n) {
+    fail("E-VALUE", `slippyTileBbox() y must be an integer in [0, ${n - 1}] for z=${z}, got ${String(y)}.`);
+  }
+  if (typeof margin !== "number" || !Number.isFinite(margin) || margin < 0) {
+    fail("E-VALUE", `slippyTileBbox() margin must be a finite non-negative number, got ${String(margin)}.`);
+  }
   const mercLat = (ty: number): number => Math.atan(Math.sinh(Math.PI * (1 - (2 * ty) / n))) * RAD2DEG;
-  const rawMaxLat = mercLat(y);
-  const rawMinLat = mercLat(y + 1);
-  if (margin === 0) return Object.freeze([rawMinLon, rawMinLat, rawMaxLon, rawMaxLat] as const);
-  const dx = (rawMaxLon - rawMinLon) * margin;
-  const dy = (rawMaxLat - rawMinLat) * margin;
-  return Object.freeze([rawMinLon - dx, rawMinLat - dy, rawMaxLon + dx, rawMaxLat + dy] as const);
+  const minLon = ((x - margin) / n) * 360 - 180;
+  const maxLon = ((x + 1 + margin) / n) * 360 - 180;
+  const maxLat = mercLat(y - margin);
+  const minLat = mercLat(y + 1 + margin);
+  return Object.freeze([minLon, minLat, maxLon, maxLat] as const);
 }
 
 export interface MvtPropertySpec {
@@ -767,24 +898,60 @@ export function mvtTileQuery<F extends Frame<any>>(
   if (isLocalFrameLike(frame)) {
     fail("E-CAPABILITY", "mvtTileQuery() uses ClickHouse MVTEncode/MVTEncodeGeom and is not supported on LocalFrame.");
   }
+  if (!Number.isInteger(extent) || extent <= 0 || extent > 0xffff_ffff) {
+    fail("E-VALUE", `mvtTileQuery() extent must be a positive 32-bit integer, got ${String(extent)}.`);
+  }
+  if (!Number.isInteger(buffer) || buffer < 0 || buffer > 0xffff_ffff) {
+    fail("E-VALUE", `mvtTileQuery() buffer must be a non-negative 32-bit integer, got ${String(buffer)}.`);
+  }
+  if (typeof clip !== "boolean") {
+    fail("E-TYPE", `mvtTileQuery() clip must be a boolean, got ${typeof clip}.`);
+  }
+  // Validate (zoom, x, y, buffer/extent) eagerly via slippyTileBbox.
+  const [minLon, minLat, maxLon, maxLat] = slippyTileBbox(zoom, x, y, buffer / extent);
+
+  const props = options.properties ?? [];
+  const seenPropNames = new Set<string>();
+  const validatedProps: readonly { readonly name: string; readonly col: string; readonly typeText: string }[] = props.map((p) => {
+    if (typeof p.name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(p.name)) {
+      fail("E-NAME", `mvtTileQuery() property name ${JSON.stringify(p.name)} must be a valid ASCII identifier (/^[A-Za-z_][A-Za-z0-9_]*$/).`);
+    }
+    if (seenPropNames.has(p.name)) {
+      fail("E-DUPCOL", `mvtTileQuery() duplicate property name ${JSON.stringify(p.name)}.`);
+    }
+    seenPropNames.add(p.name);
+    const parsedType = parseTypeSpec(p.typeText);
+    if (!parsedType) {
+      fail("E-TYPE", `mvtTileQuery() property ${JSON.stringify(p.name)} has invalid ClickHouse typeText ${JSON.stringify(p.typeText)}.`);
+    }
+    return { name: p.name, col: p.col, typeText: parsedType.text };
+  });
 
   let f = frame as unknown as DynFrame;
   if (options.lonCol && options.latCol && options.filterBbox !== false) {
-    const [minLon, minLat, maxLon, maxLat] = slippyTileBbox(zoom, x, y, buffer / extent);
     const lonC = options.lonCol;
     const latC = options.latCol;
-    f = f.filter((r: Record<string, AnyExpr>) =>
-      r[lonC]!.ge(minLon).and(r[lonC]!.le(maxLon)).and(r[latC]!.ge(minLat)).and(r[latC]!.le(maxLat)),
-    );
+    f = f.filter((r: Record<string, AnyExpr>) => {
+      const lonE = rowCol(r, lonC);
+      const latE = rowCol(r, latC);
+      const latPred = latE.ge(minLat).and(latE.le(maxLat));
+      if (maxLon - minLon >= 360) return latPred;
+      if (minLon < -180) {
+        return lonE.ge(minLon + 360).or(lonE.le(maxLon)).and(latPred);
+      }
+      if (maxLon > 180) {
+        return lonE.ge(minLon).or(lonE.le(maxLon - 360)).and(latPred);
+      }
+      return lonE.ge(minLon).and(lonE.le(maxLon)).and(latPred);
+    });
   }
 
   const mvtParams = Object.freeze([lit(layerName, t.String), lit(extent, t.UInt32)]);
-  const props = options.properties ?? [];
 
   const q = f.agg((r: Record<string, AnyExpr>) => {
     const geomExpr = options.geomCol
-      ? r[options.geomCol]!
-      : geo.point(r[options.lonCol!] as never, r[options.latCol!] as never);
+      ? rowCol(r, options.geomCol)
+      : geo.point(rowCol(r, options.lonCol!) as never, rowCol(r, options.latCol!) as never);
     const enc = geo.mvtEncodeGeom(
       geomExpr as never,
       lit(zoom, t.UInt8) as never,
@@ -794,17 +961,17 @@ export function mvtTileQuery<F extends Frame<any>>(
       lit(buffer, t.UInt32) as never,
       lit(clip, t.Bool) as never,
     );
-    if (props.length === 0) {
-      return { tile: serverCall("MVTEncode", [enc], true, mvtParams) };
+    if (validatedProps.length === 0) {
+      return { tile: serverCall("MVTEncode", [enc], true, mvtParams).as(t.String) };
     }
-    const tupleTypeText = `Tuple(${props.map((p) => `${ident(p.name)} ${p.typeText}`).join(", ")})`;
-    const tupleSpec = parseTypeSpec(tupleTypeText);
+    const tupleTypeText = `Tuple(${validatedProps.map((p) => `${ident(p.name)} ${p.typeText}`).join(", ")})`;
+    const tupleSpec = parseTypeSpec(tupleTypeText)!;
     const tupleExpr = serverCall(
       "tuple",
-      props.map((p) => r[p.col]!),
+      validatedProps.map((p) => rowCol(r, p.col)),
       false,
     ).cast(tupleSpec);
-    return { tile: serverCall("MVTEncode", [enc, tupleExpr], true, mvtParams) };
+    return { tile: serverCall("MVTEncode", [enc, tupleExpr], true, mvtParams).as(t.String) };
   });
 
   return q as Frame<{ readonly tile: ColType<TStr, false> }>;
@@ -834,8 +1001,17 @@ export interface ParsedWkb {
 const EWKB_Z = 0x8000_0000;
 const EWKB_M = 0x4000_0000;
 const EWKB_SRID = 0x2000_0000;
+const EWKB_RESERVED_MASK = 0x1fff_ff00;
+const MAX_GEO_DEPTH = 64;
 
-function readWkbAt(view: DataView, startOffset: number): { readonly parsed: ParsedWkb; readonly nextOffset: number } {
+function readWkbAt(
+  view: DataView,
+  startOffset: number,
+  depth = 0,
+): { readonly parsed: ParsedWkb; readonly nextOffset: number } {
+  if (depth > MAX_GEO_DEPTH) {
+    fail("E-VALUE", `WKB geometry nesting exceeds maximum depth (${MAX_GEO_DEPTH}).`);
+  }
   let off = startOffset;
   const need = (n: number): void => {
     if (off + n > view.byteLength) {
@@ -860,6 +1036,9 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
   let baseType: number;
 
   if (isEwkb) {
+    if ((rawType & EWKB_RESERVED_MASK) !== 0) {
+      fail("E-VALUE", `Invalid EWKB geometry type flags: 0x${rawType.toString(16)}.`);
+    }
     hasZ = (rawType & EWKB_Z) !== 0;
     hasM = (rawType & EWKB_M) !== 0;
     baseType = rawType & 0xff;
@@ -876,6 +1055,8 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
     else if (dimBand === 3) {
       hasZ = true;
       hasM = true;
+    } else if (dimBand > 3) {
+      fail("E-VALUE", `Unsupported ISO WKB dimension band ${dimBand} (raw type ${rawType}).`);
     }
   }
 
@@ -927,7 +1108,7 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
       off += 4;
       const pts: GeoJsonPosition[] = new Array(nPts);
       for (let i = 0; i < nPts; i++) {
-        const sub = readWkbAt(view, off);
+        const sub = readWkbAt(view, off, depth + 1);
         off = sub.nextOffset;
         if (sub.parsed.geometry.type !== "Point") {
           fail("E-VALUE", `Expected Point inside MultiPoint WKB, got ${sub.parsed.geometry.type}.`);
@@ -943,7 +1124,7 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
       off += 4;
       const lines: (readonly GeoJsonPosition[])[] = new Array(nLines);
       for (let i = 0; i < nLines; i++) {
-        const sub = readWkbAt(view, off);
+        const sub = readWkbAt(view, off, depth + 1);
         off = sub.nextOffset;
         if (sub.parsed.geometry.type !== "LineString") {
           fail("E-VALUE", `Expected LineString inside MultiLineString WKB, got ${sub.parsed.geometry.type}.`);
@@ -959,7 +1140,7 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
       off += 4;
       const polys: (readonly (readonly GeoJsonPosition[])[])[] = new Array(nPolys);
       for (let i = 0; i < nPolys; i++) {
-        const sub = readWkbAt(view, off);
+        const sub = readWkbAt(view, off, depth + 1);
         off = sub.nextOffset;
         if (sub.parsed.geometry.type !== "Polygon") {
           fail("E-VALUE", `Expected Polygon inside MultiPolygon WKB, got ${sub.parsed.geometry.type}.`);
@@ -975,7 +1156,7 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
       off += 4;
       const geoms: GeoJsonGeometry[] = new Array(nGeoms);
       for (let i = 0; i < nGeoms; i++) {
-        const sub = readWkbAt(view, off);
+        const sub = readWkbAt(view, off, depth + 1);
         off = sub.nextOffset;
         geoms[i] = sub.parsed.geometry;
       }
@@ -1005,7 +1186,7 @@ function readWkbAt(view: DataView, startOffset: number): { readonly parsed: Pars
  */
 export function parseWkb(bytes: Uint8Array): ParsedWkb {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return readWkbAt(view, 0).parsed;
+  return readWkbAt(view, 0, 0).parsed;
 }
 
 class WkbWriter {
@@ -1059,7 +1240,17 @@ function detectHasZ(g: GeoJsonGeometry): boolean {
   }
 }
 
-function writeWkbGeom(w: WkbWriter, g: GeoJsonGeometry, hasZ: boolean, srid: number | undefined): void {
+function writeWkbGeom(
+  w: WkbWriter,
+  g: GeoJsonGeometry,
+  hasZ: boolean,
+  srid: number | undefined,
+  ewkb: boolean,
+  depth = 0,
+): void {
+  if (depth > MAX_GEO_DEPTH) {
+    fail("E-VALUE", `WKB geometry nesting exceeds maximum depth (${MAX_GEO_DEPTH}).`);
+  }
   const baseCode =
     g.type === "Point" ? 1
       : g.type === "LineString" ? 2
@@ -1069,17 +1260,18 @@ function writeWkbGeom(w: WkbWriter, g: GeoJsonGeometry, hasZ: boolean, srid: num
               : g.type === "MultiPolygon" ? 6
                 : 7;
   w.u8(w.le ? 1 : 0);
-  if (srid !== undefined) {
-    w.u32(baseCode | EWKB_SRID | (hasZ ? EWKB_Z : 0));
-    w.u32(srid);
+  if (ewkb) {
+    w.u32((baseCode | (srid !== undefined ? EWKB_SRID : 0) | (hasZ ? EWKB_Z : 0)) >>> 0);
+    if (srid !== undefined) w.u32(srid);
   } else {
     w.u32(baseCode + (hasZ ? 1000 : 0));
   }
 
   const writePos = (p: GeoJsonPosition): void => {
-    w.f64(p[0]);
-    w.f64(p[1]);
-    if (hasZ) w.f64(p[2] ?? 0);
+    const empty = (p as readonly number[]).length === 0;
+    w.f64(empty ? Number.NaN : p[0]);
+    w.f64(empty ? Number.NaN : p[1]);
+    if (hasZ) w.f64(empty ? Number.NaN : (p[2] ?? 0));
   };
   const writeSeq = (pts: readonly GeoJsonPosition[]): void => {
     w.u32(pts.length);
@@ -1099,19 +1291,19 @@ function writeWkbGeom(w: WkbWriter, g: GeoJsonGeometry, hasZ: boolean, srid: num
       break;
     case "MultiPoint":
       w.u32(g.coordinates.length);
-      for (const pt of g.coordinates) writeWkbGeom(w, { type: "Point", coordinates: pt }, hasZ, undefined);
+      for (const pt of g.coordinates) writeWkbGeom(w, { type: "Point", coordinates: pt }, hasZ, undefined, ewkb, depth + 1);
       break;
     case "MultiLineString":
       w.u32(g.coordinates.length);
-      for (const line of g.coordinates) writeWkbGeom(w, { type: "LineString", coordinates: line }, hasZ, undefined);
+      for (const line of g.coordinates) writeWkbGeom(w, { type: "LineString", coordinates: line }, hasZ, undefined, ewkb, depth + 1);
       break;
     case "MultiPolygon":
       w.u32(g.coordinates.length);
-      for (const poly of g.coordinates) writeWkbGeom(w, { type: "Polygon", coordinates: poly }, hasZ, undefined);
+      for (const poly of g.coordinates) writeWkbGeom(w, { type: "Polygon", coordinates: poly }, hasZ, undefined, ewkb, depth + 1);
       break;
     case "GeometryCollection":
       w.u32(g.geometries.length);
-      for (const sub of g.geometries) writeWkbGeom(w, sub, hasZ, undefined);
+      for (const sub of g.geometries) writeWkbGeom(w, sub, detectHasZ(sub), undefined, ewkb, depth + 1);
       break;
   }
 }
@@ -1124,8 +1316,14 @@ export function toWkb(
   geometry: GeoJsonGeometry,
   options: { readonly srid?: number; readonly littleEndian?: boolean } = {},
 ): Uint8Array {
+  if (options.srid !== undefined) {
+    if (!Number.isInteger(options.srid) || options.srid < 0 || options.srid > 0xffff_ffff) {
+      fail("E-VALUE", `toWkb() srid must be an unsigned 32-bit integer, got ${String(options.srid)}.`);
+    }
+  }
   const writer = new WkbWriter(options.littleEndian ?? true);
-  writeWkbGeom(writer, geometry, detectHasZ(geometry), options.srid);
+  const ewkb = options.srid !== undefined;
+  writeWkbGeom(writer, geometry, detectHasZ(geometry), options.srid, ewkb, 0);
   return writer.finish();
 }
 
@@ -1135,8 +1333,12 @@ export function toWkt(geom: GeoJsonGeometry): string {
   const fmtSeq = (pts: readonly GeoJsonPosition[]): string => `(${pts.map(fmtPos).join(", ")})`;
   const fmtRings = (rings: readonly (readonly GeoJsonPosition[])[]): string => `(${rings.map(fmtSeq).join(", ")})`;
   switch (geom.type) {
-    case "Point":
-      return `POINT(${fmtPos(geom.coordinates)})`;
+    case "Point": {
+      const c = geom.coordinates as readonly number[];
+      return c.length === 0 || (Number.isNaN(c[0]!) && Number.isNaN(c[1]!))
+        ? "POINT EMPTY"
+        : `POINT(${fmtPos(geom.coordinates)})`;
+    }
     case "MultiPoint":
       return geom.coordinates.length === 0 ? "MULTIPOINT EMPTY" : `MULTIPOINT${fmtSeq(geom.coordinates)}`;
     case "LineString":
@@ -1192,38 +1394,55 @@ export function parseWkt(input: string): GeoJsonGeometry {
     }
     return false;
   };
-  const readPos = (): GeoJsonPosition => {
+  const hasNumAhead = (): boolean => {
+    skipWs();
+    return pos < stripped.length && /[-+.\d]/.test(stripped[pos]!);
+  };
+  const readPos = (dim: "" | "Z" | "M" | "ZM"): GeoJsonPosition => {
     const x = readNum();
     const y = readNum();
-    skipWs();
-    if (pos < stripped.length && /[-+.\d]/.test(stripped[pos]!)) {
+    if (dim === "ZM") {
+      const z = readNum();
+      readNum(); // drop M measure (matching parseWkb)
+      return Object.freeze([x, y, z] as const);
+    }
+    if (dim === "M") {
+      readNum(); // drop M measure (matching parseWkb)
+      return Object.freeze([x, y] as const);
+    }
+    if (dim === "Z") {
       const z = readNum();
       return Object.freeze([x, y, z] as const);
     }
+    if (hasNumAhead()) {
+      const third = readNum();
+      if (hasNumAhead()) readNum(); // 4D unlabeled x y z m -> keep z, drop m
+      return Object.freeze([x, y, third] as const);
+    }
     return Object.freeze([x, y] as const);
   };
-  const readSeq = (): readonly GeoJsonPosition[] => {
+  const readSeq = (dim: "" | "Z" | "M" | "ZM"): readonly GeoJsonPosition[] => {
     expectChar("(");
     const pts: GeoJsonPosition[] = [];
     for (;;) {
       skipWs();
       if (stripped[pos] === "(") {
         pos++;
-        pts.push(readPos());
+        pts.push(readPos(dim));
         expectChar(")");
       } else {
-        pts.push(readPos());
+        pts.push(readPos(dim));
       }
       if (!tryChar(",")) break;
     }
     expectChar(")");
     return Object.freeze(pts);
   };
-  const readRingList = (): readonly (readonly GeoJsonPosition[])[] => {
+  const readRingList = (dim: "" | "Z" | "M" | "ZM"): readonly (readonly GeoJsonPosition[])[] => {
     expectChar("(");
     const rings: (readonly GeoJsonPosition[])[] = [];
     for (;;) {
-      rings.push(readSeq());
+      rings.push(readSeq(dim));
       if (!tryChar(",")) break;
     }
     expectChar(")");
@@ -1237,37 +1456,45 @@ export function parseWkt(input: string): GeoJsonGeometry {
     return false;
   };
 
-  const parseGeom = (): GeoJsonGeometry => {
+  const parseGeom = (depth: number): GeoJsonGeometry => {
+    if (depth > MAX_GEO_DEPTH) {
+      fail("E-VALUE", `WKT geometry nesting exceeds maximum depth (${MAX_GEO_DEPTH}).`);
+    }
     const kind = readWord();
-    // Skip optional Z/M/ZM tokens.
+    // Parse optional Z/M/ZM dimension modifier.
     const saved = pos;
     const mod = readWord();
-    if (mod !== "Z" && mod !== "M" && mod !== "ZM") pos = saved;
+    let dim: "" | "Z" | "M" | "ZM" = "";
+    if (mod === "Z" || mod === "M" || mod === "ZM") dim = mod;
+    else pos = saved;
     switch (kind) {
       case "POINT": {
+        if (maybeEmpty()) {
+          return Object.freeze({ type: "Point" as const, coordinates: Object.freeze([]) as unknown as GeoJsonPosition });
+        }
         expectChar("(");
-        const pt = readPos();
+        const pt = readPos(dim);
         expectChar(")");
         return Object.freeze({ type: "Point" as const, coordinates: pt });
       }
       case "MULTIPOINT":
         if (maybeEmpty()) return Object.freeze({ type: "MultiPoint" as const, coordinates: Object.freeze([]) });
-        return Object.freeze({ type: "MultiPoint" as const, coordinates: readSeq() });
+        return Object.freeze({ type: "MultiPoint" as const, coordinates: readSeq(dim) });
       case "LINESTRING":
         if (maybeEmpty()) return Object.freeze({ type: "LineString" as const, coordinates: Object.freeze([]) });
-        return Object.freeze({ type: "LineString" as const, coordinates: readSeq() });
+        return Object.freeze({ type: "LineString" as const, coordinates: readSeq(dim) });
       case "MULTILINESTRING":
         if (maybeEmpty()) return Object.freeze({ type: "MultiLineString" as const, coordinates: Object.freeze([]) });
-        return Object.freeze({ type: "MultiLineString" as const, coordinates: readRingList() });
+        return Object.freeze({ type: "MultiLineString" as const, coordinates: readRingList(dim) });
       case "POLYGON":
         if (maybeEmpty()) return Object.freeze({ type: "Polygon" as const, coordinates: Object.freeze([]) });
-        return Object.freeze({ type: "Polygon" as const, coordinates: readRingList() });
+        return Object.freeze({ type: "Polygon" as const, coordinates: readRingList(dim) });
       case "MULTIPOLYGON": {
         if (maybeEmpty()) return Object.freeze({ type: "MultiPolygon" as const, coordinates: Object.freeze([]) });
         expectChar("(");
         const polys: (readonly (readonly GeoJsonPosition[])[])[] = [];
         for (;;) {
-          polys.push(readRingList());
+          polys.push(readRingList(dim));
           if (!tryChar(",")) break;
         }
         expectChar(")");
@@ -1278,7 +1505,7 @@ export function parseWkt(input: string): GeoJsonGeometry {
         expectChar("(");
         const geoms: GeoJsonGeometry[] = [];
         for (;;) {
-          geoms.push(parseGeom());
+          geoms.push(parseGeom(depth + 1));
           if (!tryChar(",")) break;
         }
         expectChar(")");
@@ -1289,13 +1516,32 @@ export function parseWkt(input: string): GeoJsonGeometry {
     }
   };
 
-  return parseGeom();
+  const result = parseGeom(0);
+  skipWs();
+  if (pos < stripped.length) {
+    fail("E-VALUE", `Unexpected trailing token at offset ${pos} in WKT ${JSON.stringify(input)}.`);
+  }
+  return result;
+}
+
+function closeRing(ring: readonly GeoPoint[]): readonly GeoPoint[] {
+  if (ring.length < 3) return ring;
+  const first = ring[0]!;
+  const last = ring[ring.length - 1]!;
+  if (first[0] === last[0] && first[1] === last[1]) return ring;
+  return Object.freeze([...ring, first]);
 }
 
 /** Convert a ClickHouse native geo tuple/object value (ADR 0258) to a GeoJSON geometry object (`L10`). */
 export function toGeoJsonGeometry(value: unknown, kind?: GeoKind): GeoJsonGeometry {
-  if (kind === "Geometry" || (value && typeof value === "object" && !Array.isArray(value) && "type" in value && "coordinates" in value)) {
+  if (value === null || value === undefined) {
+    fail("E-VALUE", "toGeoJsonGeometry() cannot convert null or undefined to a GeoJSON geometry.");
+  }
+  if (kind === "Geometry" || (typeof value === "object" && !Array.isArray(value) && "type" in value && "coordinates" in value)) {
     const g = value as GeoGeometryValue;
+    if (!g || typeof g !== "object" || typeof g.type !== "string" || g.coordinates === undefined) {
+      fail("E-VALUE", "toGeoJsonGeometry() expected a Geometry object with { type, coordinates }.");
+    }
     return toGeoJsonGeometry(g.coordinates, g.type);
   }
   const effective = kind ?? "Point";
@@ -1303,7 +1549,7 @@ export function toGeoJsonGeometry(value: unknown, kind?: GeoKind): GeoJsonGeomet
     case "Point":
       return Object.freeze({ type: "Point" as const, coordinates: value as GeoPoint });
     case "Ring":
-      return Object.freeze({ type: "Polygon" as const, coordinates: Object.freeze([value as readonly GeoPoint[]]) });
+      return Object.freeze({ type: "Polygon" as const, coordinates: Object.freeze([closeRing(value as readonly GeoPoint[])]) });
     case "LineString":
       return Object.freeze({ type: "LineString" as const, coordinates: value as readonly GeoPoint[] });
     case "MultiPoint":
@@ -1311,9 +1557,17 @@ export function toGeoJsonGeometry(value: unknown, kind?: GeoKind): GeoJsonGeomet
     case "MultiLineString":
       return Object.freeze({ type: "MultiLineString" as const, coordinates: value as readonly (readonly GeoPoint[])[] });
     case "Polygon":
-      return Object.freeze({ type: "Polygon" as const, coordinates: value as readonly (readonly GeoPoint[])[] });
+      return Object.freeze({
+        type: "Polygon" as const,
+        coordinates: Object.freeze((value as readonly (readonly GeoPoint[])[]).map(closeRing)),
+      });
     case "MultiPolygon":
-      return Object.freeze({ type: "MultiPolygon" as const, coordinates: value as readonly (readonly (readonly GeoPoint[])[])[] });
+      return Object.freeze({
+        type: "MultiPolygon" as const,
+        coordinates: Object.freeze(
+          (value as readonly (readonly (readonly GeoPoint[])[])[]).map((poly) => Object.freeze(poly.map(closeRing))),
+        ),
+      });
   }
 }
 
@@ -1372,8 +1626,8 @@ export type GeoBboxFilterOptions =
 /**
  * Build an `IcebergFilter` (compatible with `@chdf/chdf/lake` `openIcebergTable()` / `adaptiveExecute()`)
  * pushing down a `[minLon, minLat, maxLon, maxLat]` query bounding box over either GeoParquet 1.1
- * `covering.bbox` columns or `lon`/`lat` point columns (automatically splitting antimeridian wraps
- * where `minLon > maxLon`).
+ * `covering.bbox` columns (including stored antimeridian-crossing boxes where `xmin > xmax`) or
+ * `lon`/`lat` point columns (automatically splitting antimeridian query wraps where `minLon > maxLon`).
  */
 export function geoBboxFilter(
   bbox: readonly [minLon: number, minLat: number, maxLon: number, maxLat: number],
@@ -1382,6 +1636,9 @@ export function geoBboxFilter(
   const [minLon, minLat, maxLon, maxLat] = bbox;
   if (![minLon, minLat, maxLon, maxLat].every((n) => typeof n === "number" && Number.isFinite(n))) {
     fail("E-TYPE", "geoBboxFilter() requires four finite numbers [minLon, minLat, maxLon, maxLat].");
+  }
+  if (minLat > maxLat) {
+    fail("E-VALUE", `geoBboxFilter() minLat (${minLat}) must be <= maxLat (${maxLat}).`);
   }
   const crossesAntimeridian = minLon > maxLon;
 
@@ -1418,6 +1675,8 @@ export function geoBboxFilter(
           $or: [
             { $and: [{ [fMaxX]: { $gte: minLon } }, { [fMinX]: { $lte: 180 } }] },
             { $and: [{ [fMaxX]: { $gte: -180 } }, { [fMinX]: { $lte: maxLon } }] },
+            // Stored antimeridian-crossing bboxes (xmin > 0, xmax < 0) always span ±180° and overlap any antimeridian query.
+            { $and: [{ [fMinX]: { $gt: 0 } }, { [fMaxX]: { $lt: 0 } }] },
           ],
         },
         ...latOverlap,
@@ -1425,6 +1684,16 @@ export function geoBboxFilter(
     };
   }
   return {
-    $and: [{ [fMaxX]: { $gte: minLon } }, { [fMinX]: { $lte: maxLon } }, ...latOverlap],
+    $and: [
+      {
+        $or: [
+          { $and: [{ [fMaxX]: { $gte: minLon } }, { [fMinX]: { $lte: maxLon } }] },
+          // Stored antimeridian-crossing bbox [xmin, 180] ∪ [-180, xmax] (xmin > 0, xmax < 0) overlapping East or West.
+          { $and: [{ [fMinX]: { $gt: 0, $lte: maxLon } }, { [fMaxX]: { $lt: 0 } }] },
+          { $and: [{ [fMinX]: { $gt: 0 } }, { [fMaxX]: { $lt: 0, $gte: minLon } }] },
+        ],
+      },
+      ...latOverlap,
+    ],
   };
 }

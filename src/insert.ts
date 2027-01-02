@@ -14,11 +14,11 @@ import type {
   Table as ResultTable,
 } from "../spec/contracts.ts";
 import { typeText as validateTypeText } from "./classify.ts";
-import { civilDate, daysFromCivil, formatDtype, geoWireDtype, instantWire, isGeoKind, parseDtype } from "./dtype.ts";
+import { civilDate, daysFromCivil, formatDtype, geoWireDtype, instantWire, isGeoKind, isValidUtf8, parseDtype } from "./dtype.ts";
 import { ChdfError, errorDetail, fail, nearest } from "./errors.ts";
 import { Fr, isFrame } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
-import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl, isValidBit, toJsonFriendly, unwrapDtype, type ColumnInit } from "./result.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl, decodeUtf8Slice, isValidBit, toJsonFriendly, unwrapDtype, type ColumnInit } from "./result.ts";
 import { quote, userName } from "./sql.ts";
 import { type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
@@ -1063,14 +1063,7 @@ export function validateAndPackRowsWithOptions(
         if (arr[r] !== null && arr[r] !== undefined) validity[r >> 3]! |= 1 << (r & 7);
       }
     }
-    colInits.push({
-      info: colInfo,
-      length: validCount,
-      nullCount,
-      storage: { kind: "nested" },
-      ...(validity ? { validity } : {}),
-      readValue: (r) => arr[r],
-    });
+    colInits.push(packInsertCol(colInfo, arr, validCount, nullCount, validity));
   }
 
   return {
@@ -1083,6 +1076,79 @@ export function validateAndPackRowsWithOptions(
     errors: allErrors,
   };
 }
+
+function packInsertCol(
+  info: ResultColumn,
+  arr: readonly unknown[],
+  length: number,
+  nullCount: number,
+  validity: Uint8Array | undefined,
+): ColumnInit {
+  const base = unwrapDtype(info.dtype);
+  if (base.kind === "string") {
+    const offsets = new Int32Array(length + 1);
+    if (base.fixed !== undefined) {
+      const stride = base.fixed;
+      const bytes = new Uint8Array(length * stride);
+      for (let r = 0; r < length; r++) {
+        offsets[r] = r * stride;
+        const v = arr[r];
+        if (v === null || v === undefined) continue;
+        const b = v instanceof Uint8Array ? v : UTF8_ENC.encode(String(v));
+        bytes.set(b.length > stride ? b.subarray(0, stride) : b, r * stride);
+      }
+      offsets[length] = length * stride;
+      return {
+        info,
+        length,
+        nullCount,
+        storage: { kind: "utf8", offsets, bytes },
+        ...(validity ? { validity } : {}),
+        readValue: (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!),
+        readBytes: (r) => bytes.subarray(offsets[r]!, offsets[r + 1]!),
+      };
+    }
+    const parts: Uint8Array[] = new Array(length);
+    let total = 0;
+    for (let r = 0; r < length; r++) {
+      offsets[r] = total;
+      const v = arr[r];
+      const b = v === null || v === undefined ? EMPTY_BYTES : v instanceof Uint8Array ? v : UTF8_ENC.encode(String(v));
+      parts[r] = b;
+      total += b.byteLength;
+    }
+    offsets[length] = total;
+    const bytes = new Uint8Array(total);
+    let off = 0;
+    for (let r = 0; r < length; r++) {
+      const b = parts[r]!;
+      if (b.byteLength > 0) {
+        bytes.set(b, off);
+        off += b.byteLength;
+      }
+    }
+    return {
+      info,
+      length,
+      nullCount,
+      storage: { kind: "utf8", offsets, bytes },
+      ...(validity ? { validity } : {}),
+      readValue: (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!),
+      readBytes: (r) => bytes.subarray(offsets[r]!, offsets[r + 1]!),
+    };
+  }
+  return {
+    info,
+    length,
+    nullCount,
+    storage: { kind: "nested" },
+    ...(validity ? { validity } : {}),
+    readValue: (r) => arr[r],
+  };
+}
+
+const EMPTY_BYTES = new Uint8Array(0);
+const UTF8_DEC = new TextDecoder();
 
 function throwValidationErrors(errors: readonly InsertCellError[]): never {
   const first = errors[0]!;
@@ -1137,9 +1203,18 @@ export function validateTableBatch(
     const colHandle = table.col(srcColInfo.name as never);
     const tCol = targetCols?.[ci];
     const targetName = names[ci]!;
+    const srcBase = unwrapDtype(srcColInfo.dtype);
+    const readSrcCell = (r: number): unknown => {
+      if (colHandle.validity && !isValidBit(colHandle.validity, r)) return null;
+      if (srcBase.kind === "string") {
+        const b = colHandle.getBytes(r);
+        if (b && b.byteLength > 0 && !isValidUtf8(b)) return b;
+      }
+      return colHandle.get(r);
+    };
     if (!tCol) {
       const vals = new Array<unknown>(numRows);
-      for (let r = 0; r < numRows; r++) vals[r] = colHandle.get(r);
+      for (let r = 0; r < numRows; r++) vals[r] = readSrcCell(r);
       colArrays.push(vals);
       colInits.push({
         info: Object.freeze({ name: targetName, typeText: srcColInfo.typeText, dtype: srcColInfo.dtype }),
@@ -1148,6 +1223,7 @@ export function validateTableBatch(
         storage: colHandle.storage,
         ...(colHandle.validity ? { validity: colHandle.validity } : {}),
         readValue: (r) => colHandle.get(r),
+        ...(srcBase.kind === "string" ? { readBytes: (r: number) => colHandle.getBytes(r) ?? EMPTY_BYTES } : {}),
       });
       continue;
     }
@@ -1157,11 +1233,10 @@ export function validateTableBatch(
       fail("E-TYPE", `Table column ${JSON.stringify(srcColInfo.name)} contains ${colHandle.nullCount} NULL(s), but target column ${JSON.stringify(targetName)} (${tCol.typeText}) is not Nullable.`);
     }
     const base = unwrapDtype(tCol.dtype);
-    const srcBase = unwrapDtype(srcColInfo.dtype);
     const needsCellRewrite = base.kind === "enum" || formatDtype(srcBase) !== formatDtype(base);
     if (!needsCellRewrite) {
       const vals = new Array<unknown>(numRows);
-      for (let r = 0; r < numRows; r++) vals[r] = colHandle.get(r);
+      for (let r = 0; r < numRows; r++) vals[r] = readSrcCell(r);
       colArrays.push(vals);
       colInits.push({
         info: Object.freeze({ name: targetName, typeText: tCol.typeText, dtype: tCol.dtype }),
@@ -1170,12 +1245,13 @@ export function validateTableBatch(
         storage: colHandle.storage,
         ...(colHandle.validity ? { validity: colHandle.validity } : {}),
         readValue: (r) => colHandle.get(r),
+        ...(srcBase.kind === "string" ? { readBytes: (r: number) => colHandle.getBytes(r) ?? EMPTY_BYTES } : {}),
       });
     } else {
       const arr = new Array<unknown>(numRows);
       let nullCount = 0;
       for (let r = 0; r < numRows; r++) {
-        const raw = colHandle.validity && !isValidBit(colHandle.validity, r) ? null : colHandle.get(r);
+        const raw = readSrcCell(r);
         const norm = normalizeInsertCell(raw, tCol.dtype, tCol.typeText, targetName, r);
         arr[r] = norm;
         if (norm === null || norm === undefined) nullCount++;
@@ -1188,22 +1264,24 @@ export function validateTableBatch(
           if (arr[r] !== null && arr[r] !== undefined) validity[r >> 3]! |= 1 << (r & 7);
         }
       }
-      colInits.push({
-        info: Object.freeze({ name: targetName, typeText: tCol.typeText, dtype: tCol.dtype }),
-        length: numRows,
-        nullCount,
-        storage: { kind: "nested" },
-        ...(validity ? { validity } : {}),
-        readValue: (r) => arr[r],
-      });
+      const info = Object.freeze({ name: targetName, typeText: tCol.typeText, dtype: tCol.dtype });
+      colInits.push(packInsertCol(info, arr, numRows, nullCount, validity));
     }
   }
 
   return { table: new TableImpl(numRows, colInits, SYNTHETIC_META), columns: names, normalizedCols: colArrays };
 }
 
-function toJsonCell(v: unknown): unknown {
+function toJsonCell(v: unknown, dt?: ChDtype): unknown {
   if (v === null || v === undefined) return null;
+  const base = dt ? unwrapDtype(dt) : undefined;
+  if (base?.kind === "geo" && base.geo === "Geometry" && typeof v === "object" && !Array.isArray(v) && "type" in v && "coordinates" in v) {
+    const g = v as { readonly type: string; readonly coordinates: unknown };
+    if (g.type === "MultiPoint") {
+      fail("E-TYPE", 'JSONEachRow cannot disambiguate Geometry MultiPoint from LineString; use insert({ format: "arrow" }) for Geometry columns.');
+    }
+    return toJsonCell(g.coordinates);
+  }
   if (typeof v === "bigint") return v.toString();
   if (typeof v === "number") {
     if (Number.isNaN(v)) return "nan";
@@ -1211,17 +1289,28 @@ function toJsonCell(v: unknown): unknown {
     return v;
   }
   if (typeof v === "boolean" || typeof v === "string") return v;
-  if (v instanceof Uint8Array) return new TextDecoder().decode(v);
+  if (v instanceof Uint8Array) {
+    if (v.byteLength > 0 && !isValidUtf8(v)) {
+      fail("E-TYPE", 'JSONEachRow cannot losslessly encode non-UTF-8 binary Uint8Array bytes; use insert({ format: "arrow" }) or encode as hex/base64.');
+    }
+    return UTF8_DEC.decode(v);
+  }
   if (isDecimalObj(v)) return String(v);
   if (isDateObj(v)) return civilDate(BigInt(v.days)).text;
   if (isInstantObj(v)) return instantWire(v.ticks, v.precision);
   if (v instanceof Date) return instantWire(BigInt(v.getTime()), 3);
   if (v instanceof Map) {
     const o: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const [k, val] of v.entries()) o[String(toJsonCell(k))] = toJsonCell(val);
+    const kDt = base?.kind === "map" ? base.key : undefined;
+    const vDt = base?.kind === "map" ? base.value : undefined;
+    for (const [k, val] of v.entries()) o[String(toJsonCell(k, kDt))] = toJsonCell(val, vDt);
     return o;
   }
-  if (Array.isArray(v)) return v.map(toJsonCell);
+  if (Array.isArray(v)) {
+    if (base?.kind === "array") return v.map((el) => toJsonCell(el, base.item));
+    if (base?.kind === "tuple") return v.map((el, idx) => toJsonCell(el, base.elements[idx]?.dtype));
+    return v.map((el) => toJsonCell(el));
+  }
   return toJsonFriendly(v, "unsafe");
 }
 
@@ -1235,7 +1324,8 @@ export function encodeJsonEachRow(columns: readonly string[], normalizedCols: re
     const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (let c = 0; c < columns.length; c++) {
       const val = normalizedCols[c]![r];
-      const dt = colDtypes?.[c] ? unwrapDtype(colDtypes[c]!) : undefined;
+      const rawDt = colDtypes?.[c];
+      const dt = rawDt ? unwrapDtype(rawDt) : undefined;
       if (dt?.kind === "json" && typeof val === "string") {
         try {
           obj[columns[c]!] = JSON.parse(val);
@@ -1243,7 +1333,7 @@ export function encodeJsonEachRow(columns: readonly string[], normalizedCols: re
           obj[columns[c]!] = val;
         }
       } else {
-        obj[columns[c]!] = toJsonCell(val);
+        obj[columns[c]!] = toJsonCell(val, rawDt);
       }
     }
     lines[r] = JSON.stringify(obj);

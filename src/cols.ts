@@ -27,7 +27,7 @@ interface InternalColSelector {
 }
 
 const VALID_TYPE_KINDS = /* @__PURE__ */ new Set<string>([
-  "int", "float", "decimal", "bool", "string", "date", "time", "enum", "uuid", "ip", "array", "map", "tuple", "json", "opaque", "any",
+  "int", "float", "decimal", "bool", "string", "date", "time", "enum", "uuid", "ip", "geo", "h3", "array", "map", "tuple", "json", "opaque", "any",
 ]);
 
 function makeSelector(label: string, test: SelectorPred): ColSelector<any> {
@@ -162,7 +162,7 @@ export const cols: ColsNamespace = /* @__PURE__ */ Object.freeze({
       } else if (isTypeSpecLike(item)) {
         const target = item.rt;
         const baseText = target.text;
-        checks.push((rt) => rt.kind === target.kind && (target.kind === "any" || rt.text === baseText));
+        checks.push((rt) => rt.kind === target.kind && rt.nullable === target.nullable && (target.kind === "any" || rt.text === baseText));
         labels.push(target.nullable ? `Nullable(${baseText})` : baseText);
       } else if (typeof item === "function") {
         const fn = item as (rt: RType) => boolean;

@@ -117,3 +117,13 @@ export function registerTableSemantics(table: object, sem: TableSemantics): void
 export function tableSemantics(table: unknown): TableSemantics | undefined {
   return table !== null && typeof table === "object" ? TABLE_SEMANTICS.get(table) : undefined;
 }
+
+const TABLE_RTYPES = new WeakMap<object, ReadonlyMap<string, unknown>>();
+
+export function registerTableRTypes(table: object, rtypes: ReadonlyMap<string, unknown>): void {
+  if (rtypes.size > 0) TABLE_RTYPES.set(table, rtypes);
+}
+
+export function tableRTypes(table: unknown): ReadonlyMap<string, unknown> | undefined {
+  return table !== null && typeof table === "object" ? TABLE_RTYPES.get(table) : undefined;
+}

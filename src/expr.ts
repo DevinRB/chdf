@@ -9,11 +9,11 @@ import { decodeCursor } from "./cursor.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatExprSummary, jupyterBundle } from "./format.ts";
-import { GEO_OPS, GEO_OP_NAMES, H3_CONTAINMENT_CODES, checkGeoArgRt, type GeoArgKind, type GeoOp } from "./geo-ops.ts";
+import { GEO_OPS, GEO_OP_NAMES, H3_CONTAINMENT_CODES, checkGeoArgRt, geoRejectsNullable, type GeoArgKind, type GeoOp } from "./geo-ops.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
-import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tupleHasNullable, tzName, unionColType, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
+import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, irTypeText, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tupleHasNullable, tzName, unionColType, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
 import { ZERO_FIXED_DURATION, canonical, duration, fixedDuration, nonNegativeFixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -472,7 +472,7 @@ const support = (options: { support?: unknown } | undefined): Support => choice(
 
 type Arith = "ADD" | "SUB" | "MUL";
 
-const name = (rt: RType): string => rt.text || rt.kind;
+const name = (rt: RType): string => irTypeText(rt) || rt.kind;
 
 /** A decimal result: at the widest precision of its size, 38 digits, or 76 where an operand has more than 128 bits (S13). */
 function decimalResult(scale: number, what: string, ...operands: readonly RType[]): RType {
@@ -1085,7 +1085,7 @@ export class Ex {
   cast(to: unknown): Ex {
     const type = typeSpec(to, "cast");
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).cast(to), this.grain, nullable(type.rt, this.rt.nullable || type.rt.nullable));
-    return this.#derive(freeze({ kind: "cast", arg: this.node, to: type.text }), nullable(type.rt, this.rt.nullable || type.rt.nullable));
+    return this.#derive(freeze({ kind: "cast", arg: this.node, to: irTypeText(type.rt) || type.text }), nullable(type.rt, this.rt.nullable || type.rt.nullable));
   }
 
   /** Safe conversion on the server returning `Nullable(U)` (`NULL` when input is `NULL`, malformed, or out of range; S8, decision 0184). */
@@ -1109,7 +1109,7 @@ export class Ex {
   as(type: unknown): Ex {
     const stated = typeSpec(type, "as");
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).as(type), this.grain, stated.rt);
-    const node: Node = freeze({ kind: "as", arg: this.node, type: stated.text });
+    const node: Node = freeze({ kind: "as", arg: this.node, type: irTypeText(stated.rt) || stated.text });
     nodeType.set(node, stated.rt);
     return this.#derive(node, stated.rt);
   }
@@ -2567,7 +2567,7 @@ const failNotComparable = (a: RType, b: RType): never => {
   return fail("E-TYPE", `${name(a)} is not comparable with ${name(b)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
 };
 
-function paramNode(p: Placeholder, type?: "String" | "Int64" | "Float64" | "UInt64" | "Bool" | "Point"): Node {
+function paramNode(p: Placeholder, type?: "String" | "Int64" | "Float64" | "UInt64" | "H3Index" | "Bool" | "Point"): Node {
   const node: Node = freeze({ kind: "param", name: p.name, ...(type ? { type } : {}), ...(p.required ? {} : { optional: true as const }) });
   if (type) {
     const rt =
@@ -2575,6 +2575,7 @@ function paramNode(p: Placeholder, type?: "String" | "Int64" | "Float64" | "UInt
       : type === "Int64" ? t.Int64.rt
       : type === "Float64" ? t.Float64.rt
       : type === "UInt64" ? t.UInt64.rt
+      : type === "H3Index" ? t.H3Index.rt
       : type === "Bool" ? t.Bool.rt
       : t.Point.rt;
     nodeType.set(node, rt);
@@ -2661,8 +2662,9 @@ const compared = (node: Node, rt: RType): Node => {
 /** A literal node of type `rt`, validated (S23, S25). */
 export function lit(value: unknown, rt: RType, what?: string): Node {
   // A type with no text, such as that of `ago()`, is not one a literal can be given.
-  const node: Node = freeze({ kind: "lit", type: rt.text, value: canonical(value, rt.text || rt.kind === "opaque" ? rt : ANY, what) });
-  nodeType.set(node, nullable(rt, false));
+  const baseRt = nullable(rt, false);
+  const node: Node = freeze({ kind: "lit", type: irTypeText(baseRt) || rt.text, value: canonical(value, rt.text || rt.kind === "opaque" ? rt : ANY, what) });
+  nodeType.set(node, baseRt);
   return node;
 }
 
@@ -2677,7 +2679,8 @@ export function nullLit(rt: RType, what = "lit"): Ex {
     });
   }
   const nrt = nullable(rt, true);
-  const node: Node = freeze({ kind: "lit", type: `Nullable(${rt.text})`, value: null });
+  const baseText = irTypeText(nullable(rt, false)) || rt.text;
+  const node: Node = freeze({ kind: "lit", type: `Nullable(${baseText})`, value: null });
   nodeType.set(node, nrt);
   return new Ex(node, "row", nrt, false);
 }
@@ -4377,7 +4380,7 @@ function makeParam(required: boolean) {
     checkParamName(name);
     if (type === undefined) return new Placeholder(name, required);
     const { rt } = typeSpec(type, "param");
-    const node: Node = freeze({ kind: "param", name, type: rt.text, ...(required ? {} : { optional: true }) });
+    const node: Node = freeze({ kind: "param", name, type: irTypeText(rt) || rt.text, ...(required ? {} : { optional: true }) });
     nodeType.set(node, rt);
     return new Ex(node, "row", rt, false);
   };
@@ -4494,7 +4497,7 @@ function geoArgNode(op: GeoOp, idx: number, raw: unknown, kind: GeoArgKind): { r
     const pType =
       kind === "num" ? "Float64"
       : kind === "int" ? "Int64"
-      : kind === "h3" ? "UInt64"
+      : kind === "h3" ? "H3Index"
       : kind === "str" ? "String"
       : kind === "bool" ? "Bool"
       : kind === "point" ? "Point"
@@ -4565,6 +4568,11 @@ function makeGeoCall(op: GeoOp, rawArgs: readonly unknown[]): Ex {
       val = code;
     }
     const arg = geoArgNode(op, i, val, spec.argKinds[i]!);
+    if (arg.nullable && geoRejectsNullable(op)) {
+      fail("E-TYPE", `geo.${op}() cannot accept a Nullable argument because ClickHouse ${spec.ret.text} is non-nullable.`, {
+        suggestion: `Drop or fill nulls (.dropNull() / .fillNull()) before calling geo.${op}().`,
+      });
+    }
     nodes.push(arg.node);
     if (arg.nullable) anyNull = true;
   }

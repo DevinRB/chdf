@@ -30,7 +30,7 @@ import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, parseExpe
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
-import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, unionColType, type RType, type TypeSpecImpl } from "./types.ts";
+import { ANY, castOneSide, comparable, fullKeyType, irTypeText, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, unionColType, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 import { joinLocalImpl } from "./external.ts";
 
@@ -1713,7 +1713,7 @@ export class Fr {
       if (!comparable(mine, theirs)) {
         // A pair S27 names cites it, with its fix, as a comparison does.
         const fix = castOneSide(mine, theirs);
-        fail("E-TYPE", `Join key ${key} has incompatible types: ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+        fail("E-TYPE", `Join key ${key} has incompatible types: ${irTypeText(mine)} on the left and ${irTypeText(theirs)} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
       }
     }
     const how = choice(options?.how ?? hows[0], "how", ...hows);

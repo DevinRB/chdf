@@ -453,7 +453,7 @@ function resolveBase(arrowType: any, expBase?: ChDtype): ResolvedType {
       const isGeomByShape =
         nonNull.length === GEO_VARIANT_BRANCHES.length &&
         nonNull.every((c, i) => resolveBase(c.type, geoWireDtype(GEO_VARIANT_BRANCHES[i]!)).matchedExpected);
-      if (expBase?.kind === "geo" && expBase.geo === "Geometry") {
+      if (expBase?.kind === "geo" && expBase.geo === "Geometry" && (isGeomByName || isGeomByShape)) {
         return { dtype: expBase, typeText: "Geometry", matchedExpected: true };
       }
       if (isGeomByName || isGeomByShape) {
@@ -693,6 +693,33 @@ function sliceFlBatch(arrowType: any, batch: FlBatch, start: number, end: number
   if (tid === Type.Struct) {
     const fields = arrowType.children as readonly FlField[];
     return { ...base, children: fields.map((f, idx) => sliceFlBatch(f.type, batch.children![idx]!, start, end)) };
+  }
+  if (tid === Type.Union) {
+    const isDense = arrowType.mode === UnionMode.Dense;
+    const bTypeIds = (batch as unknown as { readonly typeIds?: Int8Array }).typeIds;
+    if (!bTypeIds || bTypeIds.length < end) {
+      fail("E-STREAM-TRUNCATED", `Arrow Union typeIds buffer missing or shorter than slice end ${end}.`);
+    }
+    if (isDense) {
+      const bOffs = batch.offsets as Int32Array | undefined;
+      if (!bOffs || bOffs.length < end) {
+        fail("E-STREAM-TRUNCATED", `Arrow Dense Union offsets buffer missing or shorter than slice end ${end}.`);
+      }
+      return {
+        length: len,
+        nullCount: 0,
+        typeIds: bTypeIds.subarray(start, end),
+        offsets: bOffs.subarray(start, end),
+        ...(batch.children ? { children: batch.children } : {}),
+      } as unknown as FlBatch;
+    }
+    const fields = (arrowType.children ?? []) as readonly FlField[];
+    return {
+      length: len,
+      nullCount: 0,
+      typeIds: bTypeIds.subarray(start, end),
+      children: fields.map((f, idx) => sliceFlBatch(f.type, batch.children![idx]!, start, end)),
+    } as unknown as FlBatch;
   }
   fail("E-CAPABILITY", `Unsupported Arrow data type id ${tid}.`);
 }
@@ -1286,6 +1313,12 @@ function decodeArrowBatches(
           uNullCount++;
         } else {
           const localIdx = isDense ? Number(bOffs![r]!) : r;
+          if (isDense) {
+            const cLen = b.children?.[ci]?.length ?? 0;
+            if (localIdx < 0 || localIdx >= cLen) {
+              fail("E-STREAM-TRUNCATED", `Arrow Dense Union offset ${localIdx} out of bounds for child ${ci} (length ${cLen}).`);
+            }
+          }
           rowChild[outRow] = ci;
           rowOff[outRow] = childBatchStarts[bi]![ci]! + localIdx;
         }
@@ -2183,22 +2216,30 @@ function encodeFromValues(values: readonly unknown[], dtype: ChDtype): EncodedAr
     const stride = base.fixed;
     const out = new Uint8Array(n * stride);
     for (let i = 0; i < n; i++) {
-      if (values[i] == null) continue;
-      const enc = encodeUtf8(String(values[i]));
-      out.set(enc.subarray(0, stride), i * stride);
+      const v = values[i];
+      if (v == null) continue;
+      const enc = v instanceof Uint8Array ? v : encodeUtf8(String(v));
+      out.set(enc.length > stride ? enc.subarray(0, stride) : enc, i * stride);
     }
     return { type, nullable, batch: { type, length: n, nullCount, validity: valBuf, values: out } };
   }
-  // JSON and default Utf8 string
+  // JSON and default Utf8/Binary string
   const isJson = base.kind === "json";
   const parts: Uint8Array[] = [];
   const offsets = new Int32Array(n + 1);
   let total = 0;
+  let hasBinary = false;
   for (let i = 0; i < n; i++) {
     const v = values[i];
-    const b = v == null
-      ? EMPTY_U8
-      : encodeUtf8(isJson ? (typeof v === "string" ? v : JSON.stringify(toJsonFriendly(v, "unsafe"))) : String(v));
+    let b: Uint8Array;
+    if (v == null) {
+      b = EMPTY_U8;
+    } else if (!isJson && v instanceof Uint8Array) {
+      b = v;
+      if (!hasBinary && b.byteLength > 0 && !isValidUtf8(b)) hasBinary = true;
+    } else {
+      b = encodeUtf8(isJson ? (typeof v === "string" ? v : JSON.stringify(toJsonFriendly(v, "unsafe"))) : String(v));
+    }
     parts.push(b);
     total += b.length;
     offsets[i + 1] = total;
@@ -2209,7 +2250,8 @@ function encodeFromValues(values: readonly unknown[], dtype: ChDtype): EncodedAr
     bytes.set(b, off);
     off += b.length;
   }
-  return { type: { typeId: Type.Utf8 }, nullable, batch: { type: { typeId: Type.Utf8 }, length: n, nullCount, validity: valBuf, offsets, values: bytes } };
+  const strType = { typeId: hasBinary ? Type.Binary : Type.Utf8 };
+  return { type: strType, nullable, batch: { type: strType, length: n, nullCount, validity: valBuf, offsets, values: bytes } };
 }
 
 function encodeArrowIpc(table: Table, format: "stream" | "file"): Uint8Array {

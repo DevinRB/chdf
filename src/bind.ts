@@ -18,7 +18,7 @@ import { advisoryFixFor } from "./advisory-fixes.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, catalogServerVersion, checkFunction, ident, resolveDictionary, serverFunctions, versionAtLeast, type Functions, type ParsedServerVersion, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
-import { GEO_OPS, checkGeoArgRt } from "./geo-ops.ts";
+import { GEO_OPS, checkGeoArgRt, geoRejectsNullable } from "./geo-ops.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { INSPECT, branchPathOf, dedupeAdvisories, formatCompiledSummary } from "./format.ts";
@@ -30,7 +30,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, isWithTotalsUnion, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, freezeParam, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, sourceMetaOf, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type PrintCapture, type ResolvedDict, type Seen, type SourceMeta, type UserParam } from "./sql.ts";
-import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
+import { ANY, BOOL, castOneSide, comparable, fullKeyType, irTypeText, isNumeric, joinKeys, nullable, sqlTypeText, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -828,7 +828,7 @@ class Binder {
     else if (seen.many !== many) fail("E-PARAM", `${what} is used as both a single value and a list (S26).`);
     else if (seen.optional !== next.optional) fail("E-PARAM", `${what} is used as both required and optional (S26).`);
     // Two instants of one precision are one type to send, whatever zones their columns have: the types named are the columns'.
-    else if (seen.type !== next.type) fail("E-TYPE", `${what} is used with conflicting types: ${seen.rt.text} and ${base.text} (S25).`);
+    else if (seen.type !== next.type || seen.rt.kind !== base.kind) fail("E-TYPE", `${what} is used with conflicting types: ${irTypeText(seen.rt)} and ${irTypeText(base)} (S25).`);
     return new Placeholder(node.name, !node.optional);
   }
 
@@ -914,12 +914,13 @@ class Binder {
         const arg = this.#at(["arg"], () => ex(node.arg));
         const target = typeOf(node.to);
         nodeType.set(node, target);
-        if (arg.rt.kind === "enum" && node.to === "String") return arg.cast(t.String);
+        const sqlTo = sqlTypeText(node.to);
+        if (arg.rt.kind === "enum" && sqlTo === "String") return arg.cast(t.String);
         if (target.kind === "tuple" && !target.nullable && target.elements && ((arg.node.kind === "call" && arg.node.fn === "tuple" && arg.node.args.length === target.elements.length) || (arg.rt.kind === "tuple" && !arg.rt.nullable && arg.rt.elements && target.elements.length === arg.rt.elements.length))) {
           return arg.cast({ rt: target, text: node.to });
         }
-        if (/int|float|decimal/.test(arg.rt.kind) && widenedType(arg.rt).text === node.to) return arg.widen();
-        const reason = castRefusal(arg.rt, target, node.to);
+        if (/int|float|decimal/.test(arg.rt.kind) && widenedType(arg.rt).text === sqlTo && target.kind !== "h3") return arg.widen();
+        const reason = castRefusal(arg.rt, target, sqlTo);
         if (reason) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`, reason);
         return arg.cast({ rt: target, text: node.to });
       }
@@ -960,15 +961,19 @@ class Binder {
               });
             }
           }
-          if (node.fn === "lengthSpheroid" || node.fn === "exteriorRing" || node.fn === "groupPolygonUnion") {
-            const tooOld = this.#serverVersions.find((v) => !versionAtLeast(v, 26, 11));
-            if (tooOld) {
-              this.#emitAdvice({
-                code: "A-GEO-VERSION-BUG",
-                message: `fn.${node.fn}() requires ClickHouse >= 26.11, but the catalog snapshot reports server version ${tooOld.raw}.`,
-                suggestion: "Upgrade ClickHouse to >= 26.11 or avoid 26.11-only geo functions against older servers.",
-              });
-            }
+        }
+        if (
+          (node.kind === "call" && (node.fn === "lengthSpheroid" || node.fn === "exteriorRing")) ||
+          node.fn === "groupPolygonUnion"
+        ) {
+          const tooOld = this.#serverVersions.find((v) => !versionAtLeast(v, 26, 11));
+          if (tooOld) {
+            const prefix = node.kind === "aggCall" ? "aggFn" : "fn";
+            this.#emitAdvice({
+              code: "A-GEO-VERSION-BUG",
+              message: `${prefix}.${node.fn}() requires ClickHouse >= 26.11, but the catalog snapshot reports server version ${tooOld.raw}.`,
+              suggestion: "Upgrade ClickHouse to >= 26.11 or avoid 26.11-only geo functions against older servers.",
+            });
           }
         }
         return serverCall(
@@ -1135,7 +1140,14 @@ class Binder {
           if (boundArg.grain !== "row") fail("E-COMBO", `geo.${node.op}() argument ${i + 1} must be a row expression.`);
           const err = checkGeoArgRt(boundArg.rt, kind);
           if (err) fail("E-TYPE", `geo.${node.op}() argument ${i + 1}: ${err}.`);
-          if (boundArg.rt.nullable) anyNull = true;
+          if (boundArg.rt.nullable) {
+            if (geoRejectsNullable(node.op)) {
+              fail("E-TYPE", `geo.${node.op}() argument ${i + 1} cannot be Nullable because ClickHouse ${spec.ret.text} is non-nullable.`, {
+                suggestion: `Filter nulls with .filter((r) => r.col.notNull()) or fill them with .fillNull(...) before calling geo.${node.op}().`,
+              });
+            }
+            anyNull = true;
+          }
         }
         const outRt = SCALAR_KIND.test(spec.ret.kind) ? nullable(spec.ret, anyNull) : spec.ret;
         return new Ex(node, "row", outRt, false);

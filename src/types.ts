@@ -311,6 +311,40 @@ export const UINT64: RType = t.UInt64.rt;
 export const nullable = (rt: RType, on = true): RType => (rt.nullable === on ? rt : Object.freeze({ ...rt, nullable: on }));
 export const isNumeric = (rt: RType): boolean => rt.kind === "int" || rt.kind === "float" || rt.kind === "decimal" || rt.kind === "any";
 
+/** Lower IR type text (`H3Index`) to ClickHouse SQL/wire type text (`UInt64`). */
+export const sqlTypeText = (text: string): string => (text.includes("H3Index") ? text.replace(/\bH3Index\b/g, "UInt64") : text);
+
+function containsH3(rt: RType): boolean {
+  if (rt.kind === "h3") return true;
+  if (rt.item && containsH3(rt.item)) return true;
+  if (rt.key && containsH3(rt.key)) return true;
+  if (rt.elements) {
+    for (const el of rt.elements) if (containsH3(el)) return true;
+  }
+  return false;
+}
+
+function irBaseText(rt: RType): string {
+  if (!containsH3(rt)) return rt.text;
+  if (rt.kind === "h3") return "H3Index";
+  if (rt.kind === "array" && rt.item) return `Array(${irTypeText(rt.item)})`;
+  if (rt.kind === "map" && rt.key && rt.item) return `Map(${irTypeText(rt.key)}, ${irTypeText(rt.item)})`;
+  if (rt.kind === "tuple" && rt.elements?.length) {
+    const parts = rt.elements.map((el, i) => (rt.elementNames?.[i] ? `${rt.elementNames[i]} ${irTypeText(el)}` : irTypeText(el)));
+    return `Tuple(${parts.join(", ")})`;
+  }
+  return rt.text;
+}
+
+/** Format `rt` for IR nodes (`cast`, `as`, `lit`, `param`), canonical source, and diagnostics, preserving `H3Index`. */
+export function irTypeText(rt: RType): string {
+  const base = irBaseText(rt);
+  if (!base) return "";
+  return rt.nullable && !base.startsWith("Nullable(") && !base.startsWith("LowCardinality(Nullable(")
+    ? `Nullable(${base})`
+    : base;
+}
+
 /** True when `rt` is a `Tuple` containing a `Nullable` element (directly or inside a nested `Tuple`), where ClickHouse `=` / `!=` propagate `NULL` and return `Nullable(UInt8)`. */
 export function tupleHasNullable(rt: RType): boolean {
   if (rt.kind !== "tuple" || !rt.elements) return false;

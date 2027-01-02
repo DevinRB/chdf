@@ -119,7 +119,7 @@ none           = "(", ws, ")" ;
 
 (* A type as the server writes it: a word, then brackets that may hold more and text in quotes. *)
 type           = word, [ "(", typebody, ")" ] ;
-typebody       = { character - ( "(" | ")" | "'" ) | quotedtype | "(", typebody, ")" } ;
+typebody       = { character - ( "(" | ")" | "'" | "`" ) | quotedtype | backquoted | "(", typebody, ")" } ;
 quotedtype     = "'", { character - ( "'" | "\" ) | "\", character }, "'" ;
 
 name           = word - keyword | backquoted ;
