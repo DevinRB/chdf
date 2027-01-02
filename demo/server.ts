@@ -442,7 +442,13 @@ async function handleProxy(
   }
 }
 
-function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string, base: string): void {
+function serveStatic(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+  base: string,
+  staticRoot: string = DEMO_DIST,
+): void {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Method Not Allowed");
@@ -474,8 +480,8 @@ function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string
   }
 
   const cleanRel = decoded.replace(/^\/+/, "") || "index.html";
-  let filePath = resolve(DEMO_DIST, cleanRel);
-  if (filePath !== DEMO_DIST && !filePath.startsWith(DEMO_DIST + sep)) {
+  let filePath = resolve(staticRoot, cleanRel);
+  if (filePath !== staticRoot && !filePath.startsWith(staticRoot + sep)) {
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Forbidden");
     return;
@@ -546,17 +552,20 @@ export async function startServer(options: {
   readonly allowedOrigins?: readonly string[];
   readonly allowedTargets?: readonly string[];
   readonly maxBodyBytes?: number;
+  readonly staticDir?: string;
+  readonly skipBuild?: boolean;
 } = {}) {
   const port = options.port ?? 4173;
   const host = options.host ?? "127.0.0.1";
   const base = options.base ?? "";
+  const staticRoot = options.staticDir ? resolve(options.staticDir) : DEMO_DIST;
   const maxBodyBytes =
     typeof options.maxBodyBytes === "number" && Number.isFinite(options.maxBodyBytes) && options.maxBodyBytes > 0
       ? Math.floor(options.maxBodyBytes)
       : DEFAULT_MAX_BODY_BYTES;
   const allowedTargets = options.allowedTargets ?? [];
 
-  if (!existsSync(resolve(DEMO_DIST, "index.html"))) {
+  if (!options.skipBuild && options.staticDir === undefined && !existsSync(resolve(staticRoot, "index.html"))) {
     console.log("demo/dist/index.html missing — running demo:build ...");
     await buildDemo();
   }
@@ -584,7 +593,7 @@ export async function startServer(options: {
       void handleProxy(req, res, parsedUrl, proxyConfig);
       return;
     }
-    serveStatic(req, res, parsedUrl.pathname, base);
+    serveStatic(req, res, parsedUrl.pathname, base, staticRoot);
   });
 
   await new Promise<void>((resolveListen, rejectListen) => {
@@ -603,11 +612,16 @@ export async function startServer(options: {
 
   const url = `${boundOrigin}${base}/`;
   console.log(`chdf playground listening at ${url}`);
-  console.log(`  static root: ${DEMO_DIST}`);
+  console.log(`  static root: ${staticRoot}`);
   console.log(`  CORS proxy:  ${boundOrigin}${base}/ch-proxy?target=<encoded-url>`);
 
   if (options.open) openBrowser(url);
-  return { server, url, port: actualPort };
+  const close = (): Promise<void> =>
+    new Promise<void>((resolveClose) => {
+      server.closeAllConnections?.();
+      server.close(() => resolveClose());
+    });
+  return { server, url, port: actualPort, close };
 }
 
 if (import.meta.main) {

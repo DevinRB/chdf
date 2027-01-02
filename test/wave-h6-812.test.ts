@@ -457,6 +457,7 @@ export function makeRows(conn) {
       else process.env["CHDF_TOKEN"] = prevToken;
       if (prevUrl === undefined) delete process.env["CHDF_URL"];
       else process.env["CHDF_URL"] = prevUrl;
+      mockServer.closeAllConnections?.();
       await new Promise<void>((r) => mockServer.close(() => r()));
     }
   } finally {
@@ -647,6 +648,8 @@ test("L8 [fixture]: demo/server.ts enforces strict CORS origin allowlist, SSRF p
   }
 
   // Live server integration test with a loopback upstream mock ClickHouse
+  const staticDir = mkdtempSync(join(tmpdir(), "chdf-demo-server-812-"));
+  writeFileSync(join(staticDir, "index.html"), "<!doctype html><title>chdf test</title>");
   const upstream = createServer((req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/plain; charset=utf-8",
@@ -656,17 +659,19 @@ test("L8 [fixture]: demo/server.ts enforces strict CORS origin allowlist, SSRF p
     res.end(`ok:${req.method}`);
   });
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
-  const upstreamPort = (upstream.address() as { port: number }).port;
-  const targetParam = encodeURIComponent(`http://127.0.0.1:${upstreamPort}/`);
-
-  // Ensure demo/dist/index.html exists without rebuilding if absent (use existing dist)
-  const demoServer = await startServer({
-    port: 0,
-    host: "127.0.0.1",
-    allowedOrigins: ["https://trusted.example"],
-    maxBodyBytes: 64,
-  });
+  let demoServer: Awaited<ReturnType<typeof startServer>> | undefined;
   try {
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const targetParam = encodeURIComponent(`http://127.0.0.1:${upstreamPort}/`);
+
+    demoServer = await startServer({
+      port: 0,
+      host: "127.0.0.1",
+      allowedOrigins: ["https://trusted.example"],
+      maxBodyBytes: 64,
+      staticDir,
+      skipBuild: true,
+    });
     const proxyBase = `http://127.0.0.1:${demoServer.port}/ch-proxy`;
 
     // 1. Disallowed Origin -> 403, no ACAO, Vary: Origin
@@ -725,7 +730,7 @@ test("L8 [fixture]: demo/server.ts enforces strict CORS origin allowlist, SSRF p
       const req = httpRequest(
         {
           host: "127.0.0.1",
-          port: demoServer.port,
+          port: demoServer!.port,
           path: `/ch-proxy?target=${targetParam}`,
           method: "POST",
           headers: { "Transfer-Encoding": "chunked" },
@@ -750,7 +755,7 @@ test("L8 [fixture]: demo/server.ts enforces strict CORS origin allowlist, SSRF p
       const req = httpRequest(
         {
           host: "127.0.0.1",
-          port: demoServer.port,
+          port: demoServer!.port,
           path: "http://[invalid",
           method: "GET",
         },
@@ -764,8 +769,10 @@ test("L8 [fixture]: demo/server.ts enforces strict CORS origin allowlist, SSRF p
     });
     assert.equal(malformedStatus, 400);
   } finally {
-    await new Promise<void>((r) => demoServer.server.close(() => r()));
+    if (demoServer) await demoServer.close();
+    upstream.closeAllConnections?.();
     await new Promise<void>((r) => upstream.close(() => r()));
+    rmSync(staticDir, { recursive: true, force: true });
   }
 });
 

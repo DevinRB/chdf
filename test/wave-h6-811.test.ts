@@ -348,6 +348,7 @@ test("L8, L10 [fixture]: chdf dev --local and --path ignore CHDF_URL, reject --l
       assert.match(cap.out.join("\n"), /mode=local/);
     });
   } finally {
+    mockRemote.closeAllConnections?.();
     await new Promise<void>((r) => mockRemote.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
   }
@@ -514,6 +515,7 @@ export const q1 = tableRef("system", "one", { dummy: t.UInt8 });
       const otherConn = await connectLocal({ path: join(dir, "other.chdb") });
       await otherConn.disconnect();
     } finally {
+      blocker.closeAllConnections?.();
       await new Promise<void>((r) => blocker.close(() => r()));
     }
   } finally {
@@ -1148,6 +1150,7 @@ test("L8, L10 [fixture]: startDevServer hot-reloads --snapshot, normalizes watch
         await proxyHandle.close();
       }
     } finally {
+      upstream.closeAllConnections?.();
       await new Promise<void>((r) => upstream.close(() => r()));
     }
   } finally {
