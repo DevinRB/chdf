@@ -112,11 +112,12 @@ import {
   type TargetSchemaCol,
 } from "./insert.ts";
 import type { PlanNode } from "./plan.ts";
+import { getTenantRlsPluginConfig } from "./plugins.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import type { Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
-import { registerTableSemantics } from "./semantics.ts";
+import { registerTableSemantics, tableSemantics } from "./semantics.ts";
 import { needsWireCast, quote as quoteIdent, userName, wireTypeText, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { given, isPlainObject, takes } from "./takes.ts";
 import {
@@ -479,8 +480,9 @@ async function runMetadataQueryRaw(
   queryIdOverride?: string,
   prepareReq?: (req: TransportRequest) => void,
   externalTables?: CompiledQuery["externalTables"],
+  transformQuery?: (q: CompiledQuery) => CompiledQuery,
 ) {
-  const query = {
+  let query = {
     planHash: "meta", irVersion: "0.5.0", compilerVersion: "0.0.0", sql,
     wireSql: `${sql} FORMAT RowBinaryWithNamesAndTypes`, codec: "row_binary",
     params: params as CompiledQuery["params"], unbound: [], settings,
@@ -488,6 +490,7 @@ async function runMetadataQueryRaw(
     ...(externalTables?.length ? { externalTables } : {}),
   } as unknown as CompiledQuery;
   attachCompiledDisplay(query);
+  if (transformQuery) query = transformQuery(query);
   const req: TransportRequest = { queryId: queryIdOverride ?? makeQueryId(), query, small: true, ...(signal ? { signal } : {}), ...(extras ?? {}) };
   prepareReq?.(req);
   const response = await transport.execute(req);
@@ -495,7 +498,7 @@ async function runMetadataQueryRaw(
   const decStart = nowTimer();
   const decoded = decodeRowBinaryRaw(bytes);
   const decodeMs = Math.max(0, Math.round(nowTimer() - decStart));
-  return { response, bytes, decoded, decodeMs };
+  return { response, bytes, decoded, decodeMs, query };
 }
 
 /** Run one internal metadata or check SQL query through a Transport and decode RowBinaryWithNamesAndTypes. */
@@ -1587,6 +1590,74 @@ export function buildConnection(
     return mergeSettings(mergeSettings(compiled.settings, user), guard);
   };
 
+  const applyFramePlugins = (input: Fr): Fr => {
+    if (activePlugins.length === 0) return input;
+    let cur = input;
+    for (const plugin of activePlugins) {
+      if (!plugin.transformFrame) continue;
+      const pv = pluginViewOf(cur);
+      const ctx = makePluginCtx(activeSnapshot, {
+        sources: pv.sources,
+        bindings: pv.bindings,
+        rebuildWithPlan: (plan, extra) => pv.rebuild(plan, extra),
+      });
+      cur = plugin.transformFrame(cur as never, ctx) as unknown as Fr;
+    }
+    return cur;
+  };
+
+  const prepareFrame = (input: Fr, execOptions?: ExecOptions): Fr =>
+    applyFramePlugins(bindExecParams(input, execOptions));
+
+  const applyQueryPlugins = (q: CompiledQuery): CompiledQuery => {
+    if (activePlugins.length === 0) return q;
+    let cur = q;
+    const ctx = makePluginCtx(activeSnapshot);
+    for (const plugin of activePlugins) {
+      if (plugin.transformQuery) cur = plugin.transformQuery(cur, ctx);
+    }
+    return cur;
+  };
+
+  const applyResultPlugins = async (tbl: ResultTable): Promise<ResultTable> => {
+    if (activePlugins.length === 0) return tbl;
+    let cur: ResultTable = tbl;
+    const ctx = makePluginCtx(activeSnapshot);
+    for (const plugin of activePlugins) {
+      if (plugin.transformResult) cur = (await plugin.transformResult(cur as never, ctx)) as ResultTable;
+    }
+    return cur;
+  };
+
+  const applyAfterQueryPlugins = (ev: { readonly queryId: string; readonly sql: string; readonly rowCount?: number; readonly elapsedMs: number }): void => {
+    for (const plugin of activePlugins) {
+      plugin.afterQuery?.(ev);
+    }
+  };
+
+  const emitAfterQuery = (queryId: string, sql: string, rowCount: number | undefined, startMs: number): void => {
+    if (activePlugins.length === 0) return;
+    applyAfterQueryPlugins({
+      queryId,
+      sql,
+      ...(rowCount !== undefined ? { rowCount } : {}),
+      elapsedMs: Math.max(0, Math.round(nowTimer() - startMs)),
+    });
+  };
+
+  const finalizeResultTable = async (frame: Fr, tbl: ResultTable): Promise<ResultTable> => {
+    const sem = { facts: factsOf(frame), proof: proofOf(frame) };
+    registerTableSemantics(tbl, sem);
+    const out = await applyResultPlugins(tbl);
+    if (out !== tbl && !tableSemantics(out)) {
+      const sameNames =
+        out.columns.length === tbl.columns.length &&
+        out.columns.every((c, i) => c.name === tbl.columns[i]!.name);
+      if (sameNames) registerTableSemantics(out, sem);
+    }
+    return out;
+  };
+
   const execAndRead = async (
     queryId: string,
     query: CompiledQuery,
@@ -1597,8 +1668,9 @@ export function buildConnection(
     limits?: { readonly maxResultBytes?: number; readonly maxResultRows?: number },
     tracker?: EventTrackerState,
   ) => {
+    const execReqQuery = applyQueryPlugins(query);
     try {
-      const req: TransportRequest = { queryId, query, small, signal, ...(extras ?? {}) };
+      const req: TransportRequest = { queryId, query: execReqQuery, small, signal, ...(extras ?? {}) };
       if (limits) attachRequestLimits(req, limits);
       if (tracker) attachTracker(req, tracker);
       const response = await transport.execute(req);
@@ -1618,9 +1690,9 @@ export function buildConnection(
             }
           : undefined,
       );
-      return { response, bytes };
+      return { response, bytes, query: execReqQuery };
     } catch (err) {
-      enrichBudgetError(err, frame, activeSnapshot, query);
+      enrichBudgetError(err, frame, activeSnapshot, execReqQuery);
     }
   };
 
@@ -1767,55 +1839,13 @@ export function buildConnection(
     return undefined;
   };
 
-  const applyFramePlugins = (input: Fr): Fr => {
-    if (activePlugins.length === 0) return input;
-    let cur = input;
-    for (const plugin of activePlugins) {
-      if (!plugin.transformFrame) continue;
-      const pv = pluginViewOf(cur);
-      const ctx = makePluginCtx(activeSnapshot, {
-        sources: pv.sources,
-        bindings: pv.bindings,
-        rebuildWithPlan: (plan, extra) => pv.rebuild(plan, extra),
-      });
-      cur = plugin.transformFrame(cur as never, ctx) as unknown as Fr;
-    }
-    return cur;
-  };
-
-  const applyQueryPlugins = (q: CompiledQuery): CompiledQuery => {
-    if (activePlugins.length === 0) return q;
-    let cur = q;
-    const ctx = makePluginCtx(activeSnapshot);
-    for (const plugin of activePlugins) {
-      if (plugin.transformQuery) cur = plugin.transformQuery(cur, ctx);
-    }
-    return cur;
-  };
-
-  const applyResultPlugins = async (tbl: ResultTable): Promise<ResultTable> => {
-    if (activePlugins.length === 0) return tbl;
-    let cur: ResultTable = tbl;
-    const ctx = makePluginCtx(activeSnapshot);
-    for (const plugin of activePlugins) {
-      if (plugin.transformResult) cur = (await plugin.transformResult(cur as never, ctx)) as ResultTable;
-    }
-    return cur;
-  };
-
-  const applyAfterQueryPlugins = (ev: { readonly queryId: string; readonly sql: string; readonly rowCount?: number; readonly elapsedMs: number }): void => {
-    for (const plugin of activePlugins) {
-      plugin.afterQuery?.(ev);
-    }
-  };
-
   async function executeCollect(
     frame: Fr,
     execOptions: (ExecOptions & { readonly maxRows?: number }) | undefined,
     smallHint = false,
   ): Promise<ResultTable> {
     checkConnected();
-    frame = applyFramePlugins(bindExecParams(frame, execOptions));
+    frame = prepareFrame(frame, execOptions);
     const maxRows = execOptions?.maxRows !== undefined ? nonNeg(execOptions.maxRows, "maxRows must be a non-negative integer") : undefined;
     const budget = mergeBudget(execOptions?.budget);
     const fetchBudget = probeRowBudget(budget, maxRows);
@@ -1840,11 +1870,6 @@ export function buildConnection(
     const shouldReadCache = cacheEligible && cacheMode === "default";
     const shouldWriteCache = cacheEligible && (cacheMode === "default" || cacheMode === "refresh");
 
-    const attachSem = (tbl: ResultTable): ResultTable => {
-      registerTableSemantics(tbl, { facts: factsOf(frame), proof: proofOf(frame) });
-      return tbl;
-    };
-
     if (shouldReadCache) {
       const cached = await readCachedTable({
         cacheKey,
@@ -1860,7 +1885,7 @@ export function buildConnection(
         operation: "collect",
         customQueryId,
       });
-      if (cached) return attachSem(await applyResultPlugins(cached));
+      if (cached) return finalizeResultTable(frame, cached);
     }
 
     const preflightOpts: ExecOptions | undefined = execOptions || resolvedTp !== undefined
@@ -2032,13 +2057,13 @@ export function buildConnection(
         finishTracked(tracker, undefined, stats?.wireBytes ?? 0, decoded.numRows, "inflight");
       }
       if (WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
-        return attachSem(await applyResultPlugins((decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable));
+        return finalizeResultTable(frame, (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable);
       }
     }
     if ((shared || shouldWriteCache) && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
-      return attachSem(await applyResultPlugins((decoded as unknown as TableImpl)[WITH_META]({}) as unknown as ResultTable));
+      return finalizeResultTable(frame, (decoded as unknown as TableImpl)[WITH_META]({}) as unknown as ResultTable);
     }
-    return attachSem(await applyResultPlugins(decoded));
+    return finalizeResultTable(frame, decoded);
   }
 
   async function executeHead(
@@ -2071,6 +2096,7 @@ export function buildConnection(
     columnOrOptions: unknown,
     maybeOptions?: ExecOptions & { readonly strict?: boolean },
     tagFrame?: Fr,
+    alreadyPrepared = false,
   ): Promise<unknown> {
     checkConnected();
     let column: string | undefined;
@@ -2091,7 +2117,7 @@ export function buildConnection(
       column = columnOrOptions;
       execOptions = maybeOptions;
     }
-    frame = bindExecParams(frame, execOptions);
+    frame = alreadyPrepared ? bindExecParams(frame, execOptions) : prepareFrame(frame, execOptions);
     const strictMode = execOptions?.strict;
     if (strictMode !== undefined && typeof strictMode !== "boolean") {
       fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
@@ -2180,7 +2206,7 @@ export function buildConnection(
         try {
           if (shouldWriteCache) cacheMisses++;
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
-          const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, fetchBudget, tracker);
+          const { response, bytes, query: ranQuery } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, fetchBudget, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
           const decoded = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, wireInfo, false), expectedColumnsOf(frame), fetchBudget.maxResultRows);
@@ -2195,6 +2221,7 @@ export function buildConnection(
             }
           }
           finishTracked(tracker, wireInfo, bytes.byteLength, decoded.numRows, "none");
+          emitAfterQuery(tracker.queryId, ranQuery.sql, decoded.numRows, tracker.startMs);
           return decoded;
         } catch (err) {
           throw failTracked(tracker, err);
@@ -2218,7 +2245,7 @@ export function buildConnection(
 
   async function executeExists(frame: Fr, execOptions?: ExecOptions): Promise<boolean> {
     checkConnected();
-    const bound = bindExecParams(frame, execOptions);
+    const bound = prepareFrame(frame, execOptions);
     const budget = mergeBudget(execOptions?.budget);
     const cacheMode = validateCacheMode(execOptions?.cache);
     const resolvedTp = resolveExecTraceparent(execOptions);
@@ -2268,7 +2295,7 @@ export function buildConnection(
         try {
           if (shouldWriteCache) cacheMisses++;
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
-          const { response, bytes } = await execAndRead(queryId, execQuery, true, bound, signal, reqExtras, budget, tracker);
+          const { response, bytes, query: ranQuery } = await execAndRead(queryId, execQuery, true, bound, signal, reqExtras, budget, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
           const decoded = decodeRowBinary(bytes, makeMetaShared(queryId, bound, compiled, wireInfo, false), undefined, budget.maxResultRows);
@@ -2283,6 +2310,7 @@ export function buildConnection(
             }
           }
           finishTracked(tracker, wireInfo, bytes.byteLength, decoded.numRows, "none");
+          emitAfterQuery(tracker.queryId, ranQuery.sql, decoded.numRows, tracker.startMs);
           return decoded;
         } catch (err) {
           throw failTracked(tracker, err);
@@ -2306,27 +2334,26 @@ export function buildConnection(
 
   async function executeCount(frame: Fr, execOptions?: ExecOptions): Promise<bigint> {
     checkConnected();
-    const bound = bindExecParams(frame, execOptions);
+    const bound = prepareFrame(frame, execOptions);
     const restOpts = execOptions?.params === undefined ? execOptions : { ...execOptions, params: undefined };
-    const val = await executeScalar(bound.agg({ n: countImpl() }), "n", restOpts, bound);
+    const val = await executeScalar(bound.agg({ n: countImpl() }), "n", restOpts, bound, true);
     return BigInt((val as bigint | number | null) ?? 0n);
   }
 
-  function executeStream(frame: Fr, execOptions?: ExecOptions): AsyncIterableIterator<ResultTable> {
-    checkConnected();
-    frame = bindExecParams(frame, execOptions);
-    const budget = mergeBudget(execOptions?.budget);
-    const cacheMode = validateCacheMode(execOptions?.cache);
-    const resolvedTp = resolveExecTraceparent(execOptions);
-    const reqExtras = transportExtras(execOptions, resolvedTp);
-    const customQueryId = validateQueryId(execOptions?.queryId);
-    const arrow = getArrowCodec();
-    const codec = activeCodec();
-    const expectedCols = expectedColumnsOf(frame);
-    const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
-
+  function executeStream(inputFrame: Fr, execOptions?: ExecOptions): AsyncIterableIterator<ResultTable> {
     return (async function* (): AsyncIterableIterator<ResultTable> {
       checkConnected();
+      const frame = prepareFrame(inputFrame, execOptions);
+      const budget = mergeBudget(execOptions?.budget);
+      const cacheMode = validateCacheMode(execOptions?.cache);
+      const resolvedTp = resolveExecTraceparent(execOptions);
+      const reqExtras = transportExtras(execOptions, resolvedTp);
+      const customQueryId = validateQueryId(execOptions?.queryId);
+      const arrow = getArrowCodec();
+      const codec = activeCodec();
+      const expectedCols = expectedColumnsOf(frame);
+      const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
+
       const nowIso = nowClock();
       const nowMs = Date.parse(nowIso);
       const compiled = compileForExec(frame, codec, nowIso);
@@ -2354,7 +2381,7 @@ export function buildConnection(
           customQueryId,
         });
         if (cached) {
-          if (cached.numRows > 0) yield cached;
+          if (cached.numRows > 0) yield await finalizeResultTable(frame, cached);
           return;
         }
       }
@@ -2363,7 +2390,7 @@ export function buildConnection(
         ? { ...(execOptions ?? {}), queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }
         : undefined;
       await runPreflightGuard(frame, compiled, budget, preflightOpts);
-      const execQuery: CompiledQuery = { ...compiled, settings: effectiveSettings } as unknown as CompiledQuery;
+      const execQuery = applyQueryPlugins({ ...compiled, settings: effectiveSettings } as unknown as CompiledQuery);
       const lease = await scheduler.acquire({ slot: execOptions?.slot, signal: execOptions?.signal });
       const writeToken = shouldWriteCache ? beginCacheWrite(entryTags) : undefined;
       const queryId = customQueryId ?? makeQueryId();
@@ -2435,7 +2462,7 @@ export function buildConnection(
                 if (!serverProgressSeen) {
                   execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived }));
                 }
-                if (batchTable.numRows > 0) yield batchTable;
+                if (batchTable.numRows > 0) yield await finalizeResultTable(frame, batchTable);
               }
             }
           } catch (err) {
@@ -2458,6 +2485,7 @@ export function buildConnection(
             await persistTable(cacheKey, cachedTbl, response.codec, fullBytes, frameCache, nowMs, entryTags);
           }
           finishTracked(tracker, responseMeta.get(response), bytesReceived, rowsReceived, "none");
+          emitAfterQuery(tracker.queryId, execQuery.sql, rowsReceived, startMs);
           finished = true;
           return;
         }
@@ -2480,8 +2508,9 @@ export function buildConnection(
           execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
         }
         finishTracked(tracker, responseMeta.get(response), bytes.byteLength, table.numRows, "none");
+        emitAfterQuery(tracker.queryId, execQuery.sql, table.numRows, startMs);
         finished = true;
-        if (table.numRows > 0) yield table;
+        if (table.numRows > 0) yield await finalizeResultTable(frame, table);
       } catch (err) {
         errored = true;
         throw failTracked(tracker, err);
@@ -2511,9 +2540,9 @@ export function buildConnection(
     })();
   }
 
-  async function executeSchema(frame: Fr, execOptions?: ExecOptions, silent = false): Promise<readonly ResultColumn[]> {
+  async function executeSchema(frame: Fr, execOptions?: ExecOptions, silent = false, alreadyPrepared = false): Promise<readonly ResultColumn[]> {
     checkConnected();
-    frame = bindExecParams(frame, execOptions);
+    frame = alreadyPrepared ? bindExecParams(frame, execOptions) : prepareFrame(frame, execOptions);
     const cacheMode = validateCacheMode(execOptions?.cache);
     const reqExtras = transportExtras(execOptions);
     const customQueryId = validateQueryId(execOptions?.queryId);
@@ -2538,9 +2567,10 @@ export function buildConnection(
       async (signal) => {
         const writeTok = cacheMode !== "bypass" && cacheMode !== false ? beginCacheWrite({ planHash: compiled.planHash, aliases: extractPlanAliases(frame.node) }) : undefined;
         const queryId = customQueryId ?? makeQueryId();
+        const startMs = nowTimer();
         const tracker = !silent ? startTracked(queryId, compiled.planHash, "schema", "none") : undefined;
         try {
-          const { response, bytes, decoded: res, decodeMs } = await runMetadataQueryRaw(
+          const { response, bytes, decoded: res, decodeMs, query: ranQuery } = await runMetadataQueryRaw(
             transport,
             `DESCRIBE (${compiled.sql})`,
             compiled.params,
@@ -2549,6 +2579,8 @@ export function buildConnection(
             reqExtras,
             queryId,
             tracker ? (req) => attachTracker(req, tracker) : undefined,
+            undefined,
+            activePlugins.length > 0 ? applyQueryPlugins : undefined,
           );
           const cols: ResultColumn[] = [];
           for (let r = 0; r < res.rows; r++) {
@@ -2565,6 +2597,7 @@ export function buildConnection(
             tracker.decodeMs = decodeMs;
             finishTracked(tracker, responseMeta.get(response), bytes.byteLength, res.rows, "none");
           }
+          if (!silent) emitAfterQuery(tracker?.queryId ?? queryId, ranQuery.sql, res.rows, tracker?.startMs ?? startMs);
           return frozen;
         } catch (err) {
           if (tracker) throw failTracked(tracker, err);
@@ -2591,9 +2624,10 @@ export function buildConnection(
     const { value } = await scheduler.run(
       async (signal) => {
         const queryId = customQueryId ?? makeQueryId();
+        const startMs = nowTimer();
         const tracker = !silent ? startTracked(queryId, compiled.planHash, "estimate", "none") : undefined;
         try {
-          const { response, bytes, decoded: res, decodeMs } = await runMetadataQueryRaw(
+          const { response, bytes, decoded: res, decodeMs, query: ranQuery } = await runMetadataQueryRaw(
             transport,
             `EXPLAIN ESTIMATE ${compiled.sql}`,
             compiled.params,
@@ -2602,6 +2636,8 @@ export function buildConnection(
             reqExtras,
             queryId,
             tracker ? (req) => attachTracker(req, tracker) : undefined,
+            undefined,
+            activePlugins.length > 0 ? applyQueryPlugins : undefined,
           );
           let rows = 0n;
           let marks = 0n;
@@ -2631,6 +2667,7 @@ export function buildConnection(
             tracker.decodeMs = decodeMs;
             finishTracked(tracker, responseMeta.get(response), bytes.byteLength, res.rows, "none");
           }
+          if (!silent) emitAfterQuery(tracker?.queryId ?? queryId, ranQuery.sql, res.rows, tracker?.startMs ?? startMs);
           return est;
         } catch (err) {
           if (tracker) throw failTracked(tracker, err);
@@ -2644,14 +2681,14 @@ export function buildConnection(
 
   async function executeEstimate(frame: Fr, execOptions?: ExecOptions): Promise<Estimate> {
     checkConnected();
-    frame = bindExecParams(frame, execOptions);
+    frame = prepareFrame(frame, execOptions);
     const compiled = compileForExec(frame, "row_binary", nowClock());
     return executeEstimateCompiled(frame, compiled, execOptions);
   }
 
   async function executeExplain(frame: Fr, execOptions?: ExecOptions & { readonly indexes?: boolean }): Promise<string> {
     checkConnected();
-    frame = bindExecParams(frame, execOptions);
+    frame = prepareFrame(frame, execOptions);
     const reqExtras = transportExtras(execOptions);
     const customQueryId = validateQueryId(execOptions?.queryId);
     const compiled = compileForExec(frame, "row_binary", nowClock());
@@ -2671,7 +2708,7 @@ export function buildConnection(
         const queryId = customQueryId ?? makeQueryId();
         const tracker = startTracked(queryId, compiled.planHash, "explain", "none");
         try {
-          const { response, bytes, decoded: res, decodeMs } = await runMetadataQueryRaw(
+          const { response, bytes, decoded: res, decodeMs, query: ranQuery } = await runMetadataQueryRaw(
             transport,
             indexes ? `EXPLAIN indexes = 1 ${compiled.sql}` : `EXPLAIN ${compiled.sql}`,
             compiled.params,
@@ -2680,12 +2717,15 @@ export function buildConnection(
             reqExtras,
             queryId,
             (req) => attachTracker(req, tracker),
+            undefined,
+            activePlugins.length > 0 ? applyQueryPlugins : undefined,
           );
           const lines = Array.from({ length: res.rows }, (_, r) => String(res.columns[0]!.readValue(r)));
           const note = locked.length ? `-- Note: could not disable ${locked.join(", ")} (not changeable); index pruning output may reflect cache/skip-index state (§11.1).\n` : "";
           tracker.codec = tracker.codec ?? response.codec;
           tracker.decodeMs = decodeMs;
           finishTracked(tracker, responseMeta.get(response), bytes.byteLength, res.rows, "none");
+          emitAfterQuery(tracker.queryId, ranQuery.sql, res.rows, tracker.startMs);
           return `${note}${lines.join("\n")}`;
         } catch (err) {
           throw failTracked(tracker, err);
@@ -2797,6 +2837,7 @@ export function buildConnection(
     checkConnected();
     if (typeof column !== "string" || !column) fail("E-TYPE", `values() takes a column name string, not ${typeof column}.`);
     const opts = rawOptions ?? {};
+    frame = prepareFrame(frame, opts);
     const counts = optBool(opts.counts, true, "values({ counts })");
     const order = opts.order === undefined ? (counts ? "count" : "value") : opts.order === "count" || opts.order === "value" ? opts.order : fail("E-TYPE", `values({ order }) must be "count" or "value", not ${String(opts.order)}.`);
     if (!counts && order === "count") fail("E-TYPE", 'values({ counts: false, order: "count" }) cannot order by count without counts.');
@@ -2824,14 +2865,11 @@ export function buildConnection(
     const field = frame.info().fields.find((f) => f.name === column);
     const labels = field?.domain.labels;
     const baseQuery = (counts ? base.valueCounts(column, { ...searchOpts, order }) : base.distinctValues(column, searchOpts)).limit(limit + 1);
-    const queryFrame = bindExecParams(
-      labels
-        ? baseQuery.assign((r: Readonly<Record<string, unknown>>) => ({
-            label: dictGetImpl(labels.dictionary, labels.attribute, r["value"]!, { orNull: true }),
-          }))
-        : baseQuery,
-      opts,
-    );
+    const queryFrame = labels
+      ? baseQuery.assign((r: Readonly<Record<string, unknown>>) => ({
+          label: dictGetImpl(labels.dictionary, labels.attribute, r["value"]!, { orNull: true }),
+        }))
+      : baseQuery;
 
     const codec = activeCodec();
     const nowIso = nowClock();
@@ -2854,7 +2892,7 @@ export function buildConnection(
         const tracker = startTracked(queryId, compiled.planHash, "values", "none");
         try {
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
-          const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : fetchBudget, tracker);
+          const { response, bytes, query: ranQuery } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : fetchBudget, tracker);
           const wireInfo = responseMeta.get(response);
           const baseMeta = makeMetaShared(queryId, queryFrame, compiled, wireInfo);
           const table = decodeVerified(response, bytes, baseMeta, expectedColumnsOf(queryFrame), isBounded ? undefined : fetchBudget.maxResultRows, tracker);
@@ -2880,6 +2918,7 @@ export function buildConnection(
           const complete = discoveryComplete(baseMeta, isBounded, limitHit || boundHit || hasActiveSearch || hasWindow, frame, wireInfo, discoveryRows);
           const meta: ResultMeta = Object.freeze({ ...baseMeta, complete, ...(limitHit && !baseMeta.incomplete ? { incomplete: Object.freeze({ reason: "limit" as const }) } : {}) });
           finishTracked(tracker, wireInfo, bytes.byteLength, table.numRows, "none");
+          emitAfterQuery(tracker.queryId, ranQuery.sql, table.numRows, tracker.startMs);
           const out = withInspect({ column, domain: field?.domain ?? Object.freeze({}), values: Object.freeze(items), complete, readAt: nowIso, meta }, formatValueList);
           discoveryWireStats.set(out, { wireBytes: bytes.byteLength, rows: table.numRows, codec: response.codec });
           return out;
@@ -2895,7 +2934,7 @@ export function buildConnection(
   async function executeDescribe(frame: Fr, rawOptions?: DescribeOptions<Record<string, never>> & ExecOptions): Promise<Profile> {
     checkConnected();
     const opts = rawOptions ?? {};
-    frame = bindExecParams(frame, opts);
+    frame = prepareFrame(frame, opts);
     const top = opts.top === undefined ? 5 : nonNeg(opts.top, "describe({ top }) must be a non-negative integer");
     const exact = optBool(opts.exact, false, "describe({ exact })");
     const scan = optScan(opts.scan, "describe");
@@ -2903,7 +2942,7 @@ export function buildConnection(
 
     const allCols: readonly ResultColumn[] = frame.cols.length > 0
       ? frame.cols.map((c) => { const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text; return { name: c.name, typeText, dtype: parseDtype(typeText) }; })
-      : await executeSchema(frame, { ...opts, params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }, true);
+      : await executeSchema(frame, { ...opts, params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }, true, true);
 
     let targetCols = allCols;
     if (opts.columns !== undefined) {
@@ -2961,7 +3000,7 @@ export function buildConnection(
         const tracker = startTracked(queryId, compiled.planHash, "describe", "none");
         try {
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
-          const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : budget, tracker);
+          const { response, bytes, query: ranQuery } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : budget, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
           const raw = decodeRowBinaryRaw(bytes);
@@ -3006,6 +3045,7 @@ export function buildConnection(
           const complete = discoveryComplete(baseMeta, isBounded, boundHit || hasWindow, frame, wireInfo, discoveryRows);
           const approx: readonly ("distinct" | "top")[] = Object.freeze([...(exact ? [] : ["distinct"] as const), ...(top > 0 ? ["top"] as const : [])]);
           finishTracked(tracker, wireInfo, bytes.byteLength, raw.rows, "none");
+          emitAfterQuery(tracker.queryId, ranQuery.sql, raw.rows, tracker.startMs);
           const out = withInspect({ rows, columns: Object.freeze(summaries), complete, approximate: approx, readAt: nowIso, meta: Object.freeze({ ...baseMeta, complete }) }, formatProfile);
           discoveryWireStats.set(out, { wireBytes: bytes.byteLength, rows: raw.rows, codec: response.codec });
           return out;
@@ -3022,7 +3062,7 @@ export function buildConnection(
     checkConnected();
     const arrow = getArrowCodec();
     if (!arrow) notYet("Frame.toArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream encoding and decoding.');
-    const bound = bindExecParams(frame, execOptions);
+    const bound = prepareFrame(frame, execOptions);
     const budget = mergeBudget(execOptions?.budget);
     const cacheMode = validateCacheMode(execOptions?.cache);
     const codec = activeCodec();
@@ -3118,7 +3158,7 @@ export function buildConnection(
         try {
           if (shouldWriteCache) cacheMisses++;
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
-          const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", bound, signal, reqExtras, budget, tracker);
+          const { response, bytes, query: ranQuery } = await execAndRead(queryId, execQuery, codec === "row_binary", bound, signal, reqExtras, budget, tracker);
           const wireInfo = responseMeta.get(response);
           let entry: CachedArrowEntry;
           if (response.codec !== "row_binary" && response.codec !== "json_compact") {
@@ -3133,6 +3173,7 @@ export function buildConnection(
               codec: response.codec,
             };
             finishTracked(tracker, wireInfo, bytes.byteLength, rows, "none");
+            emitAfterQuery(tracker.queryId, ranQuery.sql, rows, tracker.startMs);
           } else {
             const decStart = nowTimer();
             const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, bound, compiled, wireInfo), undefined, budget.maxResultRows);
@@ -3148,6 +3189,7 @@ export function buildConnection(
               codec: response.codec,
             };
             finishTracked(tracker, wireInfo, bytes.byteLength, tbl.numRows, "none");
+            emitAfterQuery(tracker.queryId, ranQuery.sql, tbl.numRows, tracker.startMs);
           }
           if (shouldWriteCache && !writeToken?.invalidated) {
             storeCached(arrowCache, frameCache, false, execOptions?.verify, cacheKey, entry, entry.bytes.byteLength + 128, nowMs, entryTags);
@@ -3197,34 +3239,32 @@ export function buildConnection(
 
     terminal(name: string, frame: Fr, args: readonly unknown[]): unknown {
       const a0 = args[0], a1 = args[1] as ExecOptions | undefined;
-      let f = frame;
-      if (activePlugins.length > 0 && name !== "head" && name !== "show" && name !== "one" && name !== "maybeOne") {
-        try {
-          f = applyFramePlugins(frame);
-        } catch (err) {
-          return Promise.reject(err);
-        }
-      }
       switch (name) {
-        case "head": return executeHead(f, a0, a1);
-        case "show": return executeHead(f, a0, a1, 20, "show() takes a non-negative integer").then((t) => (console.log(formatTableForShow(t)), t));
-        case "one": return executeOne(f, a0 as ExecOptions | undefined);
-        case "maybeOne": return executeMaybeOne(f, a0 as ExecOptions | undefined);
-        case "scalar": return executeScalar(f, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
-        case "exists": return executeExists(f, a0 as ExecOptions | undefined);
-        case "count": return executeCount(f, a0 as ExecOptions | undefined);
-        case "stream": return executeStream(f, a0 as ExecOptions | undefined);
-        case "schema": return executeSchema(f, a0 as ExecOptions | undefined);
-        case "estimate": return executeEstimate(f, a0 as ExecOptions | undefined);
-        case "explain": return executeExplain(f, a0 as (ExecOptions & { readonly indexes?: boolean }) | undefined);
-        case "values": return executeValues(f, a0, a1 as (ValuesOptions & ExecOptions) | undefined);
-        case "describe": return executeDescribe(f, a0 as (DescribeOptions<Record<string, never>> & ExecOptions) | undefined);
-        case "toArrow": return executeToArrow(f, a0 as ExecOptions | undefined);
+        case "head": return executeHead(frame, a0, a1);
+        case "show": return executeHead(frame, a0, a1, 20, "show() takes a non-negative integer").then((t) => (console.log(formatTableForShow(t)), t));
+        case "one": return executeOne(frame, a0 as ExecOptions | undefined);
+        case "maybeOne": return executeMaybeOne(frame, a0 as ExecOptions | undefined);
+        case "scalar": return executeScalar(frame, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
+        case "exists": return executeExists(frame, a0 as ExecOptions | undefined);
+        case "count": return executeCount(frame, a0 as ExecOptions | undefined);
+        case "stream": return executeStream(frame, a0 as ExecOptions | undefined);
+        case "schema": return executeSchema(frame, a0 as ExecOptions | undefined);
+        case "estimate": return executeEstimate(frame, a0 as ExecOptions | undefined);
+        case "explain": return executeExplain(frame, a0 as (ExecOptions & { readonly indexes?: boolean }) | undefined);
+        case "values": return executeValues(frame, a0, a1 as (ValuesOptions & ExecOptions) | undefined);
+        case "describe": return executeDescribe(frame, a0 as (DescribeOptions<Record<string, never>> & ExecOptions) | undefined);
+        case "toArrow": return executeToArrow(frame, a0 as ExecOptions | undefined);
         default: return notYet(`Frame.${name}()`);
       }
     },
   };
   execTransports.set(exec, transport);
+  if (activePlugins.length > 0) {
+    execFramePlugins.set(exec, applyFramePlugins);
+    if (activePlugins.some((p) => { const cfg = getTenantRlsPluginConfig(p); return cfg !== undefined && !cfg.allowRawQuery; })) {
+      execStrictRls.set(exec, true);
+    }
+  }
 
   const OBSERVE_LIMIT = 1000;
 
@@ -3233,6 +3273,7 @@ export function buildConnection(
     tableInfo: CatalogSnapshot["tables"][number],
     opts?: ExecOptions & { readonly columns?: readonly string[] },
   ): Promise<readonly Observations[]> {
+    const prepared = prepareFrame(tblFrame, opts);
     const dimNames = new Set((tblFrame.roles().roles.dimensions ?? []).map(([name]) => name));
     let targetCols = tableInfo.columns;
     if (opts?.columns !== undefined) {
@@ -3257,7 +3298,7 @@ export function buildConnection(
     const reqExtras = transportExtras(opts);
     const customQueryId = validateQueryId(opts?.queryId);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
-    const base = boundFrame(tblFrame, discoveryRows);
+    const base = boundFrame(prepared, discoveryRows);
     const nowIso = nowClock();
     const compiled = compileForExec(base, "row_binary", nowIso);
     const settings = buildSettings(compiled, budget, true, undefined, false, opts?.settings);
@@ -3285,7 +3326,7 @@ export function buildConnection(
         const tracker = startTracked(queryId, compiled.planHash, "introspect", "none");
         try {
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras));
-          const { response, bytes } = await execAndRead(queryId, execQuery, true, tblFrame, signal, reqExtras, undefined, tracker);
+          const { response, bytes, query: ranQuery } = await execAndRead(queryId, execQuery, true, prepared, signal, reqExtras, undefined, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
           const raw = decodeRowBinaryRaw(bytes);
@@ -3326,7 +3367,7 @@ export function buildConnection(
               values = F(items);
             }
 
-            const colComplete = discoveryComplete(baseMeta, true, boundHit || listCut, tblFrame, wireInfo, discoveryRows);
+            const colComplete = discoveryComplete(baseMeta, true, boundHit || listCut, prepared, wireInfo, discoveryRows);
             const range = minVal !== null || maxVal !== null
               ? F({ ...(minVal !== null ? { min: minVal } : {}), ...(maxVal !== null ? { max: maxVal } : {}) })
               : undefined;
@@ -3342,6 +3383,7 @@ export function buildConnection(
             });
           });
           finishTracked(tracker, wireInfo, bytes.byteLength, raw.rows, "none");
+          emitAfterQuery(tracker.queryId, ranQuery.sql, raw.rows, tracker.startMs);
           return result;
         } catch (err) {
           throw failTracked(tracker, err);
@@ -3713,22 +3755,14 @@ export function buildConnection(
           }
         };
 
-        const sendTable = async (tbl: ResultTable): Promise<void> => {
-          if (tbl.numRows === 0) return;
-          for (let start = 0; start < tbl.numRows; start += batchRows) {
-            const end = Math.min(tbl.numRows, start + batchRows);
-            const slice = start === 0 && end === tbl.numRows ? tbl : tbl.slice(start, end);
-            const packed = validateTableBatch(slice, target, opts.columns);
-            if (wireFormat === "ArrowStream") {
-              const bytes = arrowCodec!.encode(packed.table);
-              await sendPayload(packed.columns, bytes, slice.numRows, "ArrowStream");
-            } else {
-              const dtypes = packed.columns.map((n) => target.schemaCols?.find((c) => c.name === n)?.dtype ?? parseDtype("String"));
-              const bytes = encodeJsonEachRow(packed.columns, packed.normalizedCols, slice.numRows, dtypes);
-              await sendPayload(packed.columns, bytes, slice.numRows, "JSONEachRow");
-            }
-          }
-        };
+        const insertPlugins = activePlugins.filter((p) => Boolean(p.transformInsert));
+        const hasInsertPlugins = insertPlugins.length > 0;
+        const orderedInsertPlugins = hasInsertPlugins
+          ? [
+              ...insertPlugins.filter((p) => !getTenantRlsPluginConfig(p)).reverse(),
+              ...insertPlugins.filter((p) => Boolean(getTenantRlsPluginConfig(p))).reverse(),
+            ]
+          : [];
 
         const sendRows = async (rows: readonly unknown[]): Promise<void> => {
           if (rows.length === 0) return;
@@ -3736,15 +3770,12 @@ export function buildConnection(
             const end = Math.min(rows.length, start + batchRows);
             let slice: readonly unknown[] = start === 0 && end === rows.length ? rows : rows.slice(start, end);
             let batchOpts: InsertOptions = opts;
-            if (activePlugins.length > 0) {
+            if (orderedInsertPlugins.length > 0) {
               const pCtx = makePluginCtx(activeSnapshot);
-              for (let i = activePlugins.length - 1; i >= 0; i--) {
-                const plugin = activePlugins[i]!;
-                if (plugin.transformInsert) {
-                  const res = plugin.transformInsert(target.label, slice as readonly Record<string, unknown>[], batchOpts, pCtx);
-                  slice = res.rows;
-                  if (res.options) batchOpts = res.options;
-                }
+              for (const plugin of orderedInsertPlugins) {
+                const res = plugin.transformInsert!(target.label, slice as readonly Record<string, unknown>[], batchOpts, pCtx);
+                slice = res.rows;
+                if (res.options) batchOpts = res.options;
               }
             }
             const packed = validateAndPackRowsWithOptions(slice, target, {
@@ -3776,13 +3807,33 @@ export function buildConnection(
           }
         };
 
+        const sendTable = async (tbl: ResultTable): Promise<void> => {
+          if (tbl.numRows === 0) return;
+          for (let start = 0; start < tbl.numRows; start += batchRows) {
+            const end = Math.min(tbl.numRows, start + batchRows);
+            const slice = start === 0 && end === tbl.numRows ? tbl : tbl.slice(start, end);
+            if (hasInsertPlugins) {
+              await sendRows(slice.toObjects());
+              continue;
+            }
+            const packed = validateTableBatch(slice, target, opts.columns);
+            if (wireFormat === "ArrowStream") {
+              const bytes = arrowCodec!.encode(packed.table);
+              await sendPayload(packed.columns, bytes, slice.numRows, "ArrowStream");
+            } else {
+              const dtypes = packed.columns.map((n) => target.schemaCols?.find((c) => c.name === n)?.dtype ?? parseDtype("String"));
+              const bytes = encodeJsonEachRow(packed.columns, packed.normalizedCols, slice.numRows, dtypes);
+              await sendPayload(packed.columns, bytes, slice.numRows, "JSONEachRow");
+            }
+          }
+        };
+
         const sendArrowBytes = async (rawBytes: Uint8Array): Promise<void> => {
           if (rawBytes.byteLength === 0) fail("E-STREAM-TRUNCATED", "ArrowStream insert payload is empty.");
           if (!arrowCodec) fail("E-CAPABILITY", 'ArrowStream insert requires "@chdf/chdf/arrow" codec.');
           const framingErr = arrowCodec.checkFraming(rawBytes);
           if (framingErr) fail("E-STREAM-TRUNCATED", framingErr);
-          const cols = opts.columns !== undefined ? resolveInsertColumns(opts.columns, target.schemaCols, [], target.label).names : [];
-          if (writer.preferredInsertFormat === "json" || opts.format === "json") {
+          if (hasInsertPlugins || writer.preferredInsertFormat === "json" || opts.format === "json") {
             const decoded = arrowCodec.decode(rawBytes, {
               queryId: "arrow-insert",
               planHash: "arrow-insert",
@@ -3796,6 +3847,7 @@ export function buildConnection(
             await sendTable(decoded);
             return;
           }
+          const cols = opts.columns !== undefined ? resolveInsertColumns(opts.columns, target.schemaCols, [], target.label).names : [];
           await sendPayload(cols, rawBytes, 0, "ArrowStream");
         };
 
@@ -3862,6 +3914,14 @@ export function buildConnection(
         rawOptions?: unknown,
       ): Promise<ExecResult> => {
         checkConnected();
+        for (const plugin of activePlugins) {
+          const rlsCfg = getTenantRlsPluginConfig(plugin);
+          if (rlsCfg && !rlsCfg.allowRawQuery) {
+            fail("E-ROLE", "tenantRlsPlugin refuses unanalyzable conn.exec() statements under mandatory tenant isolation.", {
+              suggestion: "Use conn.insert() for tenant-isolated writes, or pass { allowRawQuery: true } only for trusted admin statements.",
+            });
+          }
+        }
         const opts = (rawOptions === undefined ? {} : given(rawOptions, "exec", "signal", "queryId", "settings", "headers", "headerTimeout", "timeout", "logComment", "traceparent")) as WriteOptions;
         const writer = transportWriters.get(transport) ?? getDirectWriter(transport);
         if (!writer) {
@@ -4009,6 +4069,14 @@ export function buildConnection(
     const frozenConn = Object.freeze(conn) as unknown as Connection;
     connSnapshots.set(frozenConn, curSnapshot);
     connTransports.set(frozenConn, transport);
+    if (activePlugins.length > 0) {
+      connFramePlugins.set(frozenConn, applyFramePlugins);
+      const strictRls = activePlugins.some((p) => {
+        const cfg = getTenantRlsPluginConfig(p);
+        return cfg !== undefined && !cfg.allowRawQuery;
+      });
+      if (strictRls) connStrictRls.set(frozenConn, true);
+    }
     connRebuilders.set(frozenConn, (nextSnap: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]): Connection => {
       activeSnapshot = nextSnap;
       const effectiveRoles = nextRoles ?? roles;
@@ -4026,6 +4094,10 @@ const connSnapshots = new WeakMap<object, CatalogSnapshot>();
 const connTransports = new WeakMap<object, Transport>();
 const transportWriters = new WeakMap<object, TransportWriter>();
 const execTransports = new WeakMap<FrameExecutor, Transport>();
+const execFramePlugins = new WeakMap<FrameExecutor, (frame: Fr) => Fr>();
+const execStrictRls = new WeakMap<FrameExecutor, boolean>();
+const connFramePlugins = new WeakMap<object, (frame: Fr) => Fr>();
+const connStrictRls = new WeakMap<object, boolean>();
 const connRebuilders = new WeakMap<object, (nextSnapshot: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]) => Connection>();
 
 /** @internal Register a non-retrying write implementation for a transport (e.g. `chdb`; ADR 0238). */
@@ -4054,6 +4126,15 @@ export function registerConnectionTransport(conn: object, transport: Transport):
   connTransports.set(conn, transport);
 }
 
+/** @internal Forward snapshot and plugin metadata from an inner `Connection` onto a wrapper (`LocalConnection`; ADR 0262). */
+export function forwardConnectionMetadata(wrapper: object, inner: object): void {
+  const snap = connSnapshots.get(inner);
+  if (snap) connSnapshots.set(wrapper, snap);
+  const fp = connFramePlugins.get(inner);
+  if (fp) connFramePlugins.set(wrapper, fp);
+  if (connStrictRls.get(inner) === true) connStrictRls.set(wrapper, true);
+}
+
 /** @internal Read the underlying `Transport` for a `Connection` or `LocalConnection` (used by `chdf explain`). */
 export function connectionTransport(conn: object): Transport | undefined {
   return connTransports.get(conn);
@@ -4064,6 +4145,28 @@ export function frameTransport(frame: unknown): Transport | undefined {
   if (!(frame instanceof Fr)) return undefined;
   const ex = execOf(frame);
   return ex ? execTransports.get(ex) : undefined;
+}
+
+/** @internal Apply connection-level frame plugins (such as `tenantRlsPlugin`) to a `Frame` (used by `tableDiff` and `runDataChecks`; ADR 0262). */
+export function applyConnectionFramePlugins(conn: unknown, frame: Fr): Fr {
+  if (conn !== null && typeof conn === "object") {
+    const fn = connFramePlugins.get(conn);
+    if (fn) return fn(frame);
+  }
+  const ex = execOf(frame);
+  const exFn = ex ? execFramePlugins.get(ex) : undefined;
+  return exFn ? exFn(frame) : frame;
+}
+
+/** @internal True if `conn` (or a Frame attached to a connection) has an active strict `tenantRlsPlugin` (`!allowRawQuery`; ADR 0262). */
+export function hasStrictTenantRls(conn: unknown): boolean {
+  if (conn === null || typeof conn !== "object") return false;
+  if (connStrictRls.get(conn) === true) return true;
+  if (conn instanceof Fr) {
+    const ex = execOf(conn);
+    return ex !== undefined && execStrictRls.get(ex) === true;
+  }
+  return false;
 }
 
 export const CONNECT_URL_OPTS =

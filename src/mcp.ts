@@ -63,6 +63,7 @@ import { NONE } from "./roles.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { bindSealedParams, createSealedClient, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
+import { fixedDuration } from "./value.ts";
 
 /** MCP resource URI exposing the hash-chained ALLOW/REFUSE analytical receipts ledger when `receipts` is enabled. */
 export const MCP_RECEIPTS_RESOURCE_URI = "chdf://receipts/chain" as const;
@@ -975,41 +976,72 @@ function intersectStringLists(
   return a.filter((item) => bSet.has(item));
 }
 
+function hasAnyRequiredFilters(rf: RequestPolicy["requiredFilters"]): boolean {
+  if (rf === undefined) return false;
+  if (Array.isArray(rf)) return rf.length > 0;
+  return Object.values(rf).some((v) => Array.isArray(v) && v.length > 0);
+}
+
+function hasRequiredFiltersForTable(
+  rf: RequestPolicy["requiredFilters"],
+  database: string,
+  table: string,
+): boolean {
+  if (rf === undefined) return false;
+  if (Array.isArray(rf)) return rf.length > 0;
+  const full = `${database}.${table}`;
+  const check = (key: string): boolean => {
+    if (!Object.hasOwn(rf, key)) return false;
+    const list = (rf as Record<string, unknown>)[key];
+    return Array.isArray(list) && list.length > 0;
+  };
+  return check("*") || check(full) || check(table);
+}
+
 function mergeRequiredFilters(
   base: RequestPolicy["requiredFilters"],
   override: RequestPolicy["requiredFilters"],
-  knownTables: readonly string[],
+  _knownTables: readonly string[],
 ): RequestPolicy["requiredFilters"] {
   if (!base) return override;
   if (!override) return base;
   if (Array.isArray(base) && Array.isArray(override)) {
     return Object.freeze([...base, ...override]);
   }
-  const toMap = (
-    filters: NonNullable<RequestPolicy["requiredFilters"]>,
-    otherKeys: readonly string[],
-  ): Map<string, unknown[]> => {
+  const toMap = (filters: NonNullable<RequestPolicy["requiredFilters"]>): Map<string, unknown[]> => {
     const map = new Map<string, unknown[]>();
     if (Array.isArray(filters)) {
-      for (const tbl of new Set([...knownTables, ...otherKeys])) {
-        map.set(tbl, [...filters]);
-      }
+      if (filters.length > 0) map.set("*", [...filters]);
     } else {
       for (const [k, v] of Object.entries(filters)) {
-        if (!FORBIDDEN_KEYS.has(k)) map.set(k, [...v]);
+        if (!FORBIDDEN_KEYS.has(k) && Array.isArray(v)) map.set(k, [...v]);
       }
     }
     return map;
   };
-  const overrideKeys = Array.isArray(override) ? [] : Object.keys(override).filter((k) => !FORBIDDEN_KEYS.has(k));
-  const baseKeys = Array.isArray(base) ? [] : Object.keys(base).filter((k) => !FORBIDDEN_KEYS.has(k));
-  const baseMap = toMap(base, overrideKeys);
-  const overrideMap = toMap(override, baseKeys);
+  const baseMap = toMap(base);
+  const overrideMap = toMap(override);
   const out: Record<string, readonly unknown[]> = {};
   for (const key of new Set([...baseMap.keys(), ...overrideMap.keys()])) {
     out[key] = Object.freeze([...(baseMap.get(key) ?? []), ...(overrideMap.get(key) ?? [])]);
   }
   return Object.freeze(out) as RequestPolicy["requiredFilters"];
+}
+
+function pickStricterWindow(
+  a: RequestPolicy["maxWindow"],
+  b: RequestPolicy["maxWindow"],
+): RequestPolicy["maxWindow"] {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  try {
+    const aNs = BigInt(fixedDuration(a).ns);
+    const bNs = BigInt(fixedDuration(b).ns);
+    return bNs < aNs ? b : a;
+  } catch {
+    // Fail closed if a duration cannot be compared.
+    return a;
+  }
 }
 
 function mergeRequestPolicies(
@@ -1034,8 +1066,7 @@ function mergeRequestPolicies(
   const requiredFilters = mergeRequiredFilters(base.requiredFilters, override.requiredFilters, knownTables);
   if (requiredFilters !== undefined) merged["requiredFilters"] = requiredFilters;
   if (base.requireTimeRange || override.requireTimeRange) merged["requireTimeRange"] = true;
-  // Fail closed when both specify maxWindow (cannot widen base without duration comparison).
-  const maxWindow = base.maxWindow ?? override.maxWindow;
+  const maxWindow = pickStricterWindow(base.maxWindow, override.maxWindow);
   if (maxWindow !== undefined) merged["maxWindow"] = maxWindow;
   const maxLimit = pickMin(base.maxLimit, override.maxLimit);
   if (maxLimit !== undefined) merged["maxLimit"] = maxLimit;
@@ -1783,18 +1814,48 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     }),
   );
 
+  const redactLeafSet = new Set<string>();
+  for (const entry of redactSet) {
+    const lastDot = entry.lastIndexOf(".");
+    redactLeafSet.add(lastDot >= 0 ? entry.slice(lastDot + 1) : entry);
+  }
+
   const isRedacted = (colName: string, database?: string, table?: string): boolean => {
     if (redactSet.size === 0) return false;
-    if (redactSet.has(colName)) return true;
-    if (table && redactSet.has(`${table}.${colName}`)) return true;
-    if (database && table && redactSet.has(`${database}.${table}.${colName}`)) return true;
+    const dot = colName.lastIndexOf(".");
+    const leaf = dot >= 0 ? colName.slice(dot + 1) : colName;
+    if (redactSet.has(colName) || (leaf !== colName && redactSet.has(leaf))) return true;
+    if (table && (redactSet.has(`${table}.${colName}`) || (leaf !== colName && redactSet.has(`${table}.${leaf}`)))) return true;
+    if (database && table && (redactSet.has(`${database}.${table}.${colName}`) || (leaf !== colName && redactSet.has(`${database}.${table}.${leaf}`)))) return true;
+    return false;
+  };
+
+  type RedactTarget = { readonly database?: string; readonly table?: string };
+
+  const isRedactedForTargets = (
+    colName: string,
+    targets?: readonly RedactTarget[],
+    opaqueSource = false,
+  ): boolean => {
+    if (redactSet.size === 0) return false;
+    if (isRedacted(colName)) return true;
+    if (targets) {
+      for (const t of targets) {
+        if (isRedacted(colName, t.database, t.table)) return true;
+      }
+    }
+    if (opaqueSource) {
+      const dot = colName.lastIndexOf(".");
+      const leaf = dot >= 0 ? colName.slice(dot + 1) : colName;
+      if (redactLeafSet.has(colName) || redactLeafSet.has(leaf)) return true;
+    }
     return false;
   };
 
   const redactRows = (
     rows: Record<string, unknown>[],
-    database?: string,
-    table?: string,
+    targets?: readonly RedactTarget[],
+    opaqueSource = false,
   ): { readonly rows: Record<string, unknown>[]; readonly redactedColumns: string[] } => {
     if (rows.length === 0) return { rows, redactedColumns: [] };
     let curRows = rows;
@@ -1804,7 +1865,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         let changed = false;
         const copy: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(row)) {
-          if (isRedacted(k, database, table)) {
+          if (isRedactedForTargets(k, targets, opaqueSource)) {
             copy[k] = "[REDACTED]";
             hit.add(k);
             changed = true;
@@ -1816,9 +1877,10 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       });
     }
     if (redactFn) {
+      const primary = targets && targets.length === 1 ? targets[0] : undefined;
       const customOut = redactFn(curRows, {
-        ...(database !== undefined ? { database } : {}),
-        ...(table !== undefined ? { table } : {}),
+        ...(primary?.database !== undefined ? { database: primary.database } : {}),
+        ...(primary?.table !== undefined ? { table: primary.table } : {}),
         ...(tenantId !== undefined ? { tenantId } : {}),
         ...(tenantMeta !== undefined ? { meta: tenantMeta } : {}),
       });
@@ -2021,7 +2083,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
 
   const runFrameWithGuardrails = async (
     frame: Frame<any>,
-    opts: { readonly applyLimit?: number; readonly database?: string; readonly table?: string },
+    opts: { readonly applyLimit?: number; readonly displayLimit?: number; readonly targets?: readonly RedactTarget[] },
   ): Promise<{
     readonly rows: Record<string, unknown>[];
     readonly columns: readonly { readonly name: string; readonly type: string }[];
@@ -2032,9 +2094,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     readonly estimate: Estimate | null;
     readonly rowCount: number;
     readonly truncated: boolean;
+    readonly complete: boolean | "unknown";
     readonly redactedColumns: readonly string[];
   }> => {
-    let targetFrame = opts.applyLimit !== undefined ? frame.limit(opts.applyLimit) : frame;
+    const displayLimit = opts.applyLimit ?? opts.displayLimit ?? maxRows;
+    let targetFrame = opts.applyLimit !== undefined ? frame.limit(opts.applyLimit + 1) : frame;
     if (serverParams && typeof targetFrame.sql === "function" && typeof targetFrame.bind === "function") {
       const preCompiled = targetFrame.sql(options.now ? { now: options.now() } : {});
       const unboundNames = new Set((preCompiled.unbound ?? []).map((u) => String(u.name)));
@@ -2070,15 +2134,18 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       checkedEstimate = true;
     }
 
-    const budget = buildBudget(maxScanRows, maxScanBytes, maxRows);
+    const budget = buildBudget(maxScanRows, maxScanBytes, displayLimit + 1);
     const tbl = await attached.collect({
       budget,
       ...(checkedEstimate ? { skipEstimate: true } : {}),
     });
     const { rows: rawRows, columns } = serializeTableRows(tbl);
-    const truncated = opts.applyLimit !== undefined ? rawRows.length >= opts.applyLimit : rawRows.length > maxRows;
-    const boundedRows = rawRows.length > maxRows ? rawRows.slice(0, maxRows) : rawRows;
-    const { rows, redactedColumns } = redactRows(boundedRows, opts.database, opts.table);
+    const hitProbe = rawRows.length > displayLimit;
+    const metaComplete = tbl.meta.complete;
+    const truncated = hitProbe || metaComplete === false;
+    const complete: boolean | "unknown" = truncated ? false : metaComplete;
+    const boundedRows = hitProbe ? rawRows.slice(0, displayLimit) : rawRows;
+    const { rows, redactedColumns } = redactRows(boundedRows, opts.targets);
     return {
       rows,
       columns,
@@ -2089,6 +2156,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       estimate: est,
       rowCount: rows.length,
       truncated,
+      complete,
       redactedColumns,
     };
   };
@@ -2284,7 +2352,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     if (typeof rawTable !== "string" || !rawTable.trim()) fail("E-TYPE", "sample_column_values requires a non-empty `table`.");
     if (typeof column !== "string" || !column.trim()) fail("E-TYPE", "sample_column_values requires a non-empty `column`.");
     const reqLimit = args["limit"] !== undefined ? parsePositiveIntOption(args["limit"], "limit") : DEFAULT_SAMPLE_LIMIT;
-    const effectiveLimit = Math.min(reqLimit, maxRows);
+    const limitCap = effectivePolicy.maxLimit !== undefined ? Math.min(maxRows, effectivePolicy.maxLimit) : maxRows;
+    const effectiveLimit = Math.min(reqLimit, limitCap);
     const search = args["search"] !== undefined
       ? (typeof args["search"] === "string" ? args["search"] : fail("E-TYPE", "search must be a string."))
       : undefined;
@@ -2296,6 +2365,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     );
     if (!tableAllowed(effectivePolicy.allowTables, database, table)) {
       fail("E-ROLE", `Table "${database}.${table}" is not permitted by policy.allowTables.`);
+    }
+    if (hasRequiredFiltersForTable(effectivePolicy.requiredFilters, database, table)) {
+      fail("E-ROLE", `sample_column_values is not permitted on "${database}.${table}" while policy.requiredFilters is active; use query_semantic_model.`);
     }
     if (isRedacted(column, database, table)) {
       fail("E-ROLE", `Column "${database}.${table}.${column}" is redacted by server policy.`);
@@ -2333,7 +2405,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       .groupBy(column)
       .agg(() => ({ [countAlias]: count() }))
       .sortBy(descSpec(countAlias) as never)
-      .limit(effectiveLimit);
+      .limit(effectiveLimit + 1);
 
     const attached = options.conn.attach(aggFrame);
     let est: Estimate | null = null;
@@ -2343,18 +2415,23 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       checkScanCircuitBreaker(est as Estimate & { bytes?: bigint | number }, maxScanRows, maxScanBytes);
       checkedEstimate = true;
     }
-    const budget = buildBudget(maxScanRows, maxScanBytes, effectiveLimit);
+    const budget = buildBudget(maxScanRows, maxScanBytes, effectiveLimit + 1);
     const tbl = await attached.collect({
       budget,
       ...(checkedEstimate ? { skipEstimate: true } : {}),
     });
-    const { rows } = serializeTableRows(tbl);
+    const { rows: rawRows } = serializeTableRows(tbl);
+    const hitProbe = rawRows.length > effectiveLimit;
+    const rows = hitProbe ? rawRows.slice(0, effectiveLimit) : rawRows;
+    const truncated = hitProbe || tbl.meta.complete === false;
+    const complete: boolean | "unknown" = truncated ? false : tbl.meta.complete;
     return {
       table: `${database}.${table}`,
       column,
       values: rows.map((r) => ({ value: r[column] ?? null, count: r[countAlias] ?? 0 })),
       count: rows.length,
-      truncated: rows.length >= effectiveLimit,
+      truncated,
+      complete,
       ...(est ? { estimate: toJsonSafe(est) } : {}),
     };
   };
@@ -2373,6 +2450,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     );
     if (!tableAllowed(effectivePolicy.allowTables, database, table)) {
       fail("E-ROLE", `Table "${database}.${table}" is not permitted by policy.allowTables.`);
+    }
+    if (hasRequiredFiltersForTable(effectivePolicy.requiredFilters, database, table)) {
+      fail("E-ROLE", `profile_table is not permitted on "${database}.${table}" while policy.requiredFilters is active; use query_semantic_model.`);
     }
     const frame = handle as Frame<any>;
     const fInfo = frame.info();
@@ -2504,16 +2584,28 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       });
     }
 
-    const reqWithLimit =
-      validation.value.limit === undefined
-        ? { ...validation.value, limit: effectivePolicy.maxLimit ?? maxRows }
-        : validation.value;
-    const frame = fromRequest(model, reqWithLimit, effectivePolicy);
-    const dot = reqWithLimit.from.indexOf(".");
-    const dbPart = dot >= 0 ? reqWithLimit.from.slice(0, dot) : undefined;
-    const tblPart = dot >= 0 ? reqWithLimit.from.slice(dot + 1) : reqWithLimit.from;
+    const limitCap = effectivePolicy.maxLimit !== undefined ? Math.min(maxRows, effectivePolicy.maxLimit) : maxRows;
+    const effectiveLimit = Math.min(validation.value.limit ?? limitCap, limitCap);
+    const probeRequest = { ...validation.value, limit: effectiveLimit + 1 };
+    const probePolicy: RequestPolicy =
+      effectivePolicy.maxLimit !== undefined
+        ? { ...effectivePolicy, maxLimit: effectiveLimit + 1 }
+        : effectivePolicy;
+    const frame = fromRequest(model, probeRequest, probePolicy);
+    const dot = validation.value.from.indexOf(".");
+    const dbPart = dot >= 0 ? validation.value.from.slice(0, dot) : undefined;
+    const tblPart = dot >= 0 ? validation.value.from.slice(dot + 1) : validation.value.from;
+    const planTargets: RedactTarget[] = [];
+    if (typeof frame.toIR === "function") {
+      try {
+        for (const pt of collectPlanTables(frame.toIR())) planTargets.push(pt);
+      } catch {
+        // Fallback to primary table below if toIR fails on a mock frame.
+      }
+    }
+    if (planTargets.length === 0) planTargets.push({ database: dbPart, table: tblPart });
 
-    const res = await runFrameWithGuardrails(frame, { database: dbPart, table: tblPart });
+    const res = await runFrameWithGuardrails(frame, { displayLimit: effectiveLimit, targets: planTargets });
     return {
       model: modelName,
       rows: res.rows,
@@ -2527,6 +2619,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       estimate: res.estimate ? toJsonSafe(res.estimate) : null,
       rowCount: res.rowCount,
       truncated: res.truncated,
+      complete: res.complete,
       ...(tenantId !== undefined ? { tenantId } : {}),
       ...(res.redactedColumns.length > 0 ? { redactedColumns: res.redactedColumns } : {}),
     };
@@ -2542,8 +2635,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     if (!("plan" in args) || args["plan"] === undefined) {
       fail("E-TYPE", "query_safe_plan requires a `plan` JSON IR object.");
     }
-    const requestedLimit = args["limit"] !== undefined ? parsePositiveIntOption(args["limit"], "limit") : maxRows;
-    const effectiveLimit = Math.min(requestedLimit, maxRows);
+    const limitCap = effectivePolicy.maxLimit !== undefined ? Math.min(maxRows, effectivePolicy.maxLimit) : maxRows;
+    const requestedLimit = args["limit"] !== undefined ? parsePositiveIntOption(args["limit"], "limit") : limitCap;
+    const effectiveLimit = Math.min(requestedLimit, limitCap);
 
     const plan = loadPlan(args["plan"], {
       mode: "safe",
@@ -2555,14 +2649,20 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
 
     if (!options.conn) fail("E-OFFLINE", "query_safe_plan requires a live `conn` on the MCP server.");
     const planTables = collectPlanTables(plan);
+    if (
+      hasAnyRequiredFilters(effectivePolicy.requiredFilters) &&
+      (Array.isArray(effectivePolicy.requiredFilters) ||
+        planTables.length === 0 ||
+        planTables.some((pt) => hasRequiredFiltersForTable(effectivePolicy.requiredFilters, pt.database, pt.table)))
+    ) {
+      fail("E-ROLE", "query_safe_plan is not permitted when policy.requiredFilters is active; use query_semantic_model or run_sealed_query.");
+    }
+
     let boundFrame = options.conn.frame(plan as never);
     let alreadyBounded = plan.root.kind === "limit" && plan.root.n <= effectiveLimit;
     if (extraFilters && extraFilters.length > 0) {
-      if (effectivePolicy.requiredFilters) {
-        fail("E-ROLE", "safe_plan drilldown is not permitted when policy.requiredFilters is active; use semantic or sealed source.");
-      }
       for (const f of extraFilters) {
-        if (isRedacted(f.col) || planTables.some((pt) => isRedacted(f.col, pt.database, pt.table))) {
+        if (isRedactedForTargets(f.col, planTables)) {
           fail("E-ROLE", `Column ${JSON.stringify(f.col)} is redacted by server policy and cannot be filtered in drilldown.`);
         }
       }
@@ -2571,10 +2671,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       );
       alreadyBounded = false;
     }
-    const singleTable = planTables.length === 1 ? planTables[0] : undefined;
     const res = await runFrameWithGuardrails(boundFrame, {
-      ...(alreadyBounded ? {} : { applyLimit: effectiveLimit }),
-      ...(singleTable ? { database: singleTable.database, table: singleTable.table } : {}),
+      ...(alreadyBounded ? { displayLimit: effectiveLimit } : { applyLimit: effectiveLimit }),
+      targets: planTables,
     });
     return {
       rows: res.rows,
@@ -2588,12 +2687,16 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       estimate: res.estimate ? toJsonSafe(res.estimate) : null,
       rowCount: res.rowCount,
       truncated: res.truncated,
+      complete: res.complete,
       ...(tenantId !== undefined ? { tenantId } : {}),
       ...(res.redactedColumns.length > 0 ? { redactedColumns: res.redactedColumns } : {}),
     };
   };
 
-  const handleRunSealedQuery = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+  const handleRunSealedQuery = async (
+    args: Record<string, unknown>,
+    limitOverride?: number,
+  ): Promise<Record<string, unknown>> => {
     if (!hasManifest) {
       fail("E-CAPABILITY", "No sealed manifest or sealedClient is configured on this MCP server.");
     }
@@ -2610,6 +2713,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     const rawParams = args["params"] === undefined ? {} : args["params"];
     if (!isPlain(rawParams)) fail("E-TYPE", "run_sealed_query `params` must be a plain object.");
     assertNoForbiddenKeys(rawParams, "params");
+
+    const limitCap = effectivePolicy.maxLimit !== undefined ? Math.min(maxRows, effectivePolicy.maxLimit) : maxRows;
+    const effectiveLimit = limitOverride !== undefined ? Math.min(limitOverride, limitCap) : limitCap;
 
     if (serverParams) {
       for (const k of Object.keys(rawParams)) {
@@ -2632,6 +2738,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         if (!spec.serverOnly) bindInput[k] = v;
       }
     }
+    const serverOnlySpecs = entry.parameters.filter((p) => p.serverOnly);
     const sealedCall = bindSealedParams(entry, bindInput);
 
     let resultData: Table | readonly Record<string, unknown>[];
@@ -2643,13 +2750,26 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       if (!tr) {
         fail("E-OFFLINE", "No underlying transport is attached to `conn` for direct sealed manifest execution.");
       }
-      const present = new Set<string>(sealedCall.params.map((p) => p.name));
+      let directCall = sealedCall;
+      if (serverOnlySpecs.length > 0) {
+        for (const sp of serverOnlySpecs) {
+          if (sp.required && !(serverParams && Object.hasOwn(serverParams, sp.name))) {
+            fail("E-ROLE", `Required serverOnly parameter ${JSON.stringify(sp.name)} on ${JSON.stringify(entry.alias)} is missing from serverParams.`);
+          }
+        }
+        const relaxedEntry = {
+          ...entry,
+          parameters: entry.parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true as const } : {}) })),
+        };
+        directCall = bindSealedParams(relaxedEntry as SealedEntry, executorParams);
+      }
+      const present = new Set<string>(directCall.params.map((p) => p.name));
       const omitted = entry.parameters
-        .filter((p) => !p.required && !p.serverOnly && !present.has(p.name))
+        .filter((p) => !p.required && !present.has(p.name))
         .map((p) => ({ name: p.name, type: p.type, required: false, many: Boolean(p.many) }));
       const directSettings: readonly (readonly [string, string])[] = [
         ...entry.settings,
-        ["max_result_rows", String(maxRows + 1)],
+        ["max_result_rows", String(effectiveLimit + 1)],
         ["result_overflow_mode", "break"],
       ];
       const compiledLike = {
@@ -2659,7 +2779,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         sql: entry.sql,
         wireSql: `${entry.sql} FORMAT RowBinaryWithNamesAndTypes`,
         codec: "row_binary" as const,
-        params: sealedCall.params,
+        params: directCall.params,
         unbound: omitted,
         settings: directSettings,
         opaque: [],
@@ -2688,19 +2808,28 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       }
       resultData = outRows;
     } else {
+      if (serverOnlySpecs.length > 0) {
+        fail("E-ROLE", `run_sealed_query cannot enforce serverOnly parameter(s) (${serverOnlySpecs.map((p) => p.name).join(", ")}) via sealedClient/sealedUrl; configure sealedExecutor or server-side authorize.`);
+      }
       const client = getSealedClient();
       if (!client) {
         fail("E-OFFLINE", "run_sealed_query requires `sealedExecutor`, `sealedClient`, `sealedUrl`, or a `conn` with a `direct` manifest.");
       }
-      resultData = await client.run(entry.alias, rawParams as Readonly<Record<string, BindValue>>, {
-        budget: { maxResultRows: maxRows },
+      resultData = await client.run(entry.alias, bindInput, {
+        budget: { maxResultRows: effectiveLimit + 1 },
       });
     }
 
     const { rows: rawRows, columns } = serializeTableRows(resultData);
-    const truncated = rawRows.length > maxRows;
-    const bounded = truncated ? rawRows.slice(0, maxRows) : rawRows;
-    const { rows, redactedColumns } = redactRows(bounded);
+    const resultMetaComplete: boolean | "unknown" =
+      !Array.isArray(resultData) && resultData !== null && typeof resultData === "object" && "meta" in resultData
+        ? (resultData as Table).meta.complete
+        : true;
+    const hitLimit = rawRows.length > effectiveLimit;
+    const truncated = hitLimit || resultMetaComplete === false;
+    const complete: boolean | "unknown" = truncated ? false : resultMetaComplete;
+    const bounded = hitLimit ? rawRows.slice(0, effectiveLimit) : rawRows;
+    const { rows, redactedColumns } = redactRows(bounded, undefined, true);
     const outCols = directColumns ?? (columns.length > 0 ? columns : entry.columns.map((c) => ({ name: c.name, type: c.type })));
     return {
       query: entry.alias,
@@ -2709,6 +2838,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       columns: outCols,
       rowCount: rows.length,
       truncated,
+      complete,
       ...(tenantId !== undefined ? { tenantId } : {}),
       ...(redactedColumns.length > 0 ? { redactedColumns } : {}),
     };
@@ -2846,8 +2976,15 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       const dot = fromStr.indexOf(".");
       const dbPart = dot >= 0 ? fromStr.slice(0, dot) : undefined;
       const tblPart = dot >= 0 ? fromStr.slice(dot + 1) : fromStr || undefined;
+      const semTargets: RedactTarget[] = [{ database: dbPart, table: tblPart }];
+      try {
+        const { model } = resolveModel(args["model"]);
+        for (const td of model.describe().tables) semTargets.push({ database: td.database, table: td.table });
+      } catch {
+        // Model resolution errors will be surfaced by handleQuerySemanticModel.
+      }
       for (const f of addedFilters) {
-        if (isRedacted(f.col, dbPart, tblPart)) {
+        if (isRedactedForTargets(f.col, semTargets)) {
           fail("E-ROLE", `Column ${JSON.stringify(f.col)} is redacted by server policy and cannot be filtered in drilldown.`);
         }
       }
@@ -2876,7 +3013,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       });
       return {
         ...out,
-        complete: out["truncated"] !== true,
+        complete: out["complete"] !== undefined ? out["complete"] : out["truncated"] !== true,
         drilldown: { source, appliedFilters: appliedMeta },
       };
     }
@@ -2889,23 +3026,26 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       assertNoForbiddenKeys(baseParams, "params");
       const mergedParams: Record<string, unknown> = { ...baseParams };
       for (const f of addedFilters) {
-        if (isRedacted(f.col)) {
+        if (isRedactedForTargets(f.col, undefined, true)) {
           fail("E-ROLE", `Column ${JSON.stringify(f.col)} is redacted by server policy and cannot be filtered in drilldown.`);
         }
         mergedParams[f.col] = f.value;
       }
-      const out = await handleRunSealedQuery({
-        query: args["query"],
-        params: mergedParams,
-      });
+      const out = await handleRunSealedQuery(
+        {
+          query: args["query"],
+          params: mergedParams,
+        },
+        effectiveLimit,
+      );
       return {
         ...out,
-        complete: out["truncated"] !== true,
+        complete: out["complete"] !== undefined ? out["complete"] : out["truncated"] !== true,
         drilldown: { source, appliedFilters: appliedMeta },
       };
     }
 
-    if (effectivePolicy.requiredFilters) {
+    if (hasAnyRequiredFilters(effectivePolicy.requiredFilters)) {
       fail("E-ROLE", "safe_plan drilldown is not permitted when policy.requiredFilters is active; use semantic or sealed source.");
     }
     const out = await handleQuerySafePlan(
@@ -2914,7 +3054,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     );
     return {
       ...out,
-      complete: out["truncated"] !== true,
+      complete: out["complete"] !== undefined ? out["complete"] : out["truncated"] !== true,
       drilldown: { source, appliedFilters: appliedMeta },
     };
   };
@@ -3013,7 +3153,12 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       return { uri, mimeType: "application/json", text: JSON.stringify(toJsonSafe(payload), null, 2) };
     }
     if (uri.startsWith("chdf://models/")) {
-      const mName = decodeURIComponent(uri.slice("chdf://models/".length));
+      let mName: string;
+      try {
+        mName = decodeURIComponent(uri.slice("chdf://models/".length));
+      } catch {
+        fail("E-NAME", `Malformed semantic model resource URI ${JSON.stringify(uri)}.`);
+      }
       const model = modelsMap.get(mName);
       if (!model) fail("E-NAME", `Unknown semantic model resource ${JSON.stringify(uri)}.`);
       const desc = model.describe();
@@ -3044,6 +3189,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     if (uri === MCP_RECEIPTS_RESOURCE_URI) {
       if (!receiptLedger) fail("E-NAME", `Resource ${JSON.stringify(uri)} is not available (receipts option is not enabled).`);
       const exported = receiptLedger.export();
+      if (tenantId !== undefined && exported.receipts.some((r) => r.tenantId !== tenantId)) {
+        fail("E-ROLE", `Refusing cross-tenant receipt chain read on ${MCP_RECEIPTS_RESOURCE_URI}: ledger contains entries outside tenant ${JSON.stringify(tenantId)}.`);
+      }
       const hasEd25519 = exported.receipts.some((r) => r.algorithm === "ed25519");
       const verification = hasEd25519
         ? { ok: null, asyncVerificationRequired: true, count: exported.count, headHash: exported.headHash }
@@ -3088,6 +3236,19 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
 
   // ---- Tool Dispatch ---------------------------------------------------------------------------
 
+  const finishAuditedTool = async (
+    name: string,
+    args: unknown,
+    payload: Record<string, unknown>,
+  ): Promise<McpToolResult> => {
+    try {
+      await recordToolReceipt(name, "ALLOW", args, payload);
+    } catch (auditErr) {
+      return makeToolError(formatErrorPayload(auditErr));
+    }
+    return makeToolSuccess(payload);
+  };
+
   const callTool = async (name: string, rawArgs: unknown = {}): Promise<McpToolResult> => {
     try {
       if (typeof name !== "string" || !name) fail("E-TYPE", "tools/call requires a non-empty string `name`.");
@@ -3106,32 +3267,20 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           return makeToolSuccess(await handleProfileTable(args));
         case "search_chdf_guide":
           return makeToolSuccess(handleSearchChdfGuide(args));
-        case "query_semantic_model": {
-          const payload = await handleQuerySemanticModel(args);
-          await recordToolReceipt(name, "ALLOW", args, payload);
-          return makeToolSuccess(payload);
-        }
-        case "query_safe_plan": {
-          const payload = await handleQuerySafePlan(args);
-          await recordToolReceipt(name, "ALLOW", args, payload);
-          return makeToolSuccess(payload);
-        }
-        case "run_sealed_query": {
-          const payload = await handleRunSealedQuery(args);
-          await recordToolReceipt(name, "ALLOW", args, payload);
-          return makeToolSuccess(payload);
-        }
+        case "query_semantic_model":
+          return await finishAuditedTool(name, args, await handleQuerySemanticModel(args));
+        case "query_safe_plan":
+          return await finishAuditedTool(name, args, await handleQuerySafePlan(args));
+        case "run_sealed_query":
+          return await finishAuditedTool(name, args, await handleRunSealedQuery(args));
         case "list_verified_queries":
           if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
           return makeToolSuccess(handleListVerifiedQueries(args));
         case "match_verified_query":
           if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
           return makeToolSuccess(handleMatchVerifiedQuery(args));
-        case "chdf_app_drilldown": {
-          const payload = await handleAppDrilldown(args);
-          await recordToolReceipt(name, "ALLOW", args, payload);
-          return makeToolSuccess(payload);
-        }
+        case "chdf_app_drilldown":
+          return await finishAuditedTool(name, args, await handleAppDrilldown(args));
         default:
           return makeToolError({
             code: "E-NAME",
@@ -3145,7 +3294,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           ? (err as { _mcpPayload: Record<string, unknown> })._mcpPayload
           : formatErrorPayload(err);
       if (typeof name === "string" && AUDITED_RECEIPT_TOOLS.has(name)) {
-        await recordToolReceipt(name, "REFUSE", rawArgs, errorPayload);
+        try {
+          await recordToolReceipt(name, "REFUSE", rawArgs, errorPayload);
+        } catch {
+          // Never mask tool errors or reject out of callTool if receipt persistence fails.
+        }
       }
       return makeToolError(errorPayload);
     }
@@ -3418,7 +3571,9 @@ export async function serveMcpStdio(options: McpStdioOptions = {}): Promise<void
     while (nl >= 0) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
-      chain = chain.then(() => processLine(line));
+      chain = chain.then(() => processLine(line)).catch(() => {
+        // Isolate per-line I/O or handler errors so subsequent stdio messages are still processed.
+      });
       nl = buffer.indexOf("\n");
     }
   };
@@ -3427,7 +3582,9 @@ export async function serveMcpStdio(options: McpStdioOptions = {}): Promise<void
     const tail = buffer + decoder.decode();
     buffer = "";
     if (tail.trim()) {
-      chain = chain.then(() => processLine(tail));
+      chain = chain.then(() => processLine(tail)).catch(() => {
+        // Keep flushTail resilient to individual line errors.
+      });
     }
     await chain;
   };
@@ -3725,26 +3882,39 @@ function formatOAuthWwwAuthenticate(
   return parts.join(", ");
 }
 
-/** Create a WinterCG Web-Fetch Streamable HTTP MCP handler (`(req: Request) => Promise<Response>`, decisions 0237, 0244). */
+/** Create a WinterCG Web-Fetch Streamable HTTP MCP handler (`(req: Request) => Promise<Response>`, decisions 0237, 0244, 0262). */
 export function createMcpHandler(options: McpHandlerOptions = {}): (request: Request) => Promise<Response> {
-  const effectiveOptions: McpHandlerOptions =
-    options.receipts && !options.receipts.ledger
-      ? {
-          ...options,
-          receipts: {
-            ...options.receipts,
-            ledger: createReceiptLedger({
-              ...(options.receipts.genesisHash !== undefined ? { genesisHash: options.receipts.genesisHash } : {}),
-              ...(options.receipts.algorithm !== undefined ? { algorithm: options.receipts.algorithm } : {}),
-              ...(options.receipts.key !== undefined ? { key: options.receipts.key } : {}),
-              ...(options.receipts.privateKey !== undefined ? { privateKey: options.receipts.privateKey } : {}),
-              ...(options.receipts.publicKey !== undefined ? { publicKey: options.receipts.publicKey } : {}),
-              ...(options.receipts.keyId !== undefined ? { keyId: options.receipts.keyId } : {}),
-              ...(options.receipts.maxEntries !== undefined ? { maxEntries: options.receipts.maxEntries } : {}),
-            }),
-          },
-        }
-      : options;
+  const autoManageLedgers = Boolean(options.receipts && !options.receipts.ledger && options.authorize !== undefined);
+  const makeManagedLedger = (): ReceiptLedger =>
+    createReceiptLedger({
+      ...(options.receipts?.genesisHash !== undefined ? { genesisHash: options.receipts.genesisHash } : {}),
+      ...(options.receipts?.algorithm !== undefined ? { algorithm: options.receipts.algorithm } : {}),
+      ...(options.receipts?.key !== undefined ? { key: options.receipts.key } : {}),
+      ...(options.receipts?.privateKey !== undefined ? { privateKey: options.receipts.privateKey } : {}),
+      ...(options.receipts?.publicKey !== undefined ? { publicKey: options.receipts.publicKey } : {}),
+      ...(options.receipts?.keyId !== undefined ? { keyId: options.receipts.keyId } : {}),
+      ...(options.receipts?.maxEntries !== undefined ? { maxEntries: options.receipts.maxEntries } : {}),
+    });
+  const tenantLedgers = autoManageLedgers ? new Map<string, ReceiptLedger>() : undefined;
+  const getTenantLedger = (tid: string | undefined): ReceiptLedger | undefined => {
+    if (!autoManageLedgers) return options.receipts?.ledger;
+    if (tid === undefined) return makeManagedLedger();
+    let ledger = tenantLedgers!.get(tid);
+    if (!ledger) {
+      ledger = makeManagedLedger();
+      tenantLedgers!.set(tid, ledger);
+    }
+    return ledger;
+  };
+  const effectiveOptions: McpHandlerOptions = autoManageLedgers
+    ? {
+        ...options,
+        receipts: {
+          ...options.receipts!,
+          ledger: makeManagedLedger(),
+        },
+      }
+    : options;
   const server = createMcpServer(effectiveOptions);
   const cors = resolveCors(options.cors);
   const oauth = validateOAuthOptions(options.oauth);
@@ -3885,7 +4055,18 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
             throw new Error("authorize() must return void, a Response, or a plain McpAuthContext object.");
           }
           if (hasAuthContextOverrides(authOut)) {
-            activeServer = createMcpServer(mergeAuthServerOptions(effectiveOptions, authOut));
+            const mergedOpts = mergeAuthServerOptions(effectiveOptions, authOut);
+            const scopedOpts: McpServerOptions =
+              autoManageLedgers && options.receipts
+                ? {
+                    ...mergedOpts,
+                    receipts: {
+                      ...options.receipts,
+                      ledger: getTenantLedger(mergedOpts.tenantId)!,
+                    },
+                  }
+                : mergedOpts;
+            activeServer = createMcpServer(scopedOpts);
           }
         }
       } catch (err) {

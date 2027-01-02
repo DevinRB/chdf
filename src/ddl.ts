@@ -670,6 +670,38 @@ function renderColumnDefinition(col: {
   return parts.join(" ");
 }
 
+const SAFE_ENGINE_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function formatGranularity(granularity: unknown, label: string): string {
+  if (granularity === undefined) return "";
+  if (typeof granularity !== "number" || !Number.isSafeInteger(granularity) || granularity < 1) {
+    fail("E-TYPE", `${label} granularity must be a positive integer, got ${JSON.stringify(granularity)}.`);
+  }
+  return ` GRANULARITY ${granularity}`;
+}
+
+function validateEngineBase(rawEngine: unknown, label: string): string {
+  if (typeof rawEngine !== "string") {
+    fail("E-NAME", `${label} engine must be a non-empty identifier string, got ${JSON.stringify(rawEngine)}.`);
+  }
+  const trimmed = rawEngine.trim();
+  const baseMatch = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(trimmed);
+  if (!baseMatch || !SAFE_ENGINE_RE.test(baseMatch[1]!)) {
+    fail("E-NAME", `${label} engine ${JSON.stringify(rawEngine)} is not a valid ClickHouse engine identifier.`);
+  }
+  const rest = trimmed.slice(baseMatch[1]!.length).trim();
+  if (rest.length > 0) {
+    if (!rest.startsWith("(") || !rest.endsWith(")")) {
+      fail("E-NAME", `${label} engine ${JSON.stringify(rawEngine)} contains invalid trailing tokens.`);
+    }
+    const safeRest = assertSafeSqlFragment(rest, `${label} engine arguments`);
+    if (stripOuterParensIfBalanced(safeRest) === safeRest) {
+      fail("E-NAME", `${label} engine ${JSON.stringify(rawEngine)} contains invalid trailing tokens.`);
+    }
+  }
+  return baseMatch[1]!;
+}
+
 function renderTableDefDdl(def: NormalizedTableDef, options: ToDdlOptions = {}): string {
   const ifNotExists = options.ifNotExists !== false;
   const cluster = validateOnCluster(options.onCluster);
@@ -681,7 +713,7 @@ function renderTableDefDdl(def: NormalizedTableDef, options: ToDdlOptions = {}):
   }
   for (const idx of def.indexes) {
     const expr = quoteIfColumn(idx.expression, colSet);
-    const gran = idx.granularity !== undefined ? ` GRANULARITY ${idx.granularity}` : "";
+    const gran = formatGranularity(idx.granularity, `Index ${idx.name}`);
     body.push(`INDEX ${quote(idx.name)} ${expr} TYPE ${idx.type}${gran}`);
   }
   for (const proj of def.projections) {
@@ -1152,7 +1184,7 @@ function renderTableInfoDdl(
   }
   for (const idx of table.skipIndexes ?? []) {
     const expr = quoteIfColumn(idx.expression, colSet);
-    const gran = idx.granularity !== undefined ? ` GRANULARITY ${idx.granularity}` : "";
+    const gran = formatGranularity(idx.granularity, `Index ${idx.name}`);
     body.push(`INDEX ${quote(idx.name)} ${expr} TYPE ${assertSafeSqlFragment(idx.type, `Index ${idx.name}`)}${gran}`);
   }
   for (const proj of table.projections ?? []) {
@@ -1164,6 +1196,7 @@ function renderTableInfoDdl(
     body.push(`PROJECTION ${quote(proj.name)} (SELECT *${orderClause})`);
   }
 
+  validateEngineBase(table.engine, `${db}.${table.table}`);
   let engineName = options.localEngines ? mapToLocalEngine(table.engine) : table.engine.trim();
   if (
     options.localEngines &&
@@ -1172,7 +1205,7 @@ function renderTableInfoDdl(
     skippedReasons.push(`${db}.${table.table}: mapped ${table.engine} to ${options.fallbackEngine} (sign/version columns absent in CatalogSnapshot)`);
     engineName = options.fallbackEngine;
   }
-  const engineBase = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(engineName)?.[1] ?? engineName;
+  const engineBase = validateEngineBase(engineName, `${db}.${table.table}`);
   const cluster = validateOnCluster(options.onCluster);
 
   const lines: string[] = [
@@ -1672,6 +1705,7 @@ export function planMigration(
       granularity: idx.granularity,
     });
     for (const [name, idx] of [...iB.entries()].sort(([a], [b]) => cmpStr(a, b))) {
+      const gran = formatGranularity(idx.granularity, `Index ${name}`);
       const prev = iA.get(name);
       if (prev && stableValue(normIndex(prev)) === stableValue(normIndex(idx))) continue;
       if (prev) {
@@ -1690,7 +1724,6 @@ export function planMigration(
           continue;
         }
       }
-      const gran = idx.granularity !== undefined ? ` GRANULARITY ${idx.granularity}` : "";
       addMetaOps.push(
         F({
           kind: "add_index",

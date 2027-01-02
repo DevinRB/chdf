@@ -3220,7 +3220,7 @@ function validateWhereExpr(
   return normalized;
 }
 
-/** Resolve policy.requiredFilters (flat list or per-table map) for a target table and validate them (L11). */
+/** Resolve policy.requiredFilters (flat list or per-table map with optional `"*"` global key) for a target table and validate them (L11). */
 function resolveRequiredFilters(
   internals: ModelInternals,
   entry: ModelTableEntry,
@@ -3229,18 +3229,27 @@ function resolveRequiredFilters(
   const rf = policy?.requiredFilters;
   if (rf === undefined) return [];
   const fullName = tableKey(entry.database, entry.table);
-  let rawList: unknown;
+  let rawList: unknown[];
   if (Array.isArray(rf)) {
     rawList = rf;
   } else {
     const map = Object.fromEntries(plainEntries(rf, "RequestPolicy.requiredFilters", "E-IR"));
-    rawList = map[fullName] ?? map[entry.table];
-    if (rawList === undefined) return [];
-    if (!Array.isArray(rawList)) fail("E-IR", `RequestPolicy.requiredFilters for ${JSON.stringify(fullName)} must be a list.`);
+    const combined: unknown[] = [];
+    const appendKey = (key: string): void => {
+      const val = map[key];
+      if (val === undefined) return;
+      if (!Array.isArray(val)) fail("E-IR", `RequestPolicy.requiredFilters for ${JSON.stringify(key)} must be a list.`);
+      combined.push(...val);
+    };
+    appendKey("*");
+    if (map[fullName] !== undefined) appendKey(fullName);
+    else if (map[entry.table] !== undefined) appendKey(entry.table);
+    if (combined.length === 0) return [];
+    rawList = combined;
   }
   const counter = { count: 0 };
   return Object.freeze(
-    (rawList as unknown[]).map((c, i) =>
+    rawList.map((c, i) =>
       validateWhereExpr(c, `RequestPolicy.requiredFilters[${i}]`, (col, at) => validateColumnOrPath(internals, entry, col, undefined, at, "none"), counter),
     ),
   );

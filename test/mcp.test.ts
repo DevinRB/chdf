@@ -304,7 +304,14 @@ test("L8, L11, L12, L13 [fixture]: all 8 MCP tools enforce guardrails against em
     assert.equal(sampled.isError, undefined);
     const vals = sampled.structuredContent?.["values"] as { value: string; count: number }[];
     assert.equal(vals.length, 3);
-    assert.equal(sampled.structuredContent?.["truncated"], true);
+    assert.equal(sampled.structuredContent?.["truncated"], false);
+    assert.equal(sampled.structuredContent?.["complete"], true);
+
+    const sampledTrunc = await server.callTool("sample_column_values", { table: "analytics.trades", column: "symbol", limit: 2 });
+    assert.equal(sampledTrunc.isError, undefined);
+    assert.equal((sampledTrunc.structuredContent?.["values"] as unknown[]).length, 2);
+    assert.equal(sampledTrunc.structuredContent?.["truncated"], true);
+    assert.equal(sampledTrunc.structuredContent?.["complete"], false);
 
     const sampledSearch = await server.callTool("sample_column_values", { table: "analytics.trades", column: "symbol", search: "NV' OR 1=1--" });
     assert.equal(sampledSearch.isError, undefined);
