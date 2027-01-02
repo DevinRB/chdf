@@ -1171,7 +1171,13 @@ function buildSemanticModelJsonSchema(
     description: "Maximum rows returned.",
   });
   setProp(reqProps, "offset", { type: "integer", minimum: 0 });
-  setProp(reqProps, "cursor", { type: "object", additionalProperties: true, description: "Keyset pagination cursor matching orderBy keys." });
+  setProp(reqProps, "cursor", {
+    anyOf: [
+      { type: "string", minLength: 1 },
+      { type: "object", additionalProperties: true },
+    ],
+    description: "Keyset pagination cursor (opaque base64url token from Table.nextCursor() or key-value object matching orderBy keys).",
+  });
   setProp(reqProps, "totals", { type: "boolean", description: "Append ratio-safe grand totals row." });
   setProp(reqProps, "compare", {
     type: "object",

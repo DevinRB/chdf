@@ -1867,7 +1867,7 @@ export const requestToSearchParams: (req: AnalyticalRequest) => URLSearchParams 
       params.set("offset", String(req.offset));
     }
     if (req.cursor !== undefined) {
-      params.set("cursor", JSON.stringify(encodeUrlValue(req.cursor)));
+      params.set("cursor", typeof req.cursor === "string" ? req.cursor : JSON.stringify(encodeUrlValue(req.cursor)));
     }
     if (req.totals !== undefined) params.set("totals", String(Boolean(req.totals)));
     if (req.compare !== undefined) {
@@ -2026,10 +2026,29 @@ export const searchParamsToRequest: {
     if (limit !== undefined) req["limit"] = limit;
     if (offset !== undefined) req["offset"] = offset;
 
-    const cursor = parseJsonParam("cursor");
-    if (cursor !== undefined) {
-      if (!isPlainRecord(cursor)) fail("E-IR", "URL param `cursor` must be a JSON object.");
-      req["cursor"] = cursor as Readonly<Record<string, BindValue>>;
+    const cursorRaw = sp.get("cursor");
+    if (cursorRaw !== null && cursorRaw !== "") {
+      if (
+        !cursorRaw.startsWith("{") &&
+        !cursorRaw.startsWith("[") &&
+        !cursorRaw.startsWith('"') &&
+        cursorRaw !== "null" &&
+        cursorRaw !== "true" &&
+        cursorRaw !== "false" &&
+        !/^-?\d+(?:\.\d+)?$/.test(cursorRaw) &&
+        /^[A-Za-z0-9_-]+$/.test(cursorRaw)
+      ) {
+        req["cursor"] = cursorRaw;
+      } else {
+        const cursor = parseJsonParam("cursor");
+        if (typeof cursor === "string" && cursor.length > 0) {
+          req["cursor"] = cursor;
+        } else if (isPlainRecord(cursor)) {
+          req["cursor"] = cursor as Readonly<Record<string, BindValue>>;
+        } else {
+          fail("E-IR", "URL param `cursor` must be a base64url cursor token or JSON object.");
+        }
+      }
     }
     const totals = sp.get("totals");
     if (totals === "true" || totals === "false") req["totals"] = totals === "true";

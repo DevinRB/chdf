@@ -111,15 +111,16 @@ import {
   type ResolvedInsertTarget,
   type TargetSchemaCol,
 } from "./insert.ts";
+import { typeOf } from "./load.ts";
 import type { PlanNode } from "./plan.ts";
-import { getTenantRlsPluginConfig } from "./plugins.ts";
+import { getTenantRlsPluginConfig, isSameTenantValue, type TenantRlsPluginConfig } from "./plugins.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import type { Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
-import { isGeoKind, isValidUtf8 } from "./dtype.ts";
+import { isValidUtf8 } from "./dtype.ts";
 import { registerTableRTypes, registerTableSemantics, tableSemantics } from "./semantics.ts";
-import { needsWireCast, quote as quoteIdent, registerInlineHexCols, userName, wireTypeText, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
+import { needsWireCast, quote as quoteIdent, registerInlineHexCols, slotType, sourceKey, userName, wireTypeText, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo } from "./sql.ts";
 import { given, isPlainObject, takes } from "./takes.ts";
 import {
   HTTP_SESSION_PARAMS,
@@ -134,50 +135,11 @@ import {
   validateUserSettings,
   type TransportWriter,
 } from "./transport.ts";
-import { irTypeText, t, type RType, type TypeSpecImpl } from "./types.ts";
-import { canonical } from "./value.ts";
-import { civilDate, instantWire, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
+import { irTypeText, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
+import { canonical, canonicalizeInlineRows, markPrecanonicalizedInline, type Canonical, type InlineColSpec } from "./value.ts";
+import { validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
 
 const F = Object.freeze;
-const INLINE_UTF8_ENC = new TextEncoder();
-const INLINE_UTF8_DEC = new TextDecoder();
-
-function bytesToHexLower(b: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < b.byteLength; i++) out += b[i]!.toString(16).padStart(2, "0");
-  return out;
-}
-
-function formatGeoInlineValue(value: unknown, geoKind: string, colName: string): string {
-  if (geoKind === "Geometry") {
-    if (value === null || value === undefined) return "NULL";
-    if (typeof value !== "object" || Array.isArray(value) || !("type" in value) || !("coordinates" in value)) {
-      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (Geometry) expected { type, coordinates } or null.`);
-    }
-    const g = value as { readonly type: unknown; readonly coordinates: unknown };
-    if (typeof g.type !== "string" || !isGeoKind(g.type) || g.type === "Geometry") {
-      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} has invalid Geometry type ${JSON.stringify(g.type)}.`);
-    }
-    return formatGeoInlineValue(g.coordinates, g.type, colName);
-  }
-  const fmtPt = (p: unknown): string => {
-    if (!Array.isArray(p) || p.length !== 2) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${geoKind}) expected [lon, lat] point tuple.`);
-    return `(${formatInlineCell(p[0], t.Float64.rt, colName)},${formatInlineCell(p[1], t.Float64.rt, colName)})`;
-  };
-  const fmtSeq = (s: unknown): string => {
-    if (!Array.isArray(s)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${geoKind}) expected array of points.`);
-    return `[${s.map(fmtPt).join(",")}]`;
-  };
-  const fmtRings = (rs: unknown): string => {
-    if (!Array.isArray(rs)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${geoKind}) expected array of rings.`);
-    return `[${rs.map(fmtSeq).join(",")}]`;
-  };
-  if (geoKind === "Point") return fmtPt(value);
-  if (geoKind === "Ring" || geoKind === "LineString" || geoKind === "MultiPoint") return fmtSeq(value);
-  if (geoKind === "Polygon" || geoKind === "MultiLineString") return fmtRings(value);
-  if (!Array.isArray(value)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (MultiPolygon) expected array of polygons.`);
-  return `[${value.map(fmtRings).join(",")}]`;
-}
 /** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
 const makeQueryId = (): string => randomQueryId("chdf");
 
@@ -207,10 +169,6 @@ function copyBytes(src: Uint8Array): Uint8Array {
   return out;
 }
 
-const ESC: Readonly<Record<string, string>> = { "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" };
-/** Escape a single ClickHouse SQL string literal inside a Tuple parameter value. */
-const tupleString = (s: string): string => `'${s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ESC[c]!)}'`;
-
 const INLINE_INT32_MIN = -2_147_483_648n;
 const INLINE_INT32_MAX = 2_147_483_647n;
 const INLINE_INT64_MIN = -(1n << 63n);
@@ -234,99 +192,6 @@ const isInstantLike = (v: unknown): v is { readonly ticks: bigint; readonly prec
   typeof (v as { ticks?: unknown }).ticks === "bigint" &&
   typeof (v as { precision?: unknown }).precision === "number" &&
   typeof (v as { toISOString?: unknown }).toISOString === "function";
-
-/** Format one cell of an `inline` / `loadTable` row inside `Array(Tuple(...))` using strict canonical validation (L8, S23). */
-export function formatInlineCell(value: unknown, rt: RType, colName: string): string {
-  if (value === null || value === undefined) {
-    if (rt.kind === "geo" && rt.geo === "Geometry") return "NULL";
-    if (!rt.nullable) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${rt.text}) is not Nullable.`);
-    return "NULL";
-  }
-  if (rt.kind === "geo" && rt.geo) {
-    return formatGeoInlineValue(value, rt.geo, colName);
-  }
-  if (rt.kind === "array") {
-    if (!Array.isArray(value)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected an array.`);
-    return `[${value.map((el) => formatInlineCell(el, rt.item ?? t.String.rt, colName)).join(",")}]`;
-  }
-  if (rt.kind === "map") {
-    const mapEntries = value instanceof Map
-      ? [...value.entries()]
-      : (typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, unknown>) : null);
-    if (!mapEntries) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected a Map or record.`);
-    const kRt = rt.key ?? t.String.rt;
-    const vRt = rt.item ?? t.String.rt;
-    return `{${mapEntries.map(([k, v]) => `${formatInlineCell(k, kRt, colName)}:${formatInlineCell(v, vRt, colName)}`).join(",")}}`;
-  }
-  if (rt.kind === "tuple") {
-    const elems = rt.elements;
-    if (!elems || elems.length === 0) {
-      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${rt.text}) has no tuple elements.`);
-    }
-    const hasAllNames = Boolean(
-      rt.elementNames &&
-      rt.elementNames.length === elems.length &&
-      rt.elementNames.every((n): n is string => typeof n === "string"),
-    );
-    let rawItems: readonly unknown[];
-    if (Array.isArray(value)) {
-      if (value.length !== elems.length) {
-        fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text} (length ${elems.length}), expected ${elems.length} elements, got ${value.length}.`);
-      }
-      rawItems = value;
-    } else if (hasAllNames && value !== null && typeof value === "object") {
-      const proto = Object.getPrototypeOf(value);
-      if (proto !== Object.prototype && proto !== null) {
-        fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected a tuple array or plain object.`);
-      }
-      const rec = value as Record<string, unknown>;
-      const fieldNames = rt.elementNames as readonly string[];
-      const allowed = new Set(fieldNames);
-      for (const k of Object.keys(rec)) {
-        if (!allowed.has(k)) {
-          fail("E-TYPE", `Inline column ${JSON.stringify(colName)} has unexpected field ${JSON.stringify(k)} for ${rt.text} (expected fields: ${fieldNames.join(", ")}).`);
-        }
-      }
-      const ordered: unknown[] = [];
-      for (let i = 0; i < fieldNames.length; i++) {
-        const field = fieldNames[i]!;
-        if (Object.hasOwn(rec, field)) {
-          ordered.push(rec[field]);
-        } else if (elems[i]!.nullable) {
-          ordered.push(null);
-        } else {
-          fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is missing required field ${JSON.stringify(field)} for ${rt.text}.`);
-        }
-      }
-      rawItems = ordered;
-    } else {
-      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected a tuple array${hasAllNames ? " or plain object" : ""}.`);
-    }
-    return `(${elems.map((elRt, i) => formatInlineCell(rawItems[i], elRt, rt.elementNames?.[i] ? `${colName}.${rt.elementNames[i]}` : `${colName}[${i}]`)).join(",")})`;
-  }
-  if (rt.kind === "float" && typeof value === "number" && !Number.isFinite(value)) {
-    return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
-  }
-  if (rt.kind === "decimal" && isDecimalLike(value)) {
-    value = String(value);
-  } else if (rt.kind === "date" && isDateLike(value)) {
-    value = value.toISOString();
-  } else if (rt.kind === "time" && isInstantLike(value)) {
-    value = value.toISOString();
-  } else if (rt.kind === "string" && value instanceof Uint8Array) {
-    if (value.byteLength > 0 && !isValidUtf8(value)) {
-      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} contains non-UTF-8 binary Uint8Array bytes outside a top-level String/FixedString column; use externalTable() or insert({ format: "arrow" }).`);
-    }
-    value = INLINE_UTF8_DEC.decode(value);
-  }
-  const canon = canonical(value, rt, `inline column ${JSON.stringify(colName)}`);
-  if (canon === null) return "NULL";
-  if (typeof canon !== "string") return `[${canon.map((el) => (el === null ? "NULL" : String(el))).join(",")}]`;
-  if (/^(int|float|decimal|bool|h3)$/.test(rt.kind)) return canon;
-  if (rt.kind === "time") return tupleString(instantWire(BigInt(canon), rt.precision ?? 0));
-  if (rt.kind === "date") return tupleString(civilDate(BigInt(canon)).text);
-  return tupleString(canon);
-}
 
 function inferInlineColSpec(values: readonly unknown[], colName: string, what: string): TypeSpecImpl {
   let hasNull = false;
@@ -3634,43 +3499,35 @@ export function buildConnection(
           colPairs.push(Object.freeze([clean, irTypeText(spec.rt)] as const));
         }
         const hexCols = new Set<string>();
-        for (const c of cols) {
+        for (let ci = 0; ci < cols.length; ci++) {
+          const c = cols[ci]!;
           if (c.rt.kind !== "string") continue;
           for (let idx = 0; idx < rows.length; idx++) {
             const r = rows[idx];
-            if (r !== null && typeof r === "object" && !Array.isArray(r) && Object.hasOwn(r, c.name)) {
-              const v = (r as Record<string, unknown>)[c.name];
-              if (v instanceof Uint8Array && v.byteLength > 0 && !isValidUtf8(v)) {
-                hexCols.add(c.name);
-                break;
-              }
+            let v: unknown;
+            if (Array.isArray(r)) {
+              v = r[ci];
+            } else if (r !== null && typeof r === "object" && Object.hasOwn(r, c.name)) {
+              v = (r as Record<string, unknown>)[c.name];
+            }
+            if (v instanceof Uint8Array && v.byteLength > 0 && !isValidUtf8(v)) {
+              hexCols.add(c.name);
+              break;
             }
           }
         }
-        const formattedRows = rows.map((r, idx) => {
-          if (r === null || typeof r !== "object" || Array.isArray(r)) fail("E-TYPE", `Inline row ${idx} must be an object.`);
-          const obj = r as Record<string, unknown>;
-          return `(${cols.map((c) => {
-            const rawVal = Object.hasOwn(obj, c.name) ? obj[c.name] : undefined;
-            if (hexCols.has(c.name)) {
-              if (rawVal === null || rawVal === undefined) {
-                if (!c.rt.nullable) fail("E-TYPE", `Inline column ${JSON.stringify(c.name)} (${c.rt.text}) is not Nullable.`);
-                return "NULL";
-              }
-              const bytes = rawVal instanceof Uint8Array ? rawVal : typeof rawVal === "string" ? INLINE_UTF8_ENC.encode(rawVal) : fail("E-TYPE", `Inline column ${JSON.stringify(c.name)} (${c.rt.text}) expected string or Uint8Array.`);
-              return tupleString(bytesToHexLower(bytes));
-            }
-            return formatInlineCell(rawVal, c.rt, c.name);
-          }).join(",")})`;
-        });
+        const inlineCols: InlineColSpec[] = cols.map((c) =>
+          Object.freeze(hexCols.has(c.name) ? { name: c.name, rt: c.rt, isHex: true } : { name: c.name, rt: c.rt }),
+        );
+        const canonRows = canonicalizeInlineRows(rows, inlineCols, "inline()");
+        markPrecanonicalizedInline(canonRows as readonly Canonical[]);
         const pName = `inline_${inlineSeq++}`;
-        const tupleArrayLiteral = `[${formattedRows.join(",")}]`;
         const inlineNode: PlanNode = Object.freeze({ kind: "inline", param: pName, columns: Object.freeze(colPairs) });
         if (hexCols.size > 0) registerInlineHexCols(inlineNode, hexCols);
         return sourceFrame(
           inlineNode,
           cols,
-          new Map([[pName, tupleArrayLiteral]]),
+          new Map([[pName, canonRows]]),
           exec,
           resolvedDicts,
         );
@@ -3740,6 +3597,18 @@ export function buildConnection(
         };
 
         let target: ResolvedInsertTarget = resolveInsertTarget(rawTarget, defaultDatabase, lookupSnapshotCols, lookupSnapshotConstraints);
+        const verifiedTargetDb =
+          target.database ??
+          activeSnapshot.tables.find((tb) => tb.table === target.table)?.database ??
+          defaultDatabase ??
+          "";
+        const verifiedTargetSources: ReadonlyMap<string, readonly Col[]> | undefined =
+          target.schemaCols !== undefined
+            ? new Map<string, readonly Col[]>([
+                [sourceKey(verifiedTargetDb, target.table), target.schemaCols as unknown as readonly Col[]],
+                [`${verifiedTargetDb}\0${target.table}`, target.schemaCols as unknown as readonly Col[]],
+              ])
+            : undefined;
         if (!target.schemaCols) {
           // Table created after connect(): fetch live column definitions once so E-NAME/nullability/Enum checks always hold.
           const desc = await runMetadataQuery(transport, `DESCRIBE TABLE ${target.sqlName}`, [], opts.signal);
@@ -3856,7 +3725,7 @@ export function buildConnection(
             let slice: readonly unknown[] = start === 0 && end === rows.length ? rows : rows.slice(start, end);
             let batchOpts: InsertOptions = opts;
             if (orderedInsertPlugins.length > 0) {
-              const pCtx = makePluginCtx(activeSnapshot);
+              const pCtx = makePluginCtx(activeSnapshot, verifiedTargetSources ? { sources: verifiedTargetSources } : undefined);
               for (const plugin of orderedInsertPlugins) {
                 const res = plugin.transformInsert!(target.label, slice as readonly Record<string, unknown>[], batchOpts, pCtx);
                 slice = res.rows;
@@ -4030,19 +3899,203 @@ export function buildConnection(
 
         if (rawStmt !== null && typeof rawStmt === "object" && "wireSql" in rawStmt && "unbound" in rawStmt) {
           const compiled = rawStmt as Compiled;
-          const missingReq = compiled.unbound.filter((p) => p.required);
-          if (missingReq.length > 0) {
-            fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
-          }
-          sqlText = (compiled.wireSql || compiled.sql).replace(/;\s*$/, "");
-          params = wireParams({ params: compiled.params, unbound: compiled.unbound });
-          for (const [k, v] of compiled.settings) mergedSettings[k] = v;
-          if (opts.settings) Object.assign(mergedSettings, validateUserSettings(opts.settings, "exec({ settings })"));
-          planHash = compiled.planHash;
           const tgt = compiledInsertTarget(compiled);
-          if (tgt) {
+          if (tgt && activePlugins.length > 0) {
+            const transformedSource = applyFramePlugins(tgt.sourceFrame);
+            const recompiled = applyQueryPlugins(
+              transformedSource.sql(tgt.compileOptions) as unknown as CompiledQuery,
+            ) as unknown as Compiled;
+            const missingReq = recompiled.unbound.filter((p) => p.required);
+            if (missingReq.length > 0) {
+              fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+            }
+            let selectSql = (recompiled.wireSql || recompiled.sql).replace(/(?:\s+FORMAT\s+\S+)?\s*;?\s*$/i, "");
+            const boundParams: BoundParam[] = [...recompiled.params];
+            const unboundParams: ParamInfo[] = [...recompiled.unbound];
+            const finalInsertCols: string[] = [...tgt.insertCols];
+            const rlsConfigs = activePlugins
+              .map(getTenantRlsPluginConfig)
+              .filter((c): c is TenantRlsPluginConfig => c !== undefined);
+            if (rlsConfigs.length > 0) {
+              const tgtDb =
+                tgt.database ??
+                defaultDatabase ??
+                (activeSnapshot.tables.find((tb) => tb.table === tgt.table)?.database ?? "");
+              const tgtLabel = tgtDb ? `${tgtDb}.${tgt.table}` : tgt.table;
+              let resolvedTargetCols: readonly { readonly name: string; readonly rt: RType }[] | undefined =
+                tgt.targetCols && tgt.targetCols.length > 0 ? tgt.targetCols : undefined;
+              if (!resolvedTargetCols) {
+                const tbInfo = tgtDb
+                  ? activeSnapshot.tables.find((tb) => tb.database === tgtDb && tb.table === tgt.table) ??
+                    openedTableInfos.get(`${tgtDb}.${tgt.table}`)
+                  : activeSnapshot.tables.find((tb) => tb.table === tgt.table);
+                if (tbInfo) {
+                  resolvedTargetCols = tbInfo.columns.map((c) => ({ name: c.name, rt: typeOf(c.typeText) }));
+                }
+              }
+              const boundByName = new Map(boundParams.map((p) => [p.name, p]));
+              const usedParamNames = new Set([...boundParams.map((p) => p.name), ...unboundParams.map((p) => p.name)]);
+              const appendedSelectExprs: string[] = [];
+              const whereChecks: string[] = [];
+
+              const inspectProjectedTenant = (
+                rootNode: PlanNode,
+                outColName: string,
+                expectedCanon: Canonical,
+                expectedRaw: unknown,
+              ): "verified_equal" | "dynamic" => {
+                let cur: PlanNode = rootNode;
+                let colName = outColName;
+                for (let depth = 0; depth < 64; depth++) {
+                  if (
+                    cur.kind === "limit" ||
+                    cur.kind === "limitBy" ||
+                    cur.kind === "sort" ||
+                    cur.kind === "distinct" ||
+                    cur.kind === "filter" ||
+                    cur.kind === "annotate" ||
+                    cur.kind === "expect" ||
+                    cur.kind === "drop"
+                  ) {
+                    cur = cur.source;
+                    continue;
+                  }
+                  if (cur.kind === "rename") {
+                    const pair = cur.pairs.find(([, to]) => to === colName);
+                    if (pair) colName = pair[0];
+                    cur = cur.source;
+                    continue;
+                  }
+                  if (cur.kind === "project") {
+                    const entry = cur.exprs.find(([n]) => n === colName);
+                    if (!entry) return "dynamic";
+                    const expr = entry[1];
+                    if (expr.kind === "col") {
+                      colName = expr.name;
+                      cur = cur.source;
+                      continue;
+                    }
+                    if (expr.kind === "lit") {
+                      if (expr.value === null || (expr.value !== expectedCanon && !isSameTenantValue(expr.value, expectedRaw))) {
+                        fail(
+                          "E-ROLE",
+                          `tenantRlsPlugin: insertInto projects ${JSON.stringify(outColName)}=${JSON.stringify(expr.value)}, expected ${JSON.stringify(expectedRaw)}.`,
+                        );
+                      }
+                      return "verified_equal";
+                    }
+                    if (expr.kind === "param") {
+                      const bp = boundByName.get(expr.name);
+                      if (bp) {
+                        if (bp.value === null || (bp.value !== expectedCanon && !isSameTenantValue(bp.value, expectedRaw))) {
+                          fail(
+                            "E-ROLE",
+                            `tenantRlsPlugin: insertInto parameter ${JSON.stringify(expr.name)} has ${JSON.stringify(bp.value)}, expected ${JSON.stringify(expectedRaw)}.`,
+                          );
+                        }
+                        return "verified_equal";
+                      }
+                    }
+                    return "dynamic";
+                  }
+                  if (cur.kind === "inline") {
+                    const ci = cur.columns.findIndex(([n]) => n === colName);
+                    const bp = ci >= 0 ? boundByName.get(cur.param) : undefined;
+                    if (ci >= 0 && bp && Array.isArray(bp.value)) {
+                      for (let r = 0; r < bp.value.length; r++) {
+                        const row = bp.value[r];
+                        const cell = Array.isArray(row) ? row[ci] : undefined;
+                        if (cell === null || cell === undefined || (cell !== expectedCanon && !isSameTenantValue(cell, expectedRaw))) {
+                          fail(
+                            "E-ROLE",
+                            `tenantRlsPlugin: insertInto inline row ${r} has ${colName}=${JSON.stringify(cell)}, expected ${JSON.stringify(expectedRaw)}.`,
+                          );
+                        }
+                      }
+                      return "verified_equal";
+                    }
+                    return "dynamic";
+                  }
+                  break;
+                }
+                return "dynamic";
+              };
+
+              for (const rlsCfg of rlsConfigs) {
+                if (rlsCfg.isExempt(tgtDb, tgt.table)) continue;
+                if (!resolvedTargetCols) {
+                  fail(
+                    "E-ROLE",
+                    `tenantRlsPlugin: cannot insertInto unknown table ${JSON.stringify(tgtLabel)} (not present in catalog snapshot).`,
+                    { suggestion: `Pass a typed table Frame, refresh the catalog, or list ${JSON.stringify(tgtLabel)} in exemptTables.` },
+                  );
+                }
+                const tenantTargetCol = resolvedTargetCols.find((c) => c.name === rlsCfg.column);
+                if (!tenantTargetCol) {
+                  fail(
+                    "E-ROLE",
+                    `tenantRlsPlugin: cannot insertInto ${tgtLabel} because it lacks tenant column ${JSON.stringify(rlsCfg.column)}.`,
+                  );
+                }
+                const tenantBaseRt = nullable(tenantTargetCol.rt, false);
+                const tenantCanon = canonical(rlsCfg.value, tenantBaseRt, `tenantRlsPlugin(${JSON.stringify(rlsCfg.column)})`);
+                const tenantSlotType = slotType(tenantBaseRt.text);
+                let pName = `_chdf_rls_ins_${rlsCfg.column}`;
+                while (usedParamNames.has(pName)) pName += "_";
+
+                const colIdx = finalInsertCols.indexOf(rlsCfg.column);
+                if (colIdx < 0) {
+                  usedParamNames.add(pName);
+                  boundParams.push({ name: pName, type: tenantSlotType, value: tenantCanon });
+                  finalInsertCols.push(rlsCfg.column);
+                  appendedSelectExprs.push(
+                    `, {${pName}:${tenantSlotType}} AS ${quoteIdent(`_chdf_rls_col_${finalInsertCols.length}`)}`,
+                  );
+                } else {
+                  const srcOutCol = transformedSource.cols[colIdx]?.name ?? rlsCfg.column;
+                  const status = inspectProjectedTenant(transformedSource.node, srcOutCol, tenantCanon, rlsCfg.value);
+                  if (status === "dynamic") {
+                    usedParamNames.add(pName);
+                    boundParams.push({ name: pName, type: tenantSlotType, value: tenantCanon });
+                    whereChecks.push(
+                      `throwIf(ifNull(_chdf_ins.${quoteIdent(srcOutCol)} != {${pName}:${tenantSlotType}}, 1), 'tenantRlsPlugin: cross-tenant insertInto value') = 0`,
+                    );
+                  }
+                }
+              }
+
+              if (appendedSelectExprs.length > 0 || whereChecks.length > 0) {
+                selectSql = `SELECT _chdf_ins.*${appendedSelectExprs.join("")} FROM (${selectSql}) AS _chdf_ins${
+                  whereChecks.length > 0 ? ` WHERE ${whereChecks.join(" AND ")}` : ""
+                }`;
+              }
+            }
+            const tgtSql =
+              tgt.database !== undefined
+                ? `${quoteIdent(tgt.database)}.${quoteIdent(tgt.table)}`
+                : quoteIdent(tgt.table);
+            sqlText = `INSERT INTO ${tgtSql} (${finalInsertCols.map(quoteIdent).join(", ")}) ${selectSql}`;
+            params = wireParams({ params: boundParams, unbound: unboundParams });
+            for (const [k, v] of compiled.settings) mergedSettings[k] = v;
+            for (const [k, v] of recompiled.settings) mergedSettings[k] = v;
+            if (opts.settings) Object.assign(mergedSettings, validateUserSettings(opts.settings, "exec({ settings })"));
+            planHash = recompiled.planHash;
             const alias = tgt.database !== undefined ? `${tgt.database}.${tgt.table}` : defaultDatabase !== undefined ? `${defaultDatabase}.${tgt.table}` : tgt.table;
             invalidatedTables.push(alias);
+          } else {
+            const missingReq = compiled.unbound.filter((p) => p.required);
+            if (missingReq.length > 0) {
+              fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+            }
+            sqlText = (compiled.wireSql || compiled.sql).replace(/;\s*$/, "");
+            params = wireParams({ params: compiled.params, unbound: compiled.unbound });
+            for (const [k, v] of compiled.settings) mergedSettings[k] = v;
+            if (opts.settings) Object.assign(mergedSettings, validateUserSettings(opts.settings, "exec({ settings })"));
+            planHash = compiled.planHash;
+            if (tgt) {
+              const alias = tgt.database !== undefined ? `${tgt.database}.${tgt.table}` : defaultDatabase !== undefined ? `${defaultDatabase}.${tgt.table}` : tgt.table;
+              invalidatedTables.push(alias);
+            }
           }
         } else if (rawStmt !== null && typeof rawStmt === "object" && "sql" in rawStmt && typeof (rawStmt as { sql: unknown }).sql === "string") {
           const bound = bindExecStatement(rawStmt as ExecStatement);
@@ -4080,6 +4133,12 @@ export function buildConnection(
             invalidatedTables: Object.freeze(invalidatedTables),
           });
         } catch (err) {
+          if (err instanceof Error && err.message.includes("tenantRlsPlugin: cross-tenant insertInto value")) {
+            throw failTracked(
+              tracker,
+              new ChdfError("E-ROLE", "tenantRlsPlugin: insertInto produced a cross-tenant or NULL tenant value."),
+            );
+          }
           throw failTracked(tracker, err);
         }
       }),
@@ -4156,11 +4215,16 @@ export function buildConnection(
     connTransports.set(frozenConn, transport);
     if (activePlugins.length > 0) {
       connFramePlugins.set(frozenConn, applyFramePlugins);
-      const strictRls = activePlugins.some((p) => {
-        const cfg = getTenantRlsPluginConfig(p);
-        return cfg !== undefined && !cfg.allowRawQuery;
-      });
-      if (strictRls) connStrictRls.set(frozenConn, true);
+      const rlsConfigs = activePlugins
+        .map(getTenantRlsPluginConfig)
+        .filter((c): c is TenantRlsPluginConfig => c !== undefined);
+      if (rlsConfigs.length > 0) {
+        connRlsConfigs.set(frozenConn, Object.freeze(rlsConfigs));
+        if (rlsConfigs.some((cfg) => !cfg.allowRawQuery)) connStrictRls.set(frozenConn, true);
+      }
+      if (activePlugins.some((p) => Boolean(p.transformInsert))) {
+        connHasInsertPlugins.set(frozenConn, true);
+      }
     }
     connRebuilders.set(frozenConn, (nextSnap: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]): Connection => {
       activeSnapshot = nextSnap;
@@ -4183,6 +4247,8 @@ const execFramePlugins = new WeakMap<FrameExecutor, (frame: Fr) => Fr>();
 const execStrictRls = new WeakMap<FrameExecutor, boolean>();
 const connFramePlugins = new WeakMap<object, (frame: Fr) => Fr>();
 const connStrictRls = new WeakMap<object, boolean>();
+const connRlsConfigs = new WeakMap<object, readonly TenantRlsPluginConfig[]>();
+const connHasInsertPlugins = new WeakMap<object, boolean>();
 const connRebuilders = new WeakMap<object, (nextSnapshot: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]) => Connection>();
 
 /** @internal Register a non-retrying write implementation for a transport (e.g. `chdb`; ADR 0238). */
@@ -4211,13 +4277,26 @@ export function registerConnectionTransport(conn: object, transport: Transport):
   connTransports.set(conn, transport);
 }
 
-/** @internal Forward snapshot and plugin metadata from an inner `Connection` onto a wrapper (`LocalConnection`; ADR 0262). */
+/** @internal Forward snapshot and plugin metadata from an inner `Connection` onto a wrapper (`LocalConnection`; ADR 0262, 0265). */
 export function forwardConnectionMetadata(wrapper: object, inner: object): void {
   const snap = connSnapshots.get(inner);
   if (snap) connSnapshots.set(wrapper, snap);
   const fp = connFramePlugins.get(inner);
   if (fp) connFramePlugins.set(wrapper, fp);
   if (connStrictRls.get(inner) === true) connStrictRls.set(wrapper, true);
+  const rlsCfgs = connRlsConfigs.get(inner);
+  if (rlsCfgs) connRlsConfigs.set(wrapper, rlsCfgs);
+  if (connHasInsertPlugins.get(inner) === true) connHasInsertPlugins.set(wrapper, true);
+}
+
+/** @internal Read active `tenantRlsPlugin` configurations attached to `conn`, if any (ADR 0265). */
+export function getConnectionTenantRlsConfigs(conn: unknown): readonly TenantRlsPluginConfig[] {
+  return conn !== null && typeof conn === "object" ? connRlsConfigs.get(conn) ?? [] : [];
+}
+
+/** @internal True if `conn` has one or more plugins defining `transformInsert` (ADR 0265). */
+export function hasConnectionInsertPlugins(conn: unknown): boolean {
+  return conn !== null && typeof conn === "object" && connHasInsertPlugins.get(conn) === true;
 }
 
 /** @internal Read the underlying `Transport` for a `Connection` or `LocalConnection` (used by `chdf explain`). */

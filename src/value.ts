@@ -4,11 +4,14 @@
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { illFormed } from "./classify.ts";
-import { canonicalIpv6, formatDecimal, IPV4_RE, isDateValue, isDecimalValue, isInstantValue, scaleInstantTicksExact } from "./dtype.ts";
+import { canonicalIpv6, formatDecimal, IPV4_RE, isDateValue, isDecimalValue, isInstantValue, isValidUtf8, scaleInstantTicksExact } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import type { RType } from "./types.ts";
 
 export type Canonical = string | null | readonly Canonical[];
+
+let valUtf8Enc: TextEncoder | undefined;
+let valUtf8Dec: TextDecoder | undefined;
 
 function integer(value: unknown, rt: RType, what: string): string {
   let n: bigint;
@@ -179,6 +182,12 @@ function day(value: unknown, rt: RType, what: string): string {
 
 /** Text types. Each has one spelling too: a UUID in lower case, an address in its shortest form, a FixedString at its full width. */
 function text(value: unknown, rt: RType, what: string): string {
+  if (rt.kind === "string" && value instanceof Uint8Array) {
+    if (value.byteLength > 0 && !isValidUtf8(value)) {
+      fail("E-TYPE", `${what} contains non-UTF-8 binary Uint8Array bytes outside a top-level String/FixedString column; use externalTable() or insert({ format: "arrow" }).`);
+    }
+    value = (valUtf8Dec ??= new TextDecoder()).decode(value);
+  }
   if (typeof value !== "string") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a string.`);
   const refuse = (): never => fail("E-TYPE", `${what} has type ${rt.text}, but ${show(value)} is not a valid ${rt.text}.`);
   if (rt.kind === "uuid") return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : refuse();
@@ -187,7 +196,7 @@ function text(value: unknown, rt: RType, what: string): string {
   const fixed = /^FixedString\((\d+)\)$/.exec(rt.text);
   if (!fixed) return value;
   // The server pads a short value with NUL bytes, so the padded text is the value.
-  const room = Number(fixed[1]) - new TextEncoder().encode(value).length;
+  const room = Number(fixed[1]) - (valUtf8Enc ??= new TextEncoder()).encode(value).length;
   if (room < 0) fail("E-TYPE", `${show(value)} is longer than the ${fixed[1]} bytes of ${rt.text}.`);
   return value + "\0".repeat(room);
 }
@@ -262,8 +271,8 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
       const base: RType = item.nullable ? { ...item, nullable: false } : item;
       return Object.freeze(
         value.map((el, i): Canonical => {
-          if (el === null) {
-            if (!item.nullable) return fail("E-TYPE", `${what}[${i}] is ${item.text}, and null is not allowed (use t.Nullable(...)).`);
+          if (el === null || el === undefined) {
+            if (!item.nullable) return fail("E-TYPE", `${what}[${i}] is ${item.text}, and ${el === null ? "null" : "undefined"} is not allowed (use t.Nullable(...)).`);
             return null;
           }
           return canonical(el, base, `${what}[${i}]`);
@@ -302,11 +311,15 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
           }
         }
         const ordered: unknown[] = [];
-        for (const field of fieldNames) {
-          if (!Object.hasOwn(rec, field)) {
+        for (let i = 0; i < fieldNames.length; i++) {
+          const field = fieldNames[i]!;
+          if (Object.hasOwn(rec, field)) {
+            ordered.push(rec[field]);
+          } else if (elems[i]!.nullable) {
+            ordered.push(null);
+          } else {
             return fail("E-TYPE", `${what} is missing required field ${JSON.stringify(field)} for ${rt.text}.`);
           }
-          ordered.push(rec[field]);
         }
         rawItems = ordered;
       } else {
@@ -316,8 +329,8 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
         elems.map((elRt, i): Canonical => {
           const el = rawItems[i];
           const label = rt.elementNames?.[i] ? `${what}.${rt.elementNames[i]}` : `${what}[${i}]`;
-          if (el === null) {
-            if (!elRt.nullable) return fail("E-TYPE", `${label} is ${elRt.text}, and null is not allowed (use t.Nullable(...)).`);
+          if (el === null || el === undefined) {
+            if (!elRt.nullable) return fail("E-TYPE", `${label} is ${elRt.text}, and ${el === null ? "null" : "undefined"} is not allowed (use t.Nullable(...)).`);
             return null;
           }
           const base: RType = elRt.nullable ? { ...elRt, nullable: false } : elRt;
@@ -379,8 +392,8 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
         }
         seenKeys.add(kId);
         let cv: Canonical;
-        if (rawV === null) {
-          if (!valRt.nullable) return fail("E-TYPE", `${what}[${show(rawK)}] is ${valRt.text}, and null is not allowed (use t.Nullable(...)).`);
+        if (rawV === null || rawV === undefined) {
+          if (!valRt.nullable) return fail("E-TYPE", `${what}[${show(rawK)}] is ${valRt.text}, and ${rawV === null ? "null" : "undefined"} is not allowed (use t.Nullable(...)).`);
           cv = null;
         } else {
           cv = canonical(rawV, baseVal, `${what}[${show(rawK)}]`);
@@ -565,3 +578,93 @@ export function parseSample(rateOrRows: unknown, options?: unknown): { readonly 
   }
   return off === 0 ? Object.freeze({ k }) : Object.freeze({ k, offset: off });
 }
+
+export interface InlineColSpec {
+  readonly name: string;
+  readonly rt: RType;
+  readonly isHex?: boolean;
+}
+
+const PRECANONICALIZED_INLINE = /* @__PURE__ */ new WeakSet<object>();
+
+/** Mark an array returned by `canonicalizeInlineRows()` as already validated and canonicalized (ADR 0265). */
+export function markPrecanonicalizedInline(rows: readonly Canonical[]): void {
+  PRECANONICALIZED_INLINE.add(rows);
+}
+
+function bytesToHexLowerInline(b: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < b.byteLength; i++) out += b[i]!.toString(16).padStart(2, "0");
+  return out;
+}
+
+/**
+ * Validate and canonicalize an array of row objects or positional row tuples for an `inline` plan node
+ * into a frozen `Canonical` `Array(Tuple(...))` structure (L8, L11, S23, ADR 0265).
+ */
+export function canonicalizeInlineRows(
+  value: unknown,
+  cols: readonly InlineColSpec[],
+  what = "inline()",
+): Canonical {
+  if (Array.isArray(value) && PRECANONICALIZED_INLINE.has(value)) {
+    return value as Canonical;
+  }
+  if (!Array.isArray(value)) {
+    return fail("E-TYPE", `${what} expects an array of row objects or tuples, got ${show(value)}.`);
+  }
+  if (cols.length === 0) {
+    return fail("E-TYPE", `${what} requires at least one column.`);
+  }
+  const canonRows: Canonical[] = new Array(value.length);
+  for (let idx = 0; idx < value.length; idx++) {
+    const r = value[idx];
+    const isRowArr = Array.isArray(r);
+    let obj: Record<string, unknown> | undefined;
+    if (isRowArr) {
+      if (r.length !== cols.length) {
+        fail("E-TYPE", `${what} row ${idx} has ${r.length} element(s), expected ${cols.length}.`);
+      }
+    } else if (r !== null && typeof r === "object") {
+      const proto = Object.getPrototypeOf(r);
+      if (proto !== Object.prototype && proto !== null) {
+        fail("E-TYPE", `${what} row ${idx} must be a plain object or tuple array, got ${show(r)}.`);
+      }
+      obj = r as Record<string, unknown>;
+    } else {
+      fail("E-TYPE", `${what} row ${idx} must be a plain object or tuple array, got ${show(r)}.`);
+    }
+    const rowCells: Canonical[] = new Array(cols.length);
+    for (let ci = 0; ci < cols.length; ci++) {
+      const c = cols[ci]!;
+      const rawVal = isRowArr ? (r as readonly unknown[])[ci] : (Object.hasOwn(obj!, c.name) ? obj![c.name] : undefined);
+      const cellWhat = `${what} row ${idx} column ${JSON.stringify(c.name)}`;
+      if (rawVal === null || rawVal === undefined) {
+        if (!c.rt.nullable) {
+          fail("E-TYPE", `${cellWhat} (${c.rt.text}) is not Nullable.`);
+        }
+        rowCells[ci] = null;
+        continue;
+      }
+      if (c.isHex) {
+        const bytes =
+          rawVal instanceof Uint8Array
+            ? rawVal
+            : typeof rawVal === "string"
+              ? (valUtf8Enc ??= new TextEncoder()).encode(rawVal)
+              : fail("E-TYPE", `${cellWhat} (${c.rt.text}) expected string or Uint8Array.`);
+        const fixed = /^FixedString\((\d+)\)$/.exec(c.rt.text);
+        if (fixed && bytes.byteLength > Number(fixed[1])) {
+          fail("E-TYPE", `${cellWhat} has ${bytes.byteLength} bytes, exceeding ${c.rt.text}.`);
+        }
+        rowCells[ci] = bytesToHexLowerInline(bytes);
+      } else {
+        const baseRt: RType = c.rt.nullable ? { ...c.rt, nullable: false } : c.rt;
+        rowCells[ci] = canonical(rawVal, baseRt, cellWhat);
+      }
+    }
+    canonRows[idx] = Object.freeze(rowCells);
+  }
+  return Object.freeze(canonRows);
+}
+

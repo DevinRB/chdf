@@ -8,7 +8,7 @@
 // compiler packs tree-shake out unused tables cleanly.
 
 import type { Builtin, ChDtype, DateTimePrecision, Duration, FixedDuration } from "../spec/contracts.ts";
-import { daysFromCivil, parseDtype } from "./dtype.ts";
+import { daysFromCivil, isValidUtf8, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import type { Ex, Grain, Node, Placeholder, SortKey } from "./expr.ts";
 import type { Frag, Typed } from "./sql.ts";
@@ -1774,6 +1774,16 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
   let utf8Dec: TextDecoder | undefined;
   const encUtf8 = (): TextEncoder => (utf8Enc ??= new TextEncoder());
   const decUtf8 = (): TextDecoder => (utf8Dec ??= new TextDecoder());
+  const asLocalBytes = (v: unknown): Uint8Array => (v instanceof Uint8Array ? v : encUtf8().encode(String(v)));
+  const asLocalStr = (v: unknown): string => (v instanceof Uint8Array ? decUtf8().decode(v) : String(v));
+  const sliceBytes = (bytes: Uint8Array, start: number, len?: number): Uint8Array => {
+    if (start === 0) return new Uint8Array(0);
+    const from = start > 0 ? start - 1 : bytes.byteLength + start;
+    if (from < 0 || from >= bytes.byteLength) return new Uint8Array(0);
+    if (len === undefined) return bytes.slice(from);
+    if (len <= 0) return new Uint8Array(0);
+    return bytes.slice(from, from + len);
+  };
 
   const TIME_DIFF_UNIT_NS: Readonly<Record<string, number>> = {
     ns: 1,
@@ -1793,7 +1803,7 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
   const localStrPred = (op: (hay: string, needle: string) => boolean): LocalBuiltinHandler =>
     localSupported((recv, _node, ctx) => {
       const sub = ctx.arg(1);
-      return { v: sub.v === null ? null : op(String(recv.v), String(sub.v)), base: L_BOOL };
+      return { v: sub.v === null ? null : op(asLocalStr(recv.v), asLocalStr(sub.v)), base: L_BOOL };
     });
 
   const likeRegex = (pattern: string, ignoreCase = false): RegExp => {
@@ -1817,10 +1827,10 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       const padVal = node.args.length >= 3 ? ctx.arg(2) : null;
       if (padVal && padVal.v === null) return { v: null, base: L_STRING };
       const len = Math.max(0, Number(lenVal.v as bigint));
-      const text = String(recv.v);
+      const text = asLocalStr(recv.v);
       const chars = [...text];
       if (chars.length >= len) return { v: chars.slice(0, len).join(""), base: L_STRING };
-      const padChars = [...(padVal ? String(padVal.v) : " ")];
+      const padChars = [...(padVal ? asLocalStr(padVal.v) : " ")];
       if (padChars.length === 0) return { v: text, base: L_STRING };
       const need = len - chars.length;
       let fill = "";
@@ -1957,15 +1967,6 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       for (const part of parts) out += typeof part === "number" ? String(args[part] ?? "") : part;
       return out;
     });
-  };
-
-  const sliceSeq = <T>(items: readonly T[], start: number, len?: number): T[] => {
-    if (start === 0) return [];
-    const from = start > 0 ? start - 1 : items.length + start;
-    if (from < 0 || from >= items.length) return [];
-    if (len === undefined) return items.slice(from);
-    if (len <= 0) return [];
-    return items.slice(from, from + len);
   };
 
   const daysInMonth = (y: number, m: number): number => {
@@ -2242,13 +2243,13 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
   };
 
   return Object.freeze({
-    "str.len": localSupported((recv) => ({ v: BigInt([...String(recv.v)].length), base: L_UINT64 })),
-    "str.lower": localSupported((recv) => ({ v: String(recv.v).toLowerCase(), base: L_STRING })),
-    "str.upper": localSupported((recv) => ({ v: String(recv.v).toUpperCase(), base: L_STRING })),
+    "str.len": localSupported((recv) => ({ v: BigInt([...asLocalStr(recv.v)].length), base: L_UINT64 })),
+    "str.lower": localSupported((recv) => ({ v: asLocalStr(recv.v).toLowerCase(), base: L_STRING })),
+    "str.upper": localSupported((recv) => ({ v: asLocalStr(recv.v).toUpperCase(), base: L_STRING })),
     "str.slice": localSupported((recv, node, ctx) => {
       const startVal = ctx.arg(1);
       if (startVal.v === null) return { v: null, base: L_STRING };
-      const chars = [...String(recv.v)];
+      const chars = [...asLocalStr(recv.v)];
       const rawStart = Number(startVal.v as bigint);
       const start = rawStart > 0 ? rawStart - 1 : rawStart < 0 ? Math.max(0, chars.length + rawStart) : 0;
       if (node.args.length >= 3) {
@@ -2266,21 +2267,37 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     "str.like": localStrPred((a, b) => likeRegex(b).test(a)),
     "str.ilike": localStrPred((a, b) => likeRegex(b, true).test(a)),
     "str.concat": localSupported((recv, node, ctx) => {
-      let out = String(recv.v);
+      const parts: unknown[] = [recv.v];
+      let anyBytes = recv.v instanceof Uint8Array;
       for (let j = 1; j < node.args.length; j++) {
         const part = ctx.arg(j);
         if (part.v === null) return { v: null, base: L_STRING };
-        out += String(part.v);
+        if (part.v instanceof Uint8Array) anyBytes = true;
+        parts.push(part.v);
       }
+      if (anyBytes) {
+        const chunks = parts.map(asLocalBytes);
+        let total = 0;
+        for (const c of chunks) total += c.byteLength;
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+          merged.set(c, off);
+          off += c.byteLength;
+        }
+        return { v: merged, base: L_STRING };
+      }
+      let out = "";
+      for (const p of parts) out += String(p);
       return { v: out, base: L_STRING };
     }),
     "str.concatWs": localSupported((recv, node, ctx) => {
-      const sep = String(recv.v);
+      const sep = asLocalStr(recv.v);
       const parts: string[] = [];
       for (let j = 1; j < node.args.length; j++) {
         const part = ctx.arg(j);
         if (part.v === null) continue;
-        parts.push(String(part.v));
+        parts.push(asLocalStr(part.v));
       }
       return { v: parts.join(sep), base: L_STRING };
     }),
@@ -2288,45 +2305,44 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       const find = ctx.arg(1);
       const rep = ctx.arg(2);
       if (find.v === null || rep.v === null) return { v: null, base: L_STRING };
-      const needle = String(find.v);
-      const text = String(recv.v);
-      return { v: needle === "" ? text : text.replaceAll(needle, () => String(rep.v)), base: L_STRING };
+      const needle = asLocalStr(find.v);
+      const text = asLocalStr(recv.v);
+      return { v: needle === "" ? text : text.replaceAll(needle, () => asLocalStr(rep.v)), base: L_STRING };
     }),
     "str.replaceOne": localSupported((recv, _node, ctx) => {
       const find = ctx.arg(1);
       const rep = ctx.arg(2);
       if (find.v === null || rep.v === null) return { v: null, base: L_STRING };
-      const needle = String(find.v);
-      const text = String(recv.v);
-      return { v: needle === "" ? text : text.replace(needle, () => String(rep.v)), base: L_STRING };
+      const needle = asLocalStr(find.v);
+      const text = asLocalStr(recv.v);
+      return { v: needle === "" ? text : text.replace(needle, () => asLocalStr(rep.v)), base: L_STRING };
     }),
-    "str.trim": localSupported((recv) => ({ v: String(recv.v).replace(/^ +| +$/g, ""), base: L_STRING })),
-    "str.trimLeft": localSupported((recv) => ({ v: String(recv.v).replace(/^ +/g, ""), base: L_STRING })),
-    "str.trimRight": localSupported((recv) => ({ v: String(recv.v).replace(/ +$/g, ""), base: L_STRING })),
+    "str.trim": localSupported((recv) => ({ v: asLocalStr(recv.v).replace(/^ +| +$/g, ""), base: L_STRING })),
+    "str.trimLeft": localSupported((recv) => ({ v: asLocalStr(recv.v).replace(/^ +/g, ""), base: L_STRING })),
+    "str.trimRight": localSupported((recv) => ({ v: asLocalStr(recv.v).replace(/ +$/g, ""), base: L_STRING })),
     "str.split": localSupported((recv, _node, ctx) => {
       const outBase: ChDtype = { kind: "array", item: L_STRING };
       if (recv.v === null) return { v: [], base: outBase };
       const sep = ctx.arg(1);
       if (sep.v === null) return { v: [], base: outBase };
-      const delim = String(sep.v);
-      const s = String(recv.v);
+      const delim = asLocalStr(sep.v);
       if (delim === "") {
         return {
-          v: Array.from(encUtf8().encode(s), (b) => (b < 128 ? String.fromCharCode(b) : "\ufffd")),
+          v: Array.from(asLocalBytes(recv.v), (b) => (b < 128 ? String.fromCharCode(b) : "\ufffd")),
           base: outBase,
         };
       }
-      return { v: s.split(delim), base: outBase };
+      return { v: asLocalStr(recv.v).split(delim), base: outBase };
     }),
     "str.match": localSupported((recv, _node, ctx) => {
       const pat = ctx.arg(1);
       if (pat.v === null) return { v: null, base: L_BOOL };
-      return { v: compileRe(String(pat.v), "str.match").test(String(recv.v)), base: L_BOOL };
+      return { v: compileRe(asLocalStr(pat.v), "str.match").test(asLocalStr(recv.v)), base: L_BOOL };
     }),
     "str.extract": localSupported((recv, _node, ctx) => {
       const pat = ctx.arg(1);
       if (pat.v === null) return { v: null, base: L_STRING };
-      const m = compileRe(String(pat.v), "str.extract").exec(String(recv.v));
+      const m = compileRe(asLocalStr(pat.v), "str.extract").exec(asLocalStr(recv.v));
       return { v: !m ? "" : m.length > 1 ? (m[1] ?? "") : m[0]!, base: L_STRING };
     }),
     "str.extractAll": localSupported((recv, _node, ctx) => {
@@ -2334,11 +2350,11 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       if (recv.v === null) return { v: [], base: outBase };
       const pat = ctx.arg(1);
       if (pat.v === null) return { v: [], base: outBase };
-      const pattern = String(pat.v);
+      const pattern = asLocalStr(pat.v);
       if (pattern === "") return { v: [], base: outBase };
       const re = compileRe(pattern, "str.extractAll", "gsu");
       const out: string[] = [];
-      for (const m of String(recv.v).matchAll(re)) {
+      for (const m of asLocalStr(recv.v).matchAll(re)) {
         out.push(m.length > 1 ? (m[1] ?? "") : (m[0] ?? ""));
       }
       return { v: out, base: outBase };
@@ -2347,33 +2363,35 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       const pat = ctx.arg(1);
       const rep = ctx.arg(2);
       if (pat.v === null || rep.v === null) return { v: null, base: L_STRING };
-      const pattern = String(pat.v);
-      const text = String(recv.v);
+      const pattern = asLocalStr(pat.v);
+      const text = asLocalStr(recv.v);
       if (pattern === "") return { v: text, base: L_STRING };
       const re = compileRe(pattern, "str.replaceRegex", "gsu");
       const groups = new RegExp(`(?:${pattern})|`, "su").exec("")!.length - 1;
-      return { v: applyRegexReplace(text, re, groups, String(rep.v)), base: L_STRING };
+      return { v: applyRegexReplace(text, re, groups, asLocalStr(rep.v)), base: L_STRING };
     }),
     "str.padLeft": localPad(false),
     "str.padRight": localPad(true),
     "str.position": localSupported((recv, _node, ctx) => {
       const needle = ctx.arg(1);
       if (needle.v === null) return { v: null, base: L_UINT64 };
-      const text = String(recv.v);
-      const sub = String(needle.v);
+      const text = asLocalStr(recv.v);
+      const sub = asLocalStr(needle.v);
       if (sub === "") return { v: 1n, base: L_UINT64 };
       const idx = text.indexOf(sub);
       return { v: idx === -1 ? 0n : BigInt([...text.slice(0, idx)].length + 1), base: L_UINT64 };
     }),
-    "bytes.len": localSupported((recv) => ({ v: BigInt(encUtf8().encode(String(recv.v)).length), base: L_UINT64 })),
+    "bytes.len": localSupported((recv) => ({ v: BigInt(asLocalBytes(recv.v).byteLength), base: L_UINT64 })),
     "bytes.slice": localSupported((recv, node, ctx) => {
       const startVal = ctx.arg(1);
       if (startVal.v === null) return { v: null, base: L_STRING };
       const lenVal = node.args.length >= 3 ? ctx.arg(2) : null;
       if (lenVal && lenVal.v === null) return { v: null, base: L_STRING };
-      const bytes = Array.from(encUtf8().encode(String(recv.v)));
-      const sliced = sliceSeq(bytes, Number(startVal.v as bigint), lenVal ? Number(lenVal.v as bigint) : undefined);
-      return { v: decUtf8().decode(new Uint8Array(sliced)), base: L_STRING };
+      const sliced = sliceBytes(asLocalBytes(recv.v), Number(startVal.v as bigint), lenVal ? Number(lenVal.v as bigint) : undefined);
+      return {
+        v: recv.v instanceof Uint8Array || !isValidUtf8(sliced) ? sliced : decUtf8().decode(sliced),
+        base: L_STRING,
+      };
     }),
     "dt.floor": localSupported((recv, node, ctx) => {
       if (recv.base.kind !== "date" && recv.base.kind !== "datetime" && recv.base.kind !== "datetime64") {

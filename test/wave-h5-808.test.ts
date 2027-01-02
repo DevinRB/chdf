@@ -1455,13 +1455,15 @@ test("L8, L10, L11 [fixture]: (#808) Mosaic buildPreaggSql preserves typed bound
   };
   const sp = requestToSearchParams(typedReq as unknown as Parameters<typeof requestToSearchParams>[0]);
   const back = searchParamsToRequest(sp);
-  assert.equal(back.cursor?.["id"], 9_007_199_254_740_993n);
-  assert.ok(back.cursor?.["at"] instanceof Date);
-  assert.equal((back.cursor?.["at"] as Date).toISOString(), "2026-07-01T00:00:00.000Z");
-  assert.equal((back.cursor?.["px"] as DecimalValueImpl).unscaled, 123456n);
-  assert.equal((back.cursor?.["px"] as DecimalValueImpl).scale, 2);
-  assert.equal((back.cursor?.["inst"] as InstantValueImpl).ticks, 1_700_000_000_123_456n);
-  assert.equal((back.cursor?.["day"] as DateValueImpl).days, 20635);
+  assert.ok(typeof back.cursor === "object" && back.cursor !== null);
+  const backCursor = back.cursor;
+  assert.equal(backCursor["id"], 9_007_199_254_740_993n);
+  assert.ok(backCursor["at"] instanceof Date);
+  assert.equal((backCursor["at"] as Date).toISOString(), "2026-07-01T00:00:00.000Z");
+  assert.equal((backCursor["px"] as DecimalValueImpl).unscaled, 123456n);
+  assert.equal((backCursor["px"] as DecimalValueImpl).scale, 2);
+  assert.equal((backCursor["inst"] as InstantValueImpl).ticks, 1_700_000_000_123_456n);
+  assert.equal((backCursor["day"] as DateValueImpl).days, 20635);
 
   // 4. Full structural RequestPolicy enforcement when model === undefined
   const policy = {
@@ -1555,7 +1557,7 @@ test("L5, L10 [fixture]: (#808) semanticCollectionOptions sync paginates >= 4 pa
     {
       execute: async (req) => {
         seenCursors.push(req.cursor ?? null);
-        const afterId = req.cursor ? (req.cursor["id"] as bigint) : 0n;
+        const afterId = typeof req.cursor === "object" && req.cursor !== null ? (req.cursor["id"] as bigint) : 0n;
         const slice = allRows.filter((r) => r.id > afterId).slice(0, req.limit ?? 10);
         return fromRows(slice, { columns: { id: t.Int64, label: t.String } }) as unknown as Table;
       },

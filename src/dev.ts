@@ -28,7 +28,7 @@ import { seal } from "./seal.ts";
 import { createSealedHandler } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import { COMPILER_VERSION } from "./sql.ts";
-import { RAW_WIRE, authHeaders, fetchWithRedirectBlock, validateBaseUrl } from "./wire.ts";
+import { attachPredecodedChdbParams, authHeaders, fetchWithRedirectBlock, validateBaseUrl } from "./wire.ts";
 
 export interface DevServerOptions {
   /** Bind port (`0` selects an ephemeral free port; CLI defaults to `8124`). */
@@ -357,7 +357,7 @@ function unwrapOuterType(chType: string): string {
   return s;
 }
 
-function decodeBoundParamValue(raw: string, chType: string): unknown {
+function decodeBoundParamValue(raw: string, chType: string): string | null {
   // ClickHouse HTTP paramText encodes SQL NULL as literal `\N` and literal `\N` strings as `\\N`.
   if (raw === "\\N") return null;
   const base = unwrapOuterType(chType);
@@ -367,9 +367,12 @@ function decodeBoundParamValue(raw: string, chType: string): unknown {
     base.startsWith("Map(") ||
     base === "Point" ||
     base === "Ring" ||
+    base === "LineString" ||
+    base === "MultiPoint" ||
     base === "Polygon" ||
+    base === "MultiLineString" ||
     base === "MultiPolygon";
-  return { [RAW_WIRE]: isComposite ? unescapeCompositeForChdb(raw) : unescapeTsvScalar(raw) };
+  return isComposite ? unescapeCompositeForChdb(raw) : unescapeTsvScalar(raw);
 }
 
 /**
@@ -427,14 +430,17 @@ export function createLocalFetchAdapter(conn: unknown): typeof globalThis.fetch 
     for (const m of cleanSql.matchAll(PLACEHOLDER_RE)) {
       typeByName.set(m[1]!, m[2]!);
     }
-    const boundParams: { readonly name: string; readonly type: string; readonly value: unknown }[] = [];
+    const boundParams: { readonly name: string; readonly type: string; readonly value: string | null }[] = [];
+    const chdbParams: Record<string, string | null> = Object.create(null);
     for (const [name, rawVal] of rawParams.entries()) {
       const chType = typeByName.get(name) ?? "String";
-      boundParams.push({ name, type: chType, value: decodeBoundParamValue(rawVal, chType) });
+      const decoded = decodeBoundParamValue(rawVal, chType);
+      boundParams.push({ name, type: chType, value: decoded });
+      chdbParams[name] = decoded;
     }
 
     try {
-      const execResp = await transport.execute({
+      const transportReq = {
         queryId: parsedUrl.searchParams.get("query_id") ?? randomQueryId("chdf-dev"),
         small: true,
         ...(req.signal ? { signal: req.signal } : {}),
@@ -456,7 +462,9 @@ export function createLocalFetchAdapter(conn: unknown): typeof globalThis.fetch 
           ledger: { laws: [], entries: [] },
           format: () => cleanSql,
         } as never,
-      });
+      };
+      attachPredecodedChdbParams(transportReq, Object.freeze(chdbParams));
+      const execResp = await transport.execute(transportReq);
       const chunks: Uint8Array[] = [];
       let total = 0;
       for await (const chunk of execResp.batches) {

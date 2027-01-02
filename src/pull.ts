@@ -481,7 +481,97 @@ const KEY_SYNTAX = new Set([
   "CASE", "WHEN", "THEN", "ELSE", "END", "CAST", "AS", "TUPLE", "COLLATE", "INTERVAL",
   "NANOSECOND", "MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR",
   "NAN", "INF", "MOD", "DIV", "LIKE", "ILIKE", "BETWEEN", "GLOBAL",
+  "FROM", "FOR", "BOTH", "LEADING", "TRAILING",
 ]);
+
+function scanKeyColumnTokens(
+  list: readonly Token[],
+  onCol: (index: number, tok: Token) => boolean | void,
+  knownCols?: ReadonlySet<string>,
+): boolean {
+  const parenStack: { readonly openIdx: number; readonly closeIdx: number; readonly callFn?: string }[] = [];
+  const lambdaScopes: { readonly params: ReadonlySet<string>; readonly depth: number }[] = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const tok = list[i]!;
+    if (isPunct(tok, "::") && list[i + 1]?.kind === "word") {
+      i = isPunct(list[i + 2], "(") ? closing(list, i + 2) : i + 1;
+      continue;
+    }
+    if (tok.kind === "punct") {
+      if (tok.text === "(") {
+        const closeIdx = closing(list, i);
+        if (isPunct(list[closeIdx + 1], "->")) {
+          const items = closeIdx === i + 1 ? [] : parts(list, i + 1, closeIdx);
+          if (items.every((p) => p.length === 1 && (p[0]!.kind === "word" || p[0]!.kind === "quoted"))) {
+            lambdaScopes.push({ params: new Set(items.map((p) => p[0]!.value)), depth: parenStack.length });
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+        const prev = list[i - 1];
+        const callFn = prev?.kind === "word" ? prev.text.toUpperCase() : undefined;
+        parenStack.push({ openIdx: i, closeIdx, ...(callFn ? { callFn } : {}) });
+        continue;
+      }
+      if (tok.text === "[" || tok.text === "{") {
+        parenStack.push({ openIdx: i, closeIdx: closing(list, i) });
+        continue;
+      }
+      if (tok.text === ")" || tok.text === "]" || tok.text === "}") {
+        parenStack.pop();
+        while (lambdaScopes.length > 0 && lambdaScopes[lambdaScopes.length - 1]!.depth > parenStack.length) {
+          lambdaScopes.pop();
+        }
+        continue;
+      }
+      if (tok.text === ",") {
+        while (lambdaScopes.length > 0 && lambdaScopes[lambdaScopes.length - 1]!.depth >= parenStack.length) {
+          lambdaScopes.pop();
+        }
+        continue;
+      }
+      continue;
+    }
+    if (tok.kind !== "word" && tok.kind !== "quoted") continue;
+    if (isPunct(list[i + 1], "->")) {
+      lambdaScopes.push({ params: new Set([tok.value]), depth: parenStack.length });
+      i += 1;
+      continue;
+    }
+    if (tok.kind === "word" && isPunct(list[i + 1], "(")) continue;
+    if (i > 0 && isPunct(list[i - 1], ".")) continue;
+
+    const top = parenStack[parenStack.length - 1];
+    if (tok.kind === "word") {
+      const upper = tok.text.toUpperCase();
+      if (upper === "AS" && top) {
+        i = top.closeIdx - 1;
+        continue;
+      }
+      if (top?.callFn === "EXTRACT" && i === top.openIdx + 1 && isWord(list[i + 1], "FROM")) {
+        i += 1;
+        continue;
+      }
+      if (
+        top?.callFn === "TRIM" &&
+        (upper === "FROM" || ((upper === "BOTH" || upper === "LEADING" || upper === "TRAILING") && i === top.openIdx + 1))
+      ) {
+        continue;
+      }
+      if (
+        (top?.callFn === "SUBSTRING" || top?.callFn === "SUBSTR" || top?.callFn === "OVERLAY") &&
+        (upper === "FROM" || upper === "FOR" || upper === "PLACING")
+      ) {
+        continue;
+      }
+    }
+    if (lambdaScopes.some((s) => s.params.has(tok.value))) continue;
+    if (tok.kind === "word" && !knownCols?.has(tok.value) && KEY_SYNTAX.has(tok.text.toUpperCase())) continue;
+    if (onCol(i, tok) === true) return true;
+  }
+  return false;
+}
 
 /**
  * Returns a predicate that reports whether a token list names any column outside `readable`.
@@ -491,44 +581,39 @@ const KEY_SYNTAX = new Set([
 function hiddenChecker(definition: string | null | undefined, readable: ReadonlySet<string>): (list: readonly Token[]) => boolean {
   if (definition) {
     const { columns } = declarationOf(definition);
+    const allDeclared = new Set(columns);
     const hidden = new Set(columns.filter((column) => !readable.has(column)));
     if (hidden.size === 0) return () => false;
-    return (list: readonly Token[]): boolean => {
-      for (let i = 0; i < list.length; i++) {
-        const token = list[i]!;
-        if (token.kind !== "word" && token.kind !== "quoted") continue;
-        // A bare word immediately followed by `(` is a function call, not a column name.
-        if (token.kind === "word" && isPunct(list[i + 1], "(")) continue;
-        // `a.b.c` names a, a.b and a.b.c: a column, a Nested field as the server lists one, or an element of either.
+    return (list: readonly Token[]): boolean =>
+      scanKeyColumnTokens(
+        list,
+        (i, token) => {
+          // `a.b.c` names a, a.b and a.b.c: a column, a Nested field as the server lists one, or an element of either.
+          let path = token.value;
+          if (hidden.has(path)) return true;
+          for (let j = i + 1; isPunct(list[j], ".") && (list[j + 1]?.kind === "word" || list[j + 1]?.kind === "quoted"); j += 2) {
+            path += `.${list[j + 1]!.value}`;
+            if (hidden.has(path)) return true;
+          }
+          return false;
+        },
+        allDeclared,
+      );
+  }
+  return (list: readonly Token[]): boolean =>
+    scanKeyColumnTokens(
+      list,
+      (i, token) => {
         let path = token.value;
-        if (hidden.has(path)) return true;
+        let ok = readable.has(path);
         for (let j = i + 1; isPunct(list[j], ".") && (list[j + 1]?.kind === "word" || list[j + 1]?.kind === "quoted"); j += 2) {
           path += `.${list[j + 1]!.value}`;
-          if (hidden.has(path)) return true;
+          if (readable.has(path)) ok = true;
         }
-      }
-      return false;
-    };
-  }
-  return (list: readonly Token[]): boolean => {
-    for (let i = 0; i < list.length; i++) {
-      const token = list[i]!;
-      if (token.kind !== "word" && token.kind !== "quoted") continue;
-      if (token.kind === "word" && isPunct(list[i + 1], "(")) continue;
-      if (token.kind === "word" && KEY_SYNTAX.has(token.text.toUpperCase())) continue;
-      if (i > 0 && isPunct(list[i - 1], ".")) continue;
-      if (i > 1 && isPunct(list[i - 1], ":") && isPunct(list[i - 2], ":")) continue;
-      if (isPunct(list[i + 1], "-") && isPunct(list[i + 2], ">")) continue;
-      let path = token.value;
-      let ok = readable.has(path);
-      for (let j = i + 1; isPunct(list[j], ".") && (list[j + 1]?.kind === "word" || list[j + 1]?.kind === "quoted"); j += 2) {
-        path += `.${list[j + 1]!.value}`;
-        if (readable.has(path)) ok = true;
-      }
-      if (!ok) return true;
-    }
-    return false;
-  };
+        return !ok;
+      },
+      readable,
+    );
 }
 
 /** Leading key expressions of `sorting_key`/`primary_key` that name no hidden column (truncated at the first hidden entry, #123). */
@@ -1288,6 +1373,7 @@ const SEMANTICS_OVERLAY: Type = {
             kind: among("equi", "asof"),
             on: { l: { p: [name, name] }, c: true },
             expect: among("1:1", "m:1"),
+            cardinality: among("1:1", "m:1", "1:m", "m:n"),
             how: among("left", "inner"),
             time: { p: [name, name] },
             direction: among("backward", "forward"),
@@ -2882,22 +2968,46 @@ function normalizeDdlType(list: readonly Token[], source: string): string {
 }
 
 function stripOuterParens(list: readonly Token[]): readonly Token[] {
-  if (list.length >= 2 && isPunct(list[0], "(") && closing(list, 0) === list.length - 1) {
-    return list.slice(1, list.length - 1);
+  let cur = list;
+  while (cur.length >= 2 && isPunct(cur[0], "(") && closing(cur, 0) === cur.length - 1) {
+    cur = cur.slice(1, cur.length - 1);
   }
-  return list;
+  return cur;
 }
 
-function collectKeyIdents(exprTokens: readonly Token[] | undefined): Set<string> {
-  const out = new Set<string>();
-  if (!exprTokens) return out;
-  for (let i = 0; i < exprTokens.length; i++) {
-    const tok = exprTokens[i]!;
-    if (tok.kind !== "word" && tok.kind !== "quoted") continue;
-    if (tok.kind === "word" && isPunct(exprTokens[i + 1], "(")) continue;
-    if (tok.kind === "word" && KEY_SYNTAX.has(tok.text.toUpperCase())) continue;
-    out.add(tok.value);
+function unwrapKeyTupleTokens(exprTokens: readonly Token[] | undefined): readonly Token[] {
+  if (!exprTokens?.length) return [];
+  let cur = stripOuterParens(exprTokens);
+  while (
+    cur.length >= 3 &&
+    isWord(cur[0], "TUPLE") &&
+    isPunct(cur[1], "(") &&
+    closing(cur, 1) === cur.length - 1
+  ) {
+    cur = stripOuterParens(cur.slice(2, cur.length - 1));
   }
+  return cur;
+}
+
+function collectKeyIdents(exprTokens: readonly Token[] | undefined, knownCols?: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>();
+  if (!exprTokens?.length) return out;
+  scanKeyColumnTokens(
+    exprTokens,
+    (i, tok) => {
+      let path = tok.value;
+      out.add(path);
+      for (
+        let j = i + 1;
+        isPunct(exprTokens[j], ".") && (exprTokens[j + 1]?.kind === "word" || exprTokens[j + 1]?.kind === "quoted");
+        j += 2
+      ) {
+        path += `.${exprTokens[j + 1]!.value}`;
+        out.add(path);
+      }
+    },
+    knownCols,
+  );
   return out;
 }
 
@@ -3124,11 +3234,8 @@ export function fromDdl(ddlSql: string, options: FromDdlOptions = {}): CatalogSn
     if (!engine) engine = "MergeTree";
 
     const cleanKeyText = (exprTokens: readonly Token[] | undefined): string => {
-      if (!exprTokens?.length) return "";
-      const inner = stripOuterParens(exprTokens);
-      if (inner.length === 2 && isWord(inner[0], "tuple") && isPunct(inner[1], "(")) return "";
-      if (inner.length === 3 && isWord(inner[0], "tuple") && isPunct(inner[1], "(") && isPunct(inner[2], ")")) return "";
-      return renderTokensSql(inner);
+      const inner = unwrapKeyTupleTokens(exprTokens);
+      return inner.length ? renderTokensSql(inner) : "";
     };
 
     const parsedCols: { readonly name: string; readonly ordinal: number; readonly type: string; readonly comment: string; readonly defaultKind: string }[] = [];
@@ -3195,15 +3302,16 @@ export function fromDdl(ddlSql: string, options: FromDdlOptions = {}): CatalogSn
       }
     }
 
+    const knownColSet = new Set(parsedCols.map((c) => c.name));
     const sortingKeyText = cleanKeyText(orderExprTokens);
     const primaryKeyText = primaryExprTokens ? cleanKeyText(primaryExprTokens) : sortingKeyText;
     const partitionKeyText = partitionExprTokens ? renderTokensSql(partitionExprTokens) : "";
     const samplingKeyText = sampleExprTokens ? renderTokensSql(sampleExprTokens) : "";
 
-    const sortingSet = collectKeyIdents(orderExprTokens ? stripOuterParens(orderExprTokens) : undefined);
-    const primarySet = primaryExprTokens ? collectKeyIdents(stripOuterParens(primaryExprTokens)) : sortingSet;
-    const partitionSet = collectKeyIdents(partitionExprTokens);
-    const samplingSet = collectKeyIdents(sampleExprTokens);
+    const sortingSet = collectKeyIdents(unwrapKeyTupleTokens(orderExprTokens), knownColSet);
+    const primarySet = primaryExprTokens ? collectKeyIdents(unwrapKeyTupleTokens(primaryExprTokens), knownColSet) : sortingSet;
+    const partitionSet = collectKeyIdents(partitionExprTokens, knownColSet);
+    const samplingSet = collectKeyIdents(sampleExprTokens, knownColSet);
 
     for (const col of parsedCols) {
       columnRows.push({

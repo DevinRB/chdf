@@ -1306,7 +1306,7 @@ export const bindSealedParams: (entry: SealedEntry, values?: Readonly<Record<str
 /** Fresh random sealed `query_id` (#452); called only on Promise-returning paths (L10). */
 const nextQueryId = (): string => randomQueryId("chdf-s");
 
-function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall, forServer = false): Record<string, unknown> {
+function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall, forServer = false): Readonly<Record<string, unknown>> {
   const present = new Set<string>(call.params.map((p) => p.name));
   const extraFlags: BoundParam[] = [];
   const omitted: ParamInfo[] = [];
@@ -4858,6 +4858,7 @@ function parseStaticDecimal(raw: unknown, scale: number, colName: string): Decim
 }
 
 let staticUtf8Encoder: TextEncoder | undefined;
+let staticUtf8Decoder: TextDecoder | undefined;
 
 function coerceStaticCell(raw: unknown, dtype: ChDtype, colName: string): unknown {
   if (raw === null || raw === undefined) return null;
@@ -4927,6 +4928,30 @@ function coerceStaticCell(raw: unknown, dtype: ChDtype, colName: string): unknow
   if (inner.kind === "geo" && inner.geo !== "Geometry") {
     return coerceStaticCell(raw, geoWireDtype(inner.geo), colName);
   }
+  if (inner.kind === "string") {
+    let bytesVal: Uint8Array | undefined;
+    if (raw instanceof Uint8Array) {
+      bytesVal = raw;
+    } else if (isPlain(raw) && raw["$chdf"] === "bytes") {
+      if (typeof raw["base64"] !== "string") {
+        fail("E-IR", `Invalid $chdf bytes envelope in static column ${JSON.stringify(colName)}.`);
+      }
+      bytesVal = decodeBase64Strict(raw["base64"]);
+    }
+    if (bytesVal !== undefined) {
+      if (inner.fixed !== undefined) {
+        if (bytesVal.byteLength > inner.fixed) {
+          fail("E-IR", `Static FixedString(${inner.fixed}) column ${JSON.stringify(colName)} exceeded width (${bytesVal.byteLength} bytes).`);
+        }
+        if (bytesVal.byteLength < inner.fixed) {
+          const padded = new Uint8Array(inner.fixed);
+          padded.set(bytesVal);
+          return padded;
+        }
+      }
+      return bytesVal;
+    }
+  }
   return raw;
 }
 
@@ -4983,8 +5008,11 @@ function buildStaticColumnInit(colSpec: { readonly name: string; readonly type: 
     return { info, length: n, nullCount, storage: { kind: "bool", bits }, ...(validity ? { validity } : {}), readValue: (r) => ((bits[r >> 3]! >> (r & 7)) & 1) === 1 };
   }
   if (inner.kind === "string" || inner.kind === "enum" || inner.kind === "uuid" || inner.kind === "ipv4" || inner.kind === "ipv6") {
-    const enc = (staticUtf8Encoder ??= new TextEncoder());
-    const encoded = values.map((v) => (v === null ? undefined : enc.encode(String(v))));
+    const encoded = values.map((v) => {
+      if (v === null) return undefined;
+      if (v instanceof Uint8Array) return v;
+      return (staticUtf8Encoder ??= new TextEncoder()).encode(String(v));
+    });
     const offsets = new Uint32Array(n + 1);
     let total = 0;
     for (let i = 0; i < n; i++) {
@@ -4997,7 +5025,17 @@ function buildStaticColumnInit(colSpec: { readonly name: string; readonly type: 
       const part = encoded[i];
       if (part) bytes.set(part, offsets[i]!);
     }
-    return { info, length: n, nullCount, storage: { kind: "utf8", offsets: new Int32Array(offsets.buffer), bytes }, ...(validity ? { validity } : {}), readValue: (r) => String(values[r]!) };
+    return {
+      info,
+      length: n,
+      nullCount,
+      storage: { kind: "utf8", offsets: new Int32Array(offsets.buffer), bytes },
+      ...(validity ? { validity } : {}),
+      readValue: (r) => {
+        const v = values[r]!;
+        return v instanceof Uint8Array ? (staticUtf8Decoder ??= new TextDecoder()).decode(v) : String(v);
+      },
+    };
   }
   return {
     info,

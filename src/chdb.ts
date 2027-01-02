@@ -39,6 +39,8 @@ import {
   connectImpl,
   connectionSnapshot,
   forwardConnectionMetadata,
+  getConnectionTenantRlsConfigs,
+  hasConnectionInsertPlugins,
   hasStrictTenantRls,
   inferInlineSpecs,
   introspectSnapshot,
@@ -82,7 +84,7 @@ import { given, takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings, type TransportWriter } from "./transport.ts";
 import { sqlTypeText, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { checkExternalBudgets, civilDate, instantWire, paramText as wireParamText, validateDatabaseName, validateExternalTableName, wireParams } from "./wire.ts";
+import { checkExternalBudgets, civilDate, getPredecodedChdbParams, instantWire, paramText as wireParamText, validateDatabaseName, validateExternalTableName, wireParams } from "./wire.ts";
 import type { SeedCatalogOptions, SeedCatalogResult } from "./ddl.ts";
 
 export interface ChdbStreamChunkLike {
@@ -824,7 +826,8 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
         if (!HTTP_ONLY_SETTINGS.has(k) && !HTTP_SESSION_PARAMS.has(k) && SETTING_NAME.test(k)) perQuery[k] = v;
       }
 
-      const rawParams = wireParams(query as never);
+      const predecoded = getPredecodedChdbParams(request);
+      const rawParams = predecoded ?? wireParams(query as never);
       const params: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(rawParams)) {
         params[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? wireParamText(v) : v;
@@ -1705,6 +1708,11 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       "2 localEngines ifNotExists databases targetDatabase onCluster fallbackEngine dryRun",
       async (rawSnapshot: unknown, rawOptions?: unknown): Promise<SeedCatalogResult> => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        if (hasStrictTenantRls(currentConn)) {
+          fail("E-ROLE", "tenantRlsPlugin refuses seedCatalog() DDL under mandatory tenant isolation.", {
+            suggestion: "Seed schemas on an admin connection before attaching tenantRlsPlugin(), or pass { allowRawQuery: true } only for trusted admin statements.",
+          });
+        }
         if (!rawSnapshot || typeof rawSnapshot !== "object" || !Array.isArray((rawSnapshot as CatalogSnapshot).tables)) {
           fail("E-TYPE", "seedCatalog() requires a CatalogSnapshot with a tables array.");
         }
@@ -1725,6 +1733,11 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       rawOptions?: unknown,
     ): Promise<Frame<Schema>> => {
       if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+      if (hasStrictTenantRls(currentConn)) {
+        fail("E-ROLE", "tenantRlsPlugin refuses loadTable() DDL/writes under mandatory tenant isolation.", {
+          suggestion: "Create tables on an admin connection and use conn.insert() on the tenant-scoped connection, or pass { allowRawQuery: true } only for trusted admin statements.",
+        });
+      }
       const tblName = userName(rawName, "loadTable() table name");
       const opts = rawOptions === undefined ? {} : given(rawOptions, "loadTable", "database", "replace", "columns");
       const replace =
@@ -1739,8 +1752,11 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
           : validateDatabaseName(opts["database"], "loadTable({ database })");
       const targetDb = explicitDb ?? defaultTargetDb;
 
+      const rlsConfigs = getConnectionTenantRlsConfigs(currentConn);
+      const routeThroughInsert = hasConnectionInsertPlugins(currentConn);
       let cols: ColumnarLoadSpec[] = [];
       let batchParams: readonly Record<string, readonly unknown[]>[];
+      let hasRowsToWrite = false;
 
       if (isResultTableLike(tableOrRows)) {
         if (opts["columns"] !== undefined) {
@@ -1748,7 +1764,8 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         }
         const prepared = prepareTableColumnarLoad(tableOrRows);
         cols = [...prepared.cols];
-        batchParams = prepared.batches;
+        batchParams = routeThroughInsert ? [] : prepared.batches;
+        hasRowsToWrite = tableOrRows.numRows > 0;
       } else if (Array.isArray(tableOrRows)) {
         let colSpecs: Record<string, TypeSpecImpl>;
         if (opts["columns"] === undefined) {
@@ -1763,6 +1780,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         const specEntries = Object.entries(colSpecs);
         if (!specEntries.length) fail("E-TYPE", "loadTable() requires at least one column.");
         const numRows = tableOrRows.length;
+        hasRowsToWrite = numRows > 0;
         for (const [colName, spec] of specEntries) {
           if (!spec || typeof spec !== "object" || !("rt" in spec)) {
             fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} needs a type from t.`);
@@ -1786,28 +1804,53 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
             hexBinary,
           });
         }
-        const batchesOut: Record<string, readonly unknown[]>[] = [];
-        for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
-          const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
-          const colArrays: unknown[][] = cols.map(() => new Array<unknown>(end - start));
-          for (let r = start; r < end; r++) {
+        if (routeThroughInsert) {
+          for (let r = 0; r < numRows; r++) {
             const rowObj = tableOrRows[r];
             if (rowObj === null || typeof rowObj !== "object" || Array.isArray(rowObj)) {
               fail("E-TYPE", `loadTable() row ${r} must be an object.`);
             }
-            const rec = rowObj as Record<string, unknown>;
-            for (let ci = 0; ci < cols.length; ci++) {
-              const c = cols[ci]!;
-              colArrays[ci]![r - start] = bindLoadCell(Object.hasOwn(rec, c.name) ? rec[c.name] : undefined, c.rt, c.name, c.hexBinary);
-            }
           }
-          const paramsRec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
-          for (let ci = 0; ci < cols.length; ci++) paramsRec[`_chdf_c${ci}`] = colArrays[ci]!;
-          batchesOut.push(paramsRec);
+          batchParams = [];
+        } else {
+          const batchesOut: Record<string, readonly unknown[]>[] = [];
+          for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
+            const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
+            const colArrays: unknown[][] = cols.map(() => new Array<unknown>(end - start));
+            for (let r = start; r < end; r++) {
+              const rowObj = tableOrRows[r];
+              if (rowObj === null || typeof rowObj !== "object" || Array.isArray(rowObj)) {
+                fail("E-TYPE", `loadTable() row ${r} must be an object.`);
+              }
+              const rec = rowObj as Record<string, unknown>;
+              for (let ci = 0; ci < cols.length; ci++) {
+                const c = cols[ci]!;
+                colArrays[ci]![r - start] = bindLoadCell(Object.hasOwn(rec, c.name) ? rec[c.name] : undefined, c.rt, c.name, c.hexBinary);
+              }
+            }
+            const paramsRec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
+            for (let ci = 0; ci < cols.length; ci++) paramsRec[`_chdf_c${ci}`] = colArrays[ci]!;
+            batchesOut.push(paramsRec);
+          }
+          batchParams = batchesOut;
         }
-        batchParams = batchesOut;
       } else {
         fail("E-TYPE", "loadTable() takes a Table or an array of row objects.");
+      }
+
+      if (rlsConfigs.length > 0) {
+        const effectiveDb = targetDb ?? currentConn.database ?? "default";
+        for (const cfg of rlsConfigs) {
+          if (!cfg.isExempt(effectiveDb, tblName) && !cols.some((c) => c.name === cfg.column)) {
+            fail(
+              "E-ROLE",
+              `tenantRlsPlugin: loadTable(${JSON.stringify(tblName)}) target lacks tenant column ${JSON.stringify(cfg.column)}.`,
+              {
+                suggestion: `Include ${JSON.stringify(cfg.column)} in the table columns or list ${JSON.stringify(`${effectiveDb}.${tblName}`)} in exemptTables.`,
+              },
+            );
+          }
+        }
       }
 
       if (targetDb !== undefined && !BUILTIN_CHDB_DATABASES.has(targetDb)) {
@@ -1825,17 +1868,34 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       const colDefs = cols.map((c) => `${quoteChdbIdent(c.name)} ${c.typeText}`).join(", ");
       await transport.exec(`CREATE TABLE ${targetSql} (${colDefs}) ENGINE = Memory`);
 
-      if (batchParams.length > 0) {
-        const insertSql = buildColumnarInsertSql(targetSql, cols);
-        for (const batch of batchParams) {
-          await transport.exec(insertSql, batch);
+      if (routeThroughInsert) {
+        if (targetDb !== undefined && (trackedDbs.size > 0 || introspectDbs !== undefined)) {
+          trackedDbs.add(targetDb);
         }
-      }
+        await refreshInternal({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: tblName });
+        if (hasRowsToWrite) {
+          const insertTarget = targetDb !== undefined ? `${targetDb}.${tblName}` : tblName;
+          try {
+            await (currentConn.insert as (t: unknown, d: unknown) => Promise<unknown>)(insertTarget, tableOrRows);
+          } catch (err) {
+            await transport.exec(`DROP TABLE IF EXISTS ${targetSql}`).catch(() => {});
+            await refreshInternal({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: tblName }).catch(() => {});
+            throw err;
+          }
+        }
+      } else {
+        if (batchParams.length > 0) {
+          const insertSql = buildColumnarInsertSql(targetSql, cols);
+          for (const batch of batchParams) {
+            await transport.exec(insertSql, batch);
+          }
+        }
 
-      if (targetDb !== undefined && (trackedDbs.size > 0 || introspectDbs !== undefined)) {
-        trackedDbs.add(targetDb);
+        if (targetDb !== undefined && (trackedDbs.size > 0 || introspectDbs !== undefined)) {
+          trackedDbs.add(targetDb);
+        }
+        await refreshInternal({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: tblName });
       }
-      await refreshInternal({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: tblName });
 
       const dbMap = currentConn.db as unknown as Record<string, Record<string, Frame<Schema>>>;
       if (targetDb !== undefined) {

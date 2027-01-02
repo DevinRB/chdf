@@ -279,8 +279,8 @@ export function emitGeoSql<F>(
     case "haversineM":
       return {
         sql: [
-          "(2.0 * 6371007.180918475 * asin(least(1.0, sqrt(pow(sin(radians(toFloat64(", a3!, ") - toFloat64(", a1!, ")) / 2.0), 2) + ",
-          "cos(radians(toFloat64(", a1!, "))) * cos(radians(toFloat64(", a3!, "))) * pow(sin(radians(toFloat64(", a2!, ") - toFloat64(", a0!, ")) / 2.0), 2)))))",
+          "(2.0 * 6371007.180918475 * asin(arrayMap(_chdf_h -> if(_chdf_h > 1.0, 1.0, _chdf_h), [sqrt(pow(sin(radians(toFloat64(", a3!, ") - toFloat64(", a1!, ")) / 2.0), 2) + ",
+          "cos(radians(toFloat64(", a1!, "))) * cos(radians(toFloat64(", a3!, "))) * pow(sin(radians(toFloat64(", a2!, ") - toFloat64(", a0!, ")) / 2.0), 2))])[1]))",
         ],
       };
     case "pointInPolygon":

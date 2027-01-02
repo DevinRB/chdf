@@ -921,7 +921,9 @@ function fromLiteral(typeText: string, value: unknown): TypedVal {
 }
 
 let utf8Encoder: TextEncoder | undefined;
+let utf8Decoder: TextDecoder | undefined;
 const encodeUtf8 = (s: string): Uint8Array => (utf8Encoder ??= new TextEncoder()).encode(s);
+const decodeUtf8 = (b: Uint8Array): string => (utf8Decoder ??= new TextDecoder()).decode(b);
 
 /** S19: UTF-8 byte-order string comparison matching ClickHouse. */
 function compareUtf8(a: string, b: string): number {
@@ -1086,8 +1088,19 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
     return rx < ry ? -1 : rx > ry ? 1 : 0;
   }
   if (a instanceof Uint8Array || b instanceof Uint8Array) {
-    const abytes = a instanceof Uint8Array ? a : encodeUtf8(String(a));
-    const bbytes = b instanceof Uint8Array ? b : encodeUtf8(String(b));
+    const aFixed = ab.kind === "string" && ab.fixed !== undefined;
+    const bFixed = bb.kind === "string" && bb.fixed !== undefined;
+    const stripNul = (aFixed || bFixed) && (ab.kind !== bb.kind || (ab.kind === "string" && bb.kind === "string" && ab.fixed !== bb.fixed));
+    let abytes = a instanceof Uint8Array ? a : encodeUtf8(String(a));
+    let bbytes = b instanceof Uint8Array ? b : encodeUtf8(String(b));
+    if (stripNul) {
+      let aEnd = abytes.byteLength;
+      while (aEnd > 0 && abytes[aEnd - 1] === 0) aEnd--;
+      if (aEnd < abytes.byteLength) abytes = abytes.subarray(0, aEnd);
+      let bEnd = bbytes.byteLength;
+      while (bEnd > 0 && bbytes[bEnd - 1] === 0) bEnd--;
+      if (bEnd < bbytes.byteLength) bbytes = bbytes.subarray(0, bEnd);
+    }
     const len = Math.min(abytes.byteLength, bbytes.byteLength);
     for (let i = 0; i < len; i++) {
       if (abytes[i]! !== bbytes[i]!) return abytes[i]! < bbytes[i]! ? -1 : 1;
@@ -1287,6 +1300,10 @@ function groupKeyIdentity(v: unknown, base?: ChDtype): string {
   if (typeof v === "boolean") return v ? "T:1" : "T:0";
   if (typeof v === "string") return `S:${v.length}:${v}`;
   if (v instanceof Uint8Array) {
+    if (v.byteLength === 0 || isValidUtf8(v)) {
+      const s = decodeUtf8(v);
+      return `S:${s.length}:${s}`;
+    }
     let hex = "";
     for (let i = 0; i < v.byteLength; i++) hex += v[i]!.toString(16).padStart(2, "0");
     return `X:${v.byteLength}:${hex}`;
@@ -2906,18 +2923,37 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
       return { v: ticks, base: target };
     }
     case "string": {
-      if (inner.base.kind === "decimal") return { v: new DecimalValueImpl(inner.v as bigint, inner.base.scale).toString(), base: target };
-      if (inner.base.kind === "date") return { v: new DateValueImpl(Number(inner.v as bigint)).toISOString(), base: target };
-      if (inner.base.kind === "datetime") return { v: new InstantValueImpl(inner.v as bigint, 0, inner.base.timezone).toISOString(), base: target };
-      if (inner.base.kind === "datetime64") return { v: new InstantValueImpl(inner.v as bigint, inner.base.precision as DateTimePrecision, inner.base.timezone).toISOString(), base: target };
-      if (inner.base.kind === "bool") return { v: inner.v ? "true" : "false", base: target };
+      if (inner.v instanceof Uint8Array) {
+        if (target.fixed !== undefined) {
+          if (inner.v.byteLength > target.fixed) {
+            fail("E-TYPE", `Cannot cast ${inner.v.byteLength}-byte value to ${dtypeToText(target)}.`);
+          }
+          if (inner.v.byteLength < target.fixed) {
+            const padded = new Uint8Array(target.fixed);
+            padded.set(inner.v);
+            return { v: padded, base: target };
+          }
+        }
+        return { v: inner.v, base: target };
+      }
+      const padFixed = (s: string): string => {
+        if (target.fixed === undefined) return s;
+        const room = target.fixed - encodeUtf8(s).byteLength;
+        if (room < 0) fail("E-TYPE", `Cannot cast ${JSON.stringify(s)} to ${dtypeToText(target)}.`);
+        return room === 0 ? s : s + "\0".repeat(room);
+      };
+      if (inner.base.kind === "decimal") return { v: padFixed(new DecimalValueImpl(inner.v as bigint, inner.base.scale).toString()), base: target };
+      if (inner.base.kind === "date") return { v: padFixed(new DateValueImpl(Number(inner.v as bigint)).toISOString()), base: target };
+      if (inner.base.kind === "datetime") return { v: padFixed(new InstantValueImpl(inner.v as bigint, 0, inner.base.timezone).toISOString()), base: target };
+      if (inner.base.kind === "datetime64") return { v: padFixed(new InstantValueImpl(inner.v as bigint, inner.base.precision as DateTimePrecision, inner.base.timezone).toISOString()), base: target };
+      if (inner.base.kind === "bool") return { v: padFixed(inner.v ? "true" : "false"), base: target };
       if (inner.base.kind === "float") {
         const x = inner.v as number;
-        return { v: Number.isNaN(x) ? "nan" : x === Infinity ? "inf" : x === -Infinity ? "-inf" : Object.is(x, -0) ? "-0" : String(x), base: target };
+        return { v: padFixed(Number.isNaN(x) ? "nan" : x === Infinity ? "inf" : x === -Infinity ? "-inf" : Object.is(x, -0) ? "-0" : String(x)), base: target };
       }
-      if (typeof inner.v === "bigint") return { v: inner.v.toString(), base: target };
-      if (typeof inner.v === "string") return { v: inner.v, base: target };
-      return { v: canonicalLocalValue(inner.v, inner.base) ?? "", base: target };
+      if (typeof inner.v === "bigint") return { v: padFixed(inner.v.toString()), base: target };
+      if (typeof inner.v === "string") return { v: padFixed(inner.v), base: target };
+      return { v: padFixed(canonicalLocalValue(inner.v, inner.base) ?? ""), base: target };
     }
     case "bool": {
       if (typeof inner.v === "boolean") return { v: inner.v, base: target };
@@ -5591,6 +5627,21 @@ function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean, fixedNorm
     const s = fixedNormalized ? v.replace(/\0+$/, "") : v;
     return `s:${s.length}:${s}`;
   }
+  if (v instanceof Uint8Array) {
+    let b = v;
+    if (fixedNormalized) {
+      let end = b.byteLength;
+      while (end > 0 && b[end - 1] === 0) end--;
+      if (end < b.byteLength) b = b.subarray(0, end);
+    }
+    if (b.byteLength === 0 || isValidUtf8(b)) {
+      const s = decodeUtf8(b);
+      return `s:${s.length}:${s}`;
+    }
+    let hex = "";
+    for (let i = 0; i < b.byteLength; i++) hex += b[i]!.toString(16).padStart(2, "0");
+    return `x:${b.byteLength}:${hex}`;
+  }
   return null;
 }
 
@@ -6082,6 +6133,11 @@ function evalWindowsForExpr(
 function castFullKeyVal(v: unknown, fromBase: ChDtype, toBase: ChDtype): unknown {
   if (v === null || v === undefined) return null;
   if (fromBase.kind === "string" && fromBase.fixed !== undefined && toBase.kind === "string" && toBase.fixed === undefined) {
+    if (v instanceof Uint8Array) {
+      let end = v.byteLength;
+      while (end > 0 && v[end - 1] === 0) end--;
+      return end === v.byteLength ? v : v.subarray(0, end);
+    }
     return (v as string).replace(/\0+$/, "");
   }
   if (fromBase.kind === "ipv4" && toBase.kind === "ipv6") {
