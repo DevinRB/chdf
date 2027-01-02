@@ -42,7 +42,7 @@ const docOperators = docs.operators as Readonly<Record<string, DocItem>>;
 const docBuiltins = docs.builtins as Readonly<Record<string, DocItem>>;
 const docHelpers = docs.helpers as Readonly<Record<string, HelperDocItem>>;
 const PACK_NAMESPACES = ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"] as const;
-const HELPER_NAMESPACES = ["ts", "exact", "geo"] as const;
+const HELPER_NAMESPACES = ["ts", "exact"] as const;
 
 /** Collapses rows with identical descriptions into one line: `a, b: text`. */
 function grouped(rows: readonly (readonly [name: string, text: string])[]): string[] {
@@ -231,6 +231,27 @@ function buildCatalog(extra?: CustomDocs): readonly FunctionDoc[] {
   return Object.freeze(merged);
 }
 
+const GEO_MEMBERS_LOWER: ReadonlySet<string> = new Set(
+  ((signatures.constructors as Readonly<Record<string, string>>)["geo.*"] ?? "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((m) => m.toLowerCase()),
+);
+
+const COLS_MEMBERS_LOWER: ReadonlySet<string> = new Set([
+  "all",
+  "numeric",
+  "string",
+  "temporal",
+  "measures",
+  "dimensions",
+  "bytype",
+  "matching",
+  "exclude",
+  "prefix",
+  "suffix",
+]);
+
 const VERB_ALIASES: Readonly<Record<string, string>> = {
   groupBy: "groupBy().agg()",
   resample: "resample().agg()",
@@ -239,11 +260,18 @@ const VERB_ALIASES: Readonly<Record<string, string>> = {
   t: "t.*",
   law: "law.*",
   build: "build.*",
+  geo: "geo.*",
+  "cols.*": "cols",
   fn: "fn.* / aggFn.*",
   aggFn: "fn.* / aggFn.*",
   "law.unique": "law.*",
   "law.notNull": "law.*",
   "law.causal": "law.*",
+};
+
+const EXTRA_VERB_META: Readonly<Record<string, string>> = {
+  nest: "group keys plus nested Array(Tuple(...)) column; order none",
+  joinLocal: "left columns plus matched local columns; order none",
 };
 
 function candidateNames(raw: string): readonly string[] {
@@ -258,6 +286,22 @@ function candidateNames(raw: string): readonly string[] {
   if (parts.length >= 2) {
     const head = parts[0]!;
     const last = parts[parts.length - 1]!;
+    const headLower = head.toLowerCase();
+    const lastLower = last.toLowerCase();
+    // Strict namespace resolution for `geo.*` and `cols.*` — never fall through to bare `last`
+    // (so `cols.all` matches `cols`, never `all(...preds)`, and `geo.nonexistent` returns []).
+    if (headLower === "geo") {
+      if (parts.length === 2 && (last === "*" || GEO_MEMBERS_LOWER.has(lastLower))) {
+        out.add("geo.*");
+      }
+      return [...out];
+    }
+    if (headLower === "cols") {
+      if (parts.length === 2 && (last === "*" || COLS_MEMBERS_LOWER.has(lastLower))) {
+        out.add("cols");
+      }
+      return [...out];
+    }
     const lastTwo = parts.slice(-2).join(".");
     out.add(lastTwo);
     // Namespace wildcards like `t.String` -> `t.*`, `law.unique` -> `law.*`, `build.planOf` -> `build.*`
@@ -317,7 +361,8 @@ function render(options?: GuideOptions): string {
     }),
     ...extraFrameMethods.map(([name, sig]) => {
       const summary = docVerbs[name]?.summary;
-      return `${name}: same; order kept.${summary ? ` ${sentence(summary)}` : ""} Call: ${sig}`;
+      const shape = EXTRA_VERB_META[name] ?? "same; order kept";
+      return `${name}: ${shape}.${summary ? ` ${sentence(summary)}` : ""} Call: ${sig}`;
     }),
     "",
     "## Option Shapes",

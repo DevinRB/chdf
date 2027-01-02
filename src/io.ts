@@ -373,9 +373,25 @@ export function fromRows(
 function readDelimited(
   text: string,
   defaultDelimiter: string,
-  options: DelimitedReadOptions<SchemaSpec | undefined> = {},
+  rawOptions: DelimitedReadOptions<SchemaSpec | undefined> | undefined,
+  what: string,
 ): Table<DynamicSchema> {
-  if (typeof text !== "string") fail("E-TYPE", "Expected a string input.");
+  if (typeof text !== "string") fail("E-TYPE", `${what}() expects a string input.`);
+  const options = given(
+    rawOptions,
+    what,
+    "delimiter",
+    "header",
+    "nullValues",
+    "columns",
+    "infer",
+    "trim",
+  ) as DelimitedReadOptions<SchemaSpec | undefined>;
+  if (options.columns !== undefined && (!isPlainObject(options.columns) || isTypeSpec(options.columns))) {
+    fail("E-TYPE", `${what}({ columns }) must be a plain object mapping column names to type specs from t.`, {
+      suggestion: `Pass e.g. ${what}(text, { columns: { id: t.Int64 } }).`,
+    });
+  }
   const delimiter = options.delimiter ?? defaultDelimiter;
   const headerOpt = options.header ?? true;
   const hasCustomNulls = options.nullValues !== undefined;
@@ -675,9 +691,10 @@ export function fromCsv<S extends Schema = DynamicSchema>(
 ): Table<S>;
 export function fromCsv(
   text: string,
-  options: DelimitedReadOptions<SchemaSpec | undefined> = {},
+  options?: DelimitedReadOptions<SchemaSpec | undefined>,
 ): unknown {
-  return readDelimited(text, ",", options);
+  atMost("fromCsv", 2, arguments.length);
+  return readDelimited(text, ",", options, "fromCsv");
 }
 
 /** Parse tab-separated (TSV) text into an immutable `chdf` `Table`. */
@@ -695,9 +712,10 @@ export function fromTsv<S extends Schema = DynamicSchema>(
 ): Table<S>;
 export function fromTsv(
   text: string,
-  options: DelimitedReadOptions<SchemaSpec | undefined> = {},
+  options?: DelimitedReadOptions<SchemaSpec | undefined>,
 ): unknown {
-  return readDelimited(text, "\t", options);
+  atMost("fromTsv", 2, arguments.length);
+  return readDelimited(text, "\t", options, "fromTsv");
 }
 
 /** Parse a JSON array of row objects (string or already parsed array) into an immutable `chdf` `Table`. */
@@ -800,16 +818,18 @@ export function toSerializableRows(table: AnyTable, options?: SerializableRowsOp
 
 /** Format an immutable `chdf` `Table` or `AnyTable` as a GitHub-Flavored Markdown table (L10). */
 export function toMarkdown(table: AnyTable, options?: TableMarkdownOptions): string {
+  atMost("toMarkdown", 2, arguments.length);
   if (table === null || typeof table !== "object" || !Array.isArray(table.columns) || typeof table.numRows !== "number" || typeof table.col !== "function") {
     fail("E-TYPE", "toMarkdown() expects a chdf Table.");
   }
-  if (options?.maxRows !== undefined) {
-    if (typeof options.maxRows !== "number" || !Number.isInteger(options.maxRows) || options.maxRows < 0) {
+  const opts = given(options, "toMarkdown", "maxRows") as TableMarkdownOptions;
+  if (opts.maxRows !== undefined) {
+    if (typeof opts.maxRows !== "number" || !Number.isInteger(opts.maxRows) || opts.maxRows < 0) {
       fail("E-TYPE", "toMarkdown() maxRows must be a non-negative integer.");
     }
   }
-  if (typeof table.toMarkdown === "function") return table.toMarkdown(options);
-  return formatTableMarkdown(table as never, options);
+  if (typeof table.toMarkdown === "function") return table.toMarkdown(opts);
+  return formatTableMarkdown(table as never, opts);
 }
 
 /** Serialize an immutable `chdf` `Table` or `AnyTable` to a JSON array string without precision loss (L5, L10). */

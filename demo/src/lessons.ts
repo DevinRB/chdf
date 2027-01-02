@@ -1,5 +1,5 @@
 // 11 progressive hands-on lessons across 4 phases (Explore & Research -> Declarative -> Stamp & Publish -> Domain Packs)
-// and 30 scratchpad starter recipes (all 7 packs, S3/R2/Iceberg, bitemporal finance, auto-hydration, cursors, DDL/migrations, and MCP/LLM tools) for the chdf playground.
+// and 37 standalone recipes (all 7 packs, S3/R2/Iceberg, bitemporal finance, auto-hydration, cursors, DDL/migrations, MCP/LLM tools, pure-JS Parquet, ODCS/Ossie/Mosaic/Audience, receipts/incrementalization, and spatial/GeoParquet) for the chdf playground.
 // Every snippet is verified against the real ClickHouse Playground catalog schemas:
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
@@ -2722,7 +2722,7 @@ toLocal(
   {
     id: "geo-h3-and-geoparquet",
     title: "Spatial Analytics, H3 Indexing & GeoParquet 1.1",
-    table: "trading.trades",
+    table: "analytics.sites",
     badge: "Geo · ADR 0260",
     description:
       "Exercise coordinate hygiene (`guardCoords`), H3 indexing (`safeToH3`), M:N `geoCrosswalk`, pure-JS EWKB/WKT codecs (`toWkb`/`parseWkb`, `toWkt`/`parseWkt`), and GeoParquet 1.1 `bbox` metadata (`writeParquet`) 100% offline.",

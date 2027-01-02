@@ -1033,22 +1033,26 @@ export function verifyDtsParity(pairs?: readonly DtsParityPair[]): { readonly ch
       skipLibCheck: true,
       noEmit: true,
     };
+    const toPosix = (p: string): string => p.replaceAll("\\", "/");
+    const distPosix = toPosix(DIST);
+    const tmpRawPosix = tmpRaw ? toPosix(tmpRaw) : undefined;
     const baseHost = ts.createCompilerHost(compilerOptions);
     const contractsAbs = resolve(ROOT, "spec/contracts.ts");
     const host: ts.CompilerHost = {
       ...baseHost,
       resolveModuleNames(moduleNames, containingFile, _reusedNames, redirectedReference, options) {
+        const containingPosix = toPosix(containingFile);
         return moduleNames.map((spec) => {
           if (spec.endsWith("/spec/contracts.ts") || spec.endsWith("/spec/contracts.js")) {
             return { resolvedFileName: contractsAbs, isExternalLibraryImport: false, extension: ts.Extension.Ts };
           }
-          if (containingFile.startsWith(DIST) && (spec === "./contracts.js" || spec === "../contracts.js")) {
+          if (containingPosix.startsWith(distPosix) && (spec === "./contracts.js" || spec === "../contracts.js")) {
             return { resolvedFileName: contractsAbs, isExternalLibraryImport: false, extension: ts.Extension.Ts };
           }
           if (spec === "ts-floor" || spec === "typescript") {
             return { resolvedFileName: resolve(ROOT, "node_modules/ts-floor/lib/typescript.d.ts"), isExternalLibraryImport: true, extension: ts.Extension.Dts };
           }
-          if (tmpRaw && containingFile.startsWith(tmpRaw) && spec.startsWith(".")) {
+          if (tmpRawPosix && containingPosix.startsWith(tmpRawPosix) && spec.startsWith(".")) {
             const targetNoExt = resolve(dirname(containingFile), spec).replace(/\.(?:ts|js|d\.ts)$/, "");
             const dtsCandidate = `${targetNoExt}.d.ts`;
             if (existsSync(dtsCandidate)) {
@@ -1287,7 +1291,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
   if (!cliText.startsWith("#!/usr/bin/env node\n")) {
     throw new Error("dist/cli.js must start with #!/usr/bin/env node");
   }
-  if ((statSync(cliPath).mode & 0o111) === 0) {
+  if (process.platform !== "win32" && (statSync(cliPath).mode & 0o111) === 0) {
     throw new Error("dist/cli.js must have executable permission bits (0755)");
   }
   if (!cliText.includes("./chunks/")) {
@@ -1319,21 +1323,25 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const ddlSpecifier = resolve(DIST, "ddl.js").replace(/\\/g, "/");
     const reactSpecifier = resolve(DIST, "react.js").replace(/\\/g, "/");
     const parquetSpecifier = resolve(DIST, "parquet.js").replace(/\\/g, "/");
+    const mosaicSpecifier = resolve(DIST, "mosaic.js").replace(/\\/g, "/");
     const ossieSpecifier = resolve(DIST, "ossie.js").replace(/\\/g, "/");
     const contractsSpecifier = resolve(DIST, "contracts-odcs.js").replace(/\\/g, "/");
     const audienceSpecifier = resolve(DIST, "audience.js").replace(/\\/g, "/");
     const lakeSpecifier = resolve(DIST, "lake.js").replace(/\\/g, "/");
     const receiptSpecifier = resolve(DIST, "receipt.js").replace(/\\/g, "/");
+    const geoSpecifier = resolve(DIST, "geo.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
       `import { now, ChdfError, tableRef, t, count, semanticOverlay, type AnyConnection, type Catalog, type ColType, type Connection, type TArray, type TFloat, type TInt, type TStr, type Table } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
+import { createExploreHandler, createHybridPreaggConnector, requestToSearchParams, searchParamsToRequest } from ${JSON.stringify(mosaicSpecifier)};
 import { fromOssie, toOssie, type OssieDocument, type OssieImportResult } from ${JSON.stringify(ossieSpecifier)};
 import { compileDataChecks, fromOdcs, runDataChecks, toOdcs, type DataCheck, type DataCheckReport, type OdcsDocument, type OdcsImportResult } from ${JSON.stringify(contractsSpecifier)};
 import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml, type AudienceView, type AudienceViewSpec, type DefineChdfExploreResult, type RenderAudienceOptions } from ${JSON.stringify(audienceSpecifier)};
 import { adaptiveExecute, openIcebergTable, type AdaptiveExecuteResult, type IcebergLocalFrame, type IcebergScanStats } from ${JSON.stringify(lakeSpecifier)};
 import { GENESIS_RECEIPT_HASH, canonicalJson, createReceipt, createReceiptAsync, createReceiptLedger, hashPayload, verifyReceipt, verifyReceiptAsync, verifyReceiptChain, verifyReceiptChainAsync, type AnalyticalReceipt, type ReceiptChainVerificationResult, type ReceiptLedger, type ReceiptVerificationResult } from ${JSON.stringify(receiptSpecifier)};
+import { geoBboxFilter, guardCoords, lonLatToTile, parseWkb, parseWkt, safeToH3, slippyTileBbox, toWkb, toWkt, type GeoJsonGeometry } from ${JSON.stringify(geoSpecifier)};
 import {
   createSealedClient,
   createSealedHandler,
@@ -1707,7 +1715,24 @@ const receiptCheck = async (): Promise<readonly [string, string, AnalyticalRecei
   void [h, vAsync, vcAsync];
   return [j, h, r, v, vc, ledger];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck, lakeCheck, receiptCheck];
+const mosaicCheck = () => {
+  const conn = createHybridPreaggConnector([{ sym: "SPY", px: 500 }], { dimensions: ["sym"], measures: { px: "additive" } });
+  const sp = requestToSearchParams({ from: "events", by: ["sym"], limit: 5 });
+  const req = searchParamsToRequest(sp);
+  const exp = createExploreHandler([{ sym: "SPY", px: 500 }], { title: "Check" });
+  return [conn, sp, req, exp];
+};
+const geoCheck = () => {
+  const pt: GeoJsonGeometry = { type: "Point", coordinates: [-122.4194, 37.7749] };
+  const wkb = toWkb(pt, { srid: 4326 });
+  const backWkb = parseWkb(wkb);
+  const backWkt = parseWkt(toWkt(pt));
+  const tile = lonLatToTile(-122.4194, 37.7749, 10);
+  const bbox = slippyTileBbox(tile.z, tile.x, tile.y);
+  const filt = geoBboxFilter(bbox);
+  return [backWkb, backWkt, tile, bbox, filt, guardCoords, safeToH3];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck, lakeCheck, receiptCheck, mosaicCheck, geoCheck];
 `,
       "utf8",
     );
@@ -1766,11 +1791,13 @@ import "@chdf/chdf/guide/packs";
 import { sharpe } from "@chdf/chdf/packs/qf";
 import { fileExpr } from "@chdf/chdf/sources";
 import { writeParquet } from "@chdf/chdf/parquet";
+import { createExploreHandler, createHybridPreaggConnector, requestToSearchParams, searchParamsToRequest } from "@chdf/chdf/mosaic";
 import { fromOssie, toOssie } from "@chdf/chdf/ossie";
 import { compileDataChecks, fromOdcs, toOdcs } from "@chdf/chdf/contracts";
 import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml } from "@chdf/chdf/audience";
 import { adaptiveExecute, openIcebergTable } from "@chdf/chdf/lake";
 import { createReceipt, verifyReceiptChain } from "@chdf/chdf/receipt";
+import { lonLatToTile, parseWkb, parseWkt, toWkb, toWkt } from "@chdf/chdf/geo";
 import type { ChdbModuleLike } from "@chdf/chdf/chdb";
 
 const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
@@ -1785,7 +1812,7 @@ const pq = writeParquet(tbl);
 const doc = help("wavg");
 const expr = fileExpr("a.parquet");
 const mod: ChdbModuleLike | undefined = undefined;
-void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement, openIcebergTable, adaptiveExecute, createReceipt, verifyReceiptChain];
+void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, createHybridPreaggConnector, requestToSearchParams, searchParamsToRequest, createExploreHandler, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement, openIcebergTable, adaptiveExecute, createReceipt, verifyReceiptChain, toWkb, parseWkb, toWkt, parseWkt, lonLatToTile];
 `,
       "utf8",
     );
@@ -1801,11 +1828,13 @@ import guide = require("@chdf/chdf/guide");
 import qfMod = require("@chdf/chdf/packs/qf");
 import sources = require("@chdf/chdf/sources");
 import parquet = require("@chdf/chdf/parquet");
+import mosaic = require("@chdf/chdf/mosaic");
 import ossie = require("@chdf/chdf/ossie");
 import contracts = require("@chdf/chdf/contracts");
 import audience = require("@chdf/chdf/audience");
 import lake = require("@chdf/chdf/lake");
 import receipt = require("@chdf/chdf/receipt");
+import geo = require("@chdf/chdf/geo");
 import chdb = require("@chdf/chdf/chdb");
 
 const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -1815,7 +1844,7 @@ const ipc = arrow.encodeArrowStream(tbl);
 const pq = parquet.writeParquet(tbl);
 const out = sealMod.seal({ q: f }, { target: "endpoints" });
 const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
-void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable, receipt.createReceipt];
+void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, mosaic.createHybridPreaggConnector, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable, receipt.createReceipt, geo.toWkb];
 `,
       "utf8",
     );
@@ -1833,11 +1862,13 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const qfMod = await import("@chdf/chdf/packs/qf");
   const sources = await import("@chdf/chdf/sources");
   const parquet = await import("@chdf/chdf/parquet");
+  const mosaic = await import("@chdf/chdf/mosaic");
   const ossie = await import("@chdf/chdf/ossie");
   const contracts = await import("@chdf/chdf/contracts");
   const audience = await import("@chdf/chdf/audience");
   const lake = await import("@chdf/chdf/lake");
   const receipt = await import("@chdf/chdf/receipt");
+  const geo = await import("@chdf/chdf/geo");
   const chdb = await import("@chdf/chdf/chdb");
 
   const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -1848,7 +1879,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const ipc = arrow.encodeArrowStream(tbl);
   const pq = parquet.writeParquet(tbl);
   const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
-  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable, receipt.createReceipt];
+  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, mosaic.createHybridPreaggConnector, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable, receipt.createReceipt, geo.toWkb];
 }
 `,
       "utf8",
@@ -2124,6 +2155,22 @@ try {
   const contracts = await import(distBase + "contracts-odcs.js");
   const audience = await import(distBase + "audience.js");
   const receipt = await import(distBase + "receipt.js");
+  const geo = await import(distBase + "geo.js");
+
+  const geoPt = { type: "Point", coordinates: [-122.4194, 37.7749] };
+  const geoEwkb = geo.toWkb(geoPt, { srid: 4326 });
+  const geoDec = geo.parseWkb(geoEwkb);
+  if (geoDec.srid !== 4326 || geoDec.geometry.type !== "Point") {
+    throw new Error("geo.js EWKB round-trip failed in edge smoke test");
+  }
+  if (geo.parseWkt(geo.toWkt(geoPt)).type !== "Point") {
+    throw new Error("geo.js WKT round-trip failed in edge smoke test");
+  }
+  const geoTile = geo.lonLatToTile(-122.4194, 37.7749, 10);
+  const geoBbox = geo.slippyTileBbox(geoTile.z, geoTile.x, geoTile.y);
+  if (geoTile.z !== 10 || geoBbox.length !== 4 || !geo.geoBboxFilter(geoBbox)) {
+    throw new Error("geo.js tile/bbox helpers failed in edge smoke test");
+  }
 
   const r1 = receipt.createReceipt({ payload: { b: 2, a: 1 }, issuedAt: "2027-01-01T00:00:00.000Z", decision: "ALLOW", key: "edge-secret" });
   const r2 = receipt.createReceipt({ payload: { ok: false }, issuedAt: "2027-01-01T00:01:00.000Z", prevHash: r1.receiptHash, decision: "REFUSE", key: "edge-secret" });

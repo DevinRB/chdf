@@ -172,6 +172,53 @@ async function bundleWorkers(): Promise<readonly { readonly name: string; readon
   }));
 }
 
+/**
+ * Pure helper that inlines compiled CSS, JS, and Monaco workers into `index.html`
+ * for `demo/dist/standalone.html`. Escapes closing `</script` and `</style` tags
+ * and uses callback replacements so `$&`, `` $` ``, `$'`, and `$$` tokens inside
+ * minified bundles or worker scripts are preserved verbatim.
+ */
+export function inlineStandaloneHtml(
+  indexHtml: string,
+  cssOut: string,
+  jsOut: string,
+  tsWorker: string,
+  editorWorker: string,
+): string {
+  const escapeScript = (code: string): string => code.replace(/<\/script/gi, "<\\/script");
+  const escapeStyle = (code: string): string => code.replace(/<\/style/gi, "<\\/style");
+
+  const safeCss = escapeStyle(cssOut);
+  const safeJs = escapeScript(jsOut);
+  const safeTsWorker = escapeScript(JSON.stringify(tsWorker));
+  const safeEdWorker = escapeScript(JSON.stringify(editorWorker));
+
+  const workerShim = `
+<script>
+(() => {
+  const mk = (src) => new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+  const tsSrc = ${safeTsWorker};
+  const edSrc = ${safeEdWorker};
+  self.MonacoEnvironment = {
+    getWorker(_id, label) {
+      return mk(label === "typescript" || label === "javascript" ? tsSrc : edSrc);
+    }
+  };
+})();
+</script>`.trim();
+
+  let html = indexHtml;
+  html = html.replace(
+    /<link\s+[^>]*href=["']\.?\/?assets\/app\.css["'][^>]*>/i,
+    () => `<style>\n${safeCss}\n</style>`,
+  );
+  html = html.replace(
+    /<script\s+[^>]*src=["']\.?\/?assets\/app\.js["'][^>]*>\s*<\/script>/i,
+    () => `${workerShim}\n<script type="module">\n${safeJs}\n</script>`,
+  );
+  return html;
+}
+
 async function emitStandaloneHtml(): Promise<{ readonly outPath: string; readonly bytes: number }> {
   const indexHtmlPath = resolve(DEMO_SRC, "index.html");
   const appEntry = resolve(DEMO_SRC, "app.ts");
@@ -193,27 +240,7 @@ async function emitStandaloneHtml(): Promise<{ readonly outPath: string; readonl
   const editorWorker = readFileSync(resolve(DEMO_ASSETS, "editor.worker.js"), "utf8");
   const tsWorker = readFileSync(resolve(DEMO_ASSETS, "ts.worker.js"), "utf8");
 
-  const escapeScript = (code: string): string => code.replace(/<\/script/gi, "<\\/script");
-  const workerShim = `
-<script>
-(() => {
-  const mk = (src) => new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
-  const tsSrc = ${JSON.stringify(tsWorker)};
-  const edSrc = ${JSON.stringify(editorWorker)};
-  self.MonacoEnvironment = {
-    getWorker(_id, label) {
-      return mk(label === "typescript" || label === "javascript" ? tsSrc : edSrc);
-    }
-  };
-})();
-</script>`.trim();
-
-  let html = readFileSync(indexHtmlPath, "utf8");
-  html = html.replace(/<link\s+[^>]*href=["']\.?\/?assets\/app\.css["'][^>]*>/i, `<style>\n${cssOut}\n</style>`);
-  html = html.replace(
-    /<script\s+[^>]*src=["']\.?\/?assets\/app\.js["'][^>]*>\s*<\/script>/i,
-    `${workerShim}\n<script type="module">\n${escapeScript(jsOut)}\n</script>`,
-  );
+  const html = inlineStandaloneHtml(readFileSync(indexHtmlPath, "utf8"), cssOut, jsOut, tsWorker, editorWorker);
   const outPath = resolve(DEMO_DIST, "standalone.html");
   writeFileSync(outPath, html, "utf8");
   return { outPath, bytes: Buffer.byteLength(html, "utf8") };

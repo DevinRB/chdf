@@ -84,7 +84,7 @@ const hmacCheck = verifyReceiptChain(hmacLedger.list(), {
   requireSignature: true,
   requireMonotonicTime: true,
 });
-console.log(`HMAC receipt chain ok=${String(hmacCheck.ok)} count=${hmacCheck.count} ndjsonLines=${hmacLedger.toNdjson().split("\n").length}`);
+console.log(`HMAC receipt chain ok=${String(hmacCheck.ok)} count=${hmacCheck.count} ndjsonLines=${hmacLedger.toNdjson().trimEnd().split("\n").filter(Boolean).length}`);
 
 // 3. Asymmetric WebCrypto Ed25519 receipt chain (zero Node crypto imports).
 const kp = (await globalThis.crypto.subtle.generateKey(

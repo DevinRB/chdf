@@ -1,6 +1,7 @@
 // Cryptographic analytical receipts & hash-chained audit ledger (`@chdf/chdf/receipt`, ADR 0256).
 // Pure TypeScript, zero `node:*` imports, zero compiler, zero Arrow/Flechette, zero runtime dependencies (L10).
 
+import type { ResultMeta, Schema, Table } from "../spec/contracts.ts";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -1234,4 +1235,321 @@ export function createReceiptLedger(options: ReceiptLedgerOptions = {}): Receipt
       }),
     toNdjson: () => (entries.length ? `${entries.map((r) => canonicalJson(r)).join("\n")}\n` : ""),
   });
+}
+
+// ---- Ergonomic Table Receipt Bridge (Wave H6 #813) ----
+
+/** Column descriptor recorded inside a `TableReceiptPayload`. */
+export interface TableReceiptColumn {
+  readonly name: string;
+  readonly type: string;
+}
+
+/** Deterministic receipt payload extracted from a chdf `Table` and its `ResultMeta`. */
+export interface TableReceiptPayload {
+  readonly kind: "table";
+  readonly queryId: string;
+  readonly planHash: string;
+  readonly complete: ResultMeta["complete"];
+  readonly order: ResultMeta["order"];
+  readonly numRows: number;
+  readonly columns: readonly TableReceiptColumn[];
+  readonly rowsHash: string;
+  readonly ledger: ResultMeta["ledger"];
+  readonly asOf?: string;
+  readonly approximate?: readonly string[];
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface CreateTableReceiptOptions {
+  readonly issuedAt: string;
+  readonly prevHash?: string;
+  readonly decision?: ReceiptDecision;
+  readonly tool?: string;
+  readonly tenantId?: string;
+  readonly algorithm?: "none" | "hmac-sha256";
+  readonly key?: string | Uint8Array;
+  readonly keyId?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface CreateTableReceiptAsyncOptions {
+  readonly issuedAt: string;
+  readonly prevHash?: string;
+  readonly decision?: ReceiptDecision;
+  readonly tool?: string;
+  readonly tenantId?: string;
+  readonly algorithm?: ReceiptAlgorithm;
+  readonly key?: string | Uint8Array;
+  readonly privateKey?: CryptoKey;
+  readonly keyId?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface VerifyTableReceiptOptions extends VerifyReceiptOptions {}
+
+export interface VerifyTableReceiptAsyncOptions extends VerifyReceiptAsyncOptions {}
+
+const CREATE_TABLE_RECEIPT_KEYS = /* @__PURE__ */ new Set([
+  "issuedAt",
+  "prevHash",
+  "decision",
+  "tool",
+  "tenantId",
+  "algorithm",
+  "key",
+  "keyId",
+  "metadata",
+]);
+
+const CREATE_TABLE_RECEIPT_ASYNC_KEYS = /* @__PURE__ */ new Set([
+  ...CREATE_TABLE_RECEIPT_KEYS,
+  "privateKey",
+]);
+
+const VERIFY_TABLE_RECEIPT_KEYS = /* @__PURE__ */ new Set([
+  "key",
+  "keyId",
+  "expectedPrevHash",
+  "expectedAlgorithm",
+  "requireSignature",
+]);
+
+const VERIFY_TABLE_RECEIPT_ASYNC_KEYS = /* @__PURE__ */ new Set([
+  ...VERIFY_TABLE_RECEIPT_KEYS,
+  "publicKey",
+]);
+
+function assertAllowedReceiptKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, caller: string): void {
+  for (const k of Object.keys(obj)) {
+    if (FORBIDDEN_KEYS.has(k)) fail("E-VALUE", `Forbidden key ${JSON.stringify(k)} in ${caller}() options.`);
+    if (!allowed.has(k)) fail("E-TYPE", `${caller}() received unknown option ${JSON.stringify(k)}.`);
+  }
+}
+
+function assertTableForReceipt(table: unknown, caller: string): Table<Schema> {
+  if (
+    table === null ||
+    typeof table !== "object" ||
+    !Array.isArray((table as Table).columns) ||
+    typeof (table as Table).numRows !== "number" ||
+    !Number.isSafeInteger((table as Table).numRows) ||
+    (table as Table).numRows < 0 ||
+    typeof (table as Table).toObjects !== "function"
+  ) {
+    fail("E-TYPE", `${caller}() requires a chdf Table instance.`);
+  }
+  const meta = (table as Table).meta;
+  if (
+    meta === null ||
+    typeof meta !== "object" ||
+    typeof meta.planHash !== "string" ||
+    !meta.planHash.length ||
+    typeof meta.queryId !== "string" ||
+    !meta.queryId.length
+  ) {
+    fail("E-TYPE", `${caller}() requires table.meta with non-empty planHash and queryId.`);
+  }
+  return table as Table<Schema>;
+}
+
+function buildTableReceiptPayload(
+  table: Table<Schema>,
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  caller: string,
+): TableReceiptPayload {
+  if (metadata !== undefined && !isPlain(metadata)) {
+    fail("E-TYPE", `${caller}({ metadata }) must be a plain object.`);
+  }
+  const meta = table.meta;
+  const columns: TableReceiptColumn[] = table.columns.map((c) => ({
+    name: String(c.name),
+    type: String(c.typeText ?? ""),
+  }));
+  const rowsHash = hashPayload(table.toObjects());
+  const approximate =
+    Array.isArray(meta.approximate) && meta.approximate.length > 0 ? [...meta.approximate] : undefined;
+  return {
+    kind: "table",
+    queryId: meta.queryId,
+    planHash: meta.planHash,
+    complete: meta.complete,
+    order: meta.order,
+    numRows: table.numRows,
+    columns,
+    rowsHash,
+    ledger: meta.ledger ?? { laws: [], entries: [] },
+    ...(typeof meta.asOf === "string" && meta.asOf.length > 0 ? { asOf: meta.asOf } : {}),
+    ...(approximate !== undefined ? { approximate } : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+  };
+}
+
+function verifyTablePayloadMatch(
+  receipt: unknown,
+  table: Table<Schema>,
+  base: ReceiptVerificationResult,
+  caller: string,
+): ReceiptVerificationResult {
+  const expected = buildTableReceiptPayload(table, undefined, caller);
+  const errors = [...base.errors];
+
+  if (!isPlain(receipt) || !isPlain(receipt["payload"])) {
+    if (!errors.some((e) => e.includes("payload"))) {
+      errors.push("Table receipt payload must be a plain object.");
+    }
+  } else {
+    const p = receipt["payload"];
+    if (p["kind"] !== "table") {
+      errors.push(`Table receipt payload.kind must be "table", got ${JSON.stringify(p["kind"])}.`);
+    }
+    if (typeof p["rowsHash"] !== "string" || !HASH_RE.test(p["rowsHash"])) {
+      errors.push("Table receipt payload.rowsHash must be 64 lowercase hexadecimal characters.");
+    } else if (!constantTimeEqualHex(p["rowsHash"], expected.rowsHash)) {
+      errors.push("Table rowsHash mismatch (table rows differ from receipt).");
+    }
+    if (p["numRows"] !== expected.numRows) {
+      errors.push(`Table numRows mismatch: receipt has ${JSON.stringify(p["numRows"])}, table has ${expected.numRows}.`);
+    }
+    if (p["planHash"] !== expected.planHash) {
+      errors.push(`Table planHash mismatch: receipt has ${JSON.stringify(p["planHash"])}, table has ${JSON.stringify(expected.planHash)}.`);
+    }
+    if (p["queryId"] !== expected.queryId) {
+      errors.push(`Table queryId mismatch: receipt has ${JSON.stringify(p["queryId"])}, table has ${JSON.stringify(expected.queryId)}.`);
+    }
+    if (p["complete"] !== expected.complete) {
+      errors.push(`Table complete flag mismatch: receipt has ${JSON.stringify(p["complete"])}, table has ${JSON.stringify(expected.complete)}.`);
+    }
+    try {
+      if (canonicalJson(p["order"]) !== canonicalJson(expected.order)) {
+        errors.push("Table order metadata mismatch.");
+      }
+    } catch {
+      errors.push("Table receipt payload.order is invalid.");
+    }
+    try {
+      if (canonicalJson(p["columns"]) !== canonicalJson(expected.columns)) {
+        errors.push("Table columns schema mismatch.");
+      }
+    } catch {
+      errors.push("Table receipt payload.columns is invalid.");
+    }
+    try {
+      if (canonicalJson(p["ledger"]) !== canonicalJson(expected.ledger)) {
+        errors.push("Table proof ledger mismatch.");
+      }
+    } catch {
+      errors.push("Table receipt payload.ledger is invalid.");
+    }
+    const receiptAsOf = typeof p["asOf"] === "string" && p["asOf"].length > 0 ? p["asOf"] : undefined;
+    if (receiptAsOf !== expected.asOf) {
+      errors.push(`Table asOf mismatch: receipt has ${JSON.stringify(receiptAsOf)}, table has ${JSON.stringify(expected.asOf)}.`);
+    }
+    try {
+      const receiptApprox = p["approximate"] === undefined ? [] : p["approximate"];
+      const expectedApprox = expected.approximate ?? [];
+      if (canonicalJson(receiptApprox) !== canonicalJson(expectedApprox)) {
+        errors.push("Table approximate metadata mismatch.");
+      }
+    } catch {
+      errors.push("Table receipt payload.approximate is invalid.");
+    }
+  }
+
+  return Object.freeze({
+    ok: errors.length === 0,
+    receiptHash: base.receiptHash,
+    payloadHash: base.payloadHash,
+    algorithm: base.algorithm,
+    signed: base.signed,
+    signatureValid: base.signatureValid,
+    errors: Object.freeze(errors),
+  });
+}
+
+/**
+ * Synchronously mint a v1.1 `AnalyticalReceipt` bound to a chdf `Table`'s rows, schema, `planHash`,
+ * `queryId`, `complete`, `order`, and proof `ledger` in one call (pure, L10).
+ */
+export function createTableReceipt<S extends Schema>(
+  table: Table<S>,
+  options: CreateTableReceiptOptions,
+): AnalyticalReceipt<TableReceiptPayload> {
+  const validTable = assertTableForReceipt(table, "createTableReceipt");
+  if (!isPlain(options)) fail("E-TYPE", "createTableReceipt() requires a plain options object.");
+  assertAllowedReceiptKeys(options, CREATE_TABLE_RECEIPT_KEYS, "createTableReceipt");
+  const payload = buildTableReceiptPayload(validTable, options.metadata, "createTableReceipt");
+  return createReceipt<TableReceiptPayload>({
+    payload,
+    issuedAt: options.issuedAt,
+    ...(options.prevHash !== undefined ? { prevHash: options.prevHash } : {}),
+    ...(options.decision !== undefined ? { decision: options.decision } : {}),
+    ...(options.tool !== undefined ? { tool: options.tool } : {}),
+    ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+    ...(options.algorithm !== undefined ? { algorithm: options.algorithm } : {}),
+    ...(options.key !== undefined ? { key: options.key } : {}),
+    ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+  });
+}
+
+/**
+ * Asynchronously mint a v1.1 `AnalyticalReceipt` bound to a chdf `Table` (supports WebCrypto `"ed25519"`,
+ * `"hmac-sha256"`, and unsigned `"none"`).
+ */
+export async function createTableReceiptAsync<S extends Schema>(
+  table: Table<S>,
+  options: CreateTableReceiptAsyncOptions,
+): Promise<AnalyticalReceipt<TableReceiptPayload>> {
+  const validTable = assertTableForReceipt(table, "createTableReceiptAsync");
+  if (!isPlain(options)) fail("E-TYPE", "createTableReceiptAsync() requires a plain options object.");
+  assertAllowedReceiptKeys(options, CREATE_TABLE_RECEIPT_ASYNC_KEYS, "createTableReceiptAsync");
+  const payload = buildTableReceiptPayload(validTable, options.metadata, "createTableReceiptAsync");
+  return createReceiptAsync<TableReceiptPayload>({
+    payload,
+    issuedAt: options.issuedAt,
+    ...(options.prevHash !== undefined ? { prevHash: options.prevHash } : {}),
+    ...(options.decision !== undefined ? { decision: options.decision } : {}),
+    ...(options.tool !== undefined ? { tool: options.tool } : {}),
+    ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+    ...(options.algorithm !== undefined ? { algorithm: options.algorithm } : {}),
+    ...(options.key !== undefined ? { key: options.key } : {}),
+    ...(options.privateKey !== undefined ? { privateKey: options.privateKey } : {}),
+    ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+  });
+}
+
+/**
+ * Synchronously verify an `AnalyticalReceipt` AND assert that its payload matches `table`'s rows, schema,
+ * `planHash`, `queryId`, `complete`, `order`, and proof `ledger` (pure, L10).
+ */
+export function verifyTableReceipt<S extends Schema>(
+  receipt: unknown,
+  table: Table<S>,
+  options?: VerifyTableReceiptOptions,
+): ReceiptVerificationResult {
+  const validTable = assertTableForReceipt(table, "verifyTableReceipt");
+  if (options !== undefined) {
+    if (!isPlain(options)) fail("E-TYPE", "verifyTableReceipt() options must be a plain object.");
+    assertAllowedReceiptKeys(options, VERIFY_TABLE_RECEIPT_KEYS, "verifyTableReceipt");
+  }
+  const base = verifyReceipt(receipt, options);
+  return verifyTablePayloadMatch(receipt, validTable, base, "verifyTableReceipt");
+}
+
+/**
+ * Asynchronously verify an `AnalyticalReceipt` (including WebCrypto Ed25519 signatures) AND assert that
+ * its payload matches `table`'s rows, schema, `planHash`, `queryId`, `complete`, `order`, and proof `ledger`.
+ */
+export async function verifyTableReceiptAsync<S extends Schema>(
+  receipt: unknown,
+  table: Table<S>,
+  options?: VerifyTableReceiptAsyncOptions,
+): Promise<ReceiptVerificationResult> {
+  const validTable = assertTableForReceipt(table, "verifyTableReceiptAsync");
+  if (options !== undefined) {
+    if (!isPlain(options)) fail("E-TYPE", "verifyTableReceiptAsync() options must be a plain object.");
+    assertAllowedReceiptKeys(options, VERIFY_TABLE_RECEIPT_ASYNC_KEYS, "verifyTableReceiptAsync");
+  }
+  const base = await verifyReceiptAsync(receipt, options);
+  return verifyTablePayloadMatch(receipt, validTable, base, "verifyTableReceiptAsync");
 }

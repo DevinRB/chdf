@@ -214,12 +214,25 @@ export function runXref(rootDir: string | URL = defaultRoot): XrefResult {
 
   // 8. Relative markdown links across documentation files.
   const docsDir = resolve(baseDir, "docs");
+  const examplesDir = resolve(baseDir, "examples");
+  const exampleReadmes: string[] = [];
+  if (existsSync(resolve(examplesDir, "README.md"))) {
+    exampleReadmes.push("examples/README.md");
+  }
+  if (existsSync(examplesDir)) {
+    for (const entry of readdirSync(examplesDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isDirectory() && existsSync(resolve(examplesDir, entry.name, "README.md"))) {
+        exampleReadmes.push(`examples/${entry.name}/README.md`);
+      }
+    }
+  }
   const docPaths = [
     ...DOC_FILES,
     ...readdirSync(docsDir, { withFileTypes: true })
       .filter((e) => e.isFile() && e.name.endsWith(".md"))
       .map((e) => `docs/${e.name}`)
       .sort(),
+    ...exampleReadmes,
   ];
   for (const relDoc of docPaths) {
     const absDoc = resolve(baseDir, relDoc);

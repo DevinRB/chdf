@@ -48,6 +48,7 @@ import { dualFrame, requireCol, requireColOrConst, requireFrame, requirePrefix }
 import {
   additiveRole,
   asFloatExpr,
+  assertNoOnAndOrderBy,
   byListOf,
   isFrameLike,
   isPlainRecord,
@@ -358,6 +359,7 @@ export const maxDrawdownDuration: {
     opts: MaxDrawdownDurationOptions<S, K, Prefix>,
   ): FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.maxDrawdownDuration() takes an options record.");
+    assertNoOnAndOrderBy("qf.maxDrawdownDuration", opts.on, opts.orderBy);
     const valCol = ident(opts.value);
     const prefix = requirePrefix(opts.prefix, "qf.maxDrawdownDuration");
     const uwCol = ident(`${prefix}underwater_bars`);
@@ -515,6 +517,7 @@ export const portfolioReturns: {
     PortfolioReturnsSchema<S, PortfolioReturnsTimeCol<S, On, Order>, By, Prefix, [VolRows] extends [number] ? true : false>
   > => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.portfolioReturns() takes an options record.");
+    assertNoOnAndOrderBy("qf.portfolioReturns", opts.on, opts.orderBy);
     const retCol = ident(opts.returns);
     const weightCol = ident(opts.weight);
     const assetList = Array.isArray(opts.asset) ? opts.asset.map(ident) : [ident(opts.asset as string)];

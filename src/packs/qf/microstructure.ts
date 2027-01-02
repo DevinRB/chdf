@@ -31,6 +31,7 @@ import { given, takes } from "../../takes.ts";
 import { dualFrame, isDecimalCol, isFrameLike, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
 import {
   asFloatExpr,
+  assertNoOnAndOrderBy,
   frameColsOf,
   hasColNamed,
   isPlainRecord,
@@ -321,6 +322,7 @@ export const drawdown: {
     const Prefix extends string = "",
   >(opts: DrawdownOptions<S, K, Prefix>): FrameFn<S, DrawdownSchema<S, K, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.drawdown() takes an options record.");
+    assertNoOnAndOrderBy("qf.drawdown", opts.on, opts.orderBy);
     const valCol = ident(opts.value);
     const prefix = requirePrefix(opts.prefix, "qf.drawdown");
     const peakName = ident(`${prefix}peak`);
@@ -336,7 +338,7 @@ export const drawdown: {
       if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.drawdown", label: "on" });
       const keepDecimal = isDecimalCol(valMeta);
       const u = frame.untyped();
-      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol, undefined, "qf.drawdown");
       const cumOpts = {
         ...(byList ? { by: byList } : {}),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -400,6 +402,7 @@ export const realizedVol: {
   >(opts: RealizedVolOptions<S, K, As>): FrameFn<S, RealizedVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.realizedVol() takes an options record.");
     rejectWindowAndRows(opts, "qf.realizedVol");
+    assertNoOnAndOrderBy("qf.realizedVol", opts.on, opts.orderBy);
     const priceCol = ident(opts.price);
     const outCol = ident(opts.as ?? "realized_vol");
     const annualize = opts.annualize ?? 252;

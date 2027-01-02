@@ -861,9 +861,9 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   const resampledAgg = interfaceSigs(faces.get("Resampled")!, file, taken).get("agg")?.[0] ?? "(build)";
 
   const verbNames = [
-    "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "after", "limit", "limitBy", "topN", "distinct",
+    "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "nest", "sortBy", "after", "limit", "limitBy", "topN", "distinct",
     "distinctValues", "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "withRollup", "withCube", "pivot", "resample",
-    "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed",
+    "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "joinLocal", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
   ];
   const verbs: Record<string, string> = {};

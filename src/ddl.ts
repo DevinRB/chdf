@@ -424,6 +424,7 @@ function assertSafeSqlFragment(expr: unknown, label: string): string {
 }
 
 function quoteIfColumn(expr: string, colSet: ReadonlySet<string>): string {
+  if (colSet.has(expr)) return quote(expr);
   const trimmed = expr.trim();
   if (colSet.has(trimmed)) return quote(trimmed);
   const safe = assertSafeSqlFragment(trimmed, "Key expression");
@@ -814,10 +815,155 @@ class DefinedTableFrame extends Fr {
   }
 }
 
+const FORBIDDEN_KEY_DDL_KEYWORDS = /* @__PURE__ */ new Set([
+  "DROP",
+  "ALTER",
+  "CREATE",
+  "INSERT",
+  "DELETE",
+  "UPDATE",
+  "TRUNCATE",
+  "ATTACH",
+  "DETACH",
+  "RENAME",
+  "GRANT",
+  "REVOKE",
+  "SYSTEM",
+  "KILL",
+  "OPTIMIZE",
+  "EXCHANGE",
+  "SELECT",
+  "UNION",
+  "OUTFILE",
+  "INTO",
+  "FROM",
+  "SETTINGS",
+  "ENGINE",
+  "PARTITION",
+  "PRIMARY",
+  "SAMPLE",
+  "TTL",
+]);
+
+const KEY_EXPR_SQL_KEYWORDS = /* @__PURE__ */ new Set([
+  "AND",
+  "OR",
+  "NOT",
+  "IS",
+  "NULL",
+  "TRUE",
+  "FALSE",
+  "IN",
+  "BETWEEN",
+  "LIKE",
+  "ILIKE",
+  "CASE",
+  "WHEN",
+  "THEN",
+  "ELSE",
+  "END",
+  "ASC",
+  "DESC",
+  "NULLS",
+  "FIRST",
+  "LAST",
+  "INTERVAL",
+  "SECOND",
+  "MINUTE",
+  "HOUR",
+  "DAY",
+  "WEEK",
+  "MONTH",
+  "QUARTER",
+  "YEAR",
+  "DIV",
+  "MOD",
+  "GLOBAL",
+  "COLLATE",
+]);
+
+function validateKeyExpr(
+  raw: unknown,
+  colNames: readonly string[],
+  colSet: ReadonlySet<string>,
+  label: string,
+): string {
+  if (typeof raw !== "string") {
+    fail("E-TYPE", `${label} entries must be column names or SQL expression strings.`);
+  }
+  if (colSet.has(raw)) return raw;
+  const safe = assertSafeSqlFragment(raw, label);
+  if (colSet.has(safe)) return safe;
+  if (SIMPLE_IDENT_RE.test(safe)) {
+    const hint = nearest(safe, colNames);
+    fail("E-NAME", `${label} references unknown column ${JSON.stringify(safe)}.`, {
+      ...(hint ? { suggestion: `Did you mean ${JSON.stringify(hint)}?` } : {}),
+    });
+  }
+  let tokList;
+  try {
+    tokList = tokens(safe);
+  } catch (err) {
+    fail("E-NAME", `${label} expression ${JSON.stringify(safe)} is not a valid SQL expression: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (tokList.length === 0) {
+    fail("E-TYPE", `${label} cannot be empty.`);
+  }
+  let depth = 0;
+  let castTypeDepth: number | null = null;
+  for (let i = 0; i < tokList.length; i++) {
+    const tok = tokList[i]!;
+    const prev = tokList[i - 1];
+    const next = tokList[i + 1];
+    if (tok.kind === "punct") {
+      if (tok.text === "(" || tok.text === "[" || tok.text === "{") {
+        depth++;
+      } else if (tok.text === ")" || tok.text === "]" || tok.text === "}") {
+        if (castTypeDepth !== null && depth === castTypeDepth) castTypeDepth = null;
+        depth--;
+      } else if (tok.text === "," && depth === 0) {
+        fail("E-TYPE", `${label} entry ${JSON.stringify(safe)} contains a top-level comma; pass multiple key expressions as an array.`);
+      }
+      continue;
+    }
+    const isDottedMember = prev?.kind === "punct" && prev.text === ".";
+    if (tok.kind === "quoted") {
+      if (!isDottedMember && !colSet.has(tok.value)) {
+        const hint = nearest(tok.value, colNames);
+        fail("E-NAME", `${label} references unknown column ${JSON.stringify(tok.value)}.`, {
+          ...(hint ? { suggestion: `Did you mean ${JSON.stringify(hint)}?` } : {}),
+        });
+      }
+      continue;
+    }
+    if (tok.kind === "word") {
+      const upper = tok.value.toUpperCase();
+      const isFuncCall = next?.kind === "punct" && next.text === "(";
+      if (isDottedMember) continue;
+      if (colSet.has(tok.value)) continue;
+      if (FORBIDDEN_KEY_DDL_KEYWORDS.has(upper)) {
+        fail("E-NAME", `${label} expression cannot contain SQL keyword ${JSON.stringify(tok.value)}.`);
+      }
+      if (isFuncCall) continue;
+      if (upper === "AS") {
+        if (depth > 0) castTypeDepth = depth;
+        continue;
+      }
+      if (castTypeDepth !== null || (prev?.kind === "punct" && prev.text === "::")) continue;
+      if (KEY_EXPR_SQL_KEYWORDS.has(upper)) continue;
+      const hint = nearest(tok.value, colNames);
+      fail("E-NAME", `${label} references unknown column ${JSON.stringify(tok.value)}.`, {
+        ...(hint ? { suggestion: `Did you mean ${JSON.stringify(hint)}?` } : {}),
+      });
+    }
+  }
+  return safe;
+}
+
 function normalizeKeyList(raw: string | readonly string[] | undefined, colNames: readonly string[], colSet: ReadonlySet<string>, label: string): readonly string[] {
   if (raw === undefined) return F([]);
-  const list = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : fail("E-TYPE", `${label} must be a column name or array of column names.`);
-  return F(list.map((name) => validateColumnRef(name, colNames, colSet, label)));
+  const list = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : fail("E-TYPE", `${label} must be a column name, SQL expression, or array of key expressions.`);
+  return F(list.map((expr) => validateKeyExpr(expr, colNames, colSet, label)));
 }
 
 function validateExprColumnRefs(expr: string, colSet: ReadonlySet<string>, colNames: readonly string[], label: string): string {

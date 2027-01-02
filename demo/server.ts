@@ -46,16 +46,35 @@ const HOP_BY_HOP_RESPONSE = new Set([
   "content-length",
 ]);
 
-function parseArgs(argv: readonly string[]): {
+const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+const ALLOWED_CORS_HEADERS =
+  "authorization, content-type, x-clickhouse-user, x-clickhouse-key, x-clickhouse-database, x-clickhouse-format, x-clickhouse-quota-key";
+
+const EXPOSED_CORS_HEADERS =
+  "x-clickhouse-query-id, x-clickhouse-summary, x-clickhouse-format, x-clickhouse-timezone, x-clickhouse-exception-code, x-clickhouse-server-display-name, content-type";
+
+function splitListArg(raw: string): readonly string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function parseArgs(argv: readonly string[]): {
   readonly port: number;
   readonly host: string;
   readonly base: string;
   readonly open: boolean;
+  readonly allowedOrigins: readonly string[];
+  readonly allowedTargets: readonly string[];
 } {
   let port = process.env["PORT"] ? Number(process.env["PORT"]) : 4173;
   let host = process.env["HOST"] || "127.0.0.1";
   let base = "";
   let open = false;
+  const allowedOrigins: string[] = [];
+  const allowedTargets: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -73,6 +92,14 @@ function parseArgs(argv: readonly string[]): {
       base = argv[++i]!;
     } else if (arg.startsWith("--base=")) {
       base = arg.slice("--base=".length);
+    } else if (arg === "--allow-origin" && argv[i + 1] !== undefined) {
+      allowedOrigins.push(...splitListArg(argv[++i]!));
+    } else if (arg.startsWith("--allow-origin=")) {
+      allowedOrigins.push(...splitListArg(arg.slice("--allow-origin=".length)));
+    } else if (arg === "--allow-target" && argv[i + 1] !== undefined) {
+      allowedTargets.push(...splitListArg(argv[++i]!));
+    } else if (arg.startsWith("--allow-target=")) {
+      allowedTargets.push(...splitListArg(arg.slice("--allow-target=".length)));
     }
   }
 
@@ -84,7 +111,7 @@ function parseArgs(argv: readonly string[]): {
   const trimmed = base.trim().replace(/^\/+|\/+$/g, "");
   const normalizedBase = trimmed ? `/${trimmed}` : "";
 
-  return { port, host, base: normalizedBase, open };
+  return { port, host, base: normalizedBase, open, allowedOrigins, allowedTargets };
 }
 
 function openBrowser(url: string): void {
@@ -98,29 +125,176 @@ function openBrowser(url: string): void {
   child.unref();
 }
 
-function setCorsHeaders(res: ServerResponse, req?: IncomingMessage): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  const requested = req?.headers["access-control-request-headers"];
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    typeof requested === "string" && requested.trim()
-      ? requested
-      : "authorization, content-type, x-clickhouse-user, x-clickhouse-key, x-clickhouse-database, x-clickhouse-format, x-clickhouse-quota-key",
-  );
-  res.setHeader("Access-Control-Expose-Headers", "*");
+function normalizeHostname(raw: string): string {
+  const lower = raw.trim().toLowerCase().replace(/\.+$/, "");
+  return lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
 }
 
-async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
+function isAlwaysBlockedTargetHost(host: string): boolean {
+  if (
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "0:0:0:0:0:0:0:0" ||
+    host === "::ffff:0:0" ||
+    host === "::ffff:0.0.0.0" ||
+    host === "0:0:0:0:0:ffff:0:0" ||
+    host === "0:0:0:0:0:ffff:0.0.0.0" ||
+    host === "fd00:ec2::254" ||
+    host === "fd00:ec2:0:0:0:0:0:254"
+  ) {
+    return true;
+  }
+  // Link-local IPv4 (169.254.0.0/16) — includes AWS/GCP/Azure metadata IP 169.254.169.254.
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  // IPv4-mapped IPv6 link-local (both dotted and WHATWG-normalized hex forms ::ffff:a9fe:*).
+  if (/^(?:::|0:0:0:0:0:)ffff:(?:169\.254\.\d{1,3}\.\d{1,3}|a9fe:[0-9a-f]{1,4})$/.test(host)) return true;
+  // IPv6 link-local fe80::/10 (fe80..febf).
+  if (/^fe[89ab][0-9a-f]:/.test(host)) return true;
+  return false;
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0:0:0:0:0:0:0:1";
+}
+
+function matchesAllowedTarget(targetUrl: URL, normalizedHost: string, allowedTargets: readonly string[]): boolean {
+  const effectivePort = targetUrl.port || (targetUrl.protocol === "https:" ? "443" : "80");
+  for (const rawEntry of allowedTargets) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    if (/^https?:\/\//i.test(entry)) {
+      try {
+        const parsed = new URL(entry);
+        const entryPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+        if (
+          parsed.protocol === targetUrl.protocol &&
+          normalizeHostname(parsed.hostname) === normalizedHost &&
+          entryPort === effectivePort
+        ) {
+          return true;
+        }
+      } catch {
+        // ignore malformed allowlist entry
+      }
+      continue;
+    }
+    try {
+      const parsed = new URL(`http://${entry}`);
+      const hasExplicitPort = parsed.port.length > 0;
+      if (normalizeHostname(parsed.hostname) === normalizedHost) {
+        if (!hasExplicitPort || parsed.port === effectivePort) return true;
+      }
+    } catch {
+      if (normalizeHostname(entry) === normalizedHost) return true;
+    }
+  }
+  return false;
+}
+
+export function validateProxyTarget(
+  targetUrl: URL,
+  allowedTargets: readonly string[] = [],
+): { readonly ok: true } | { readonly ok: false; readonly status: 400 | 403; readonly reason: string } {
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    return {
+      ok: false,
+      status: 400,
+      reason: `Unsupported target scheme ${targetUrl.protocol}: only http: and https: are allowed.`,
+    };
+  }
+  const host = normalizeHostname(targetUrl.hostname);
+  if (!host) {
+    return { ok: false, status: 400, reason: "Invalid target URL: missing hostname." };
+  }
+  if (isAlwaysBlockedTargetHost(host)) {
+    return {
+      ok: false,
+      status: 403,
+      reason: `Forbidden proxy target "${targetUrl.hostname}": cloud metadata, link-local, and unspecified addresses are blocked.`,
+    };
+  }
+  if (isLoopbackHost(host)) {
+    return { ok: true };
+  }
+  if (matchesAllowedTarget(targetUrl, host, allowedTargets)) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    status: 403,
+    reason: `Forbidden proxy target "${targetUrl.hostname}": only loopback targets are allowed by default (pass --allow-target to allow additional hosts).`,
+  };
+}
+
+class PayloadTooLargeError extends Error {
+  constructor(maxBodyBytes: number) {
+    super(`Payload Too Large: request body exceeds limit of ${maxBodyBytes} bytes.`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+async function readRequestBody(req: IncomingMessage, maxBodyBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBodyBytes) {
+      throw new PayloadTooLargeError(maxBodyBytes);
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
 
-async function handleProxy(req: IncomingMessage, res: ServerResponse, parsedUrl: URL): Promise<void> {
-  setCorsHeaders(res, req);
+interface ProxyConfig {
+  readonly getAllowedOrigins: () => ReadonlySet<string>;
+  readonly allowedTargets: readonly string[];
+  readonly maxBodyBytes: number;
+}
+
+function buildCorsHeaders(allowedOrigin: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    Vary: "Origin",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": ALLOWED_CORS_HEADERS,
+    "Access-Control-Expose-Headers": EXPOSED_CORS_HEADERS,
+  };
+  if (allowedOrigin) {
+    headers["Access-Control-Allow-Origin"] = allowedOrigin;
+  }
+  return headers;
+}
+
+function applyCorsHeaders(res: ServerResponse, allowedOrigin: string | undefined): void {
+  for (const [k, v] of Object.entries(buildCorsHeaders(allowedOrigin))) {
+    res.setHeader(k, v);
+  }
+}
+
+async function handleProxy(
+  req: IncomingMessage,
+  res: ServerResponse,
+  parsedUrl: URL,
+  config: ProxyConfig,
+): Promise<void> {
+  const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  let allowedOrigin: string | undefined;
+  if (rawOrigin) {
+    if (!config.getAllowedOrigins().has(rawOrigin)) {
+      res.writeHead(403, {
+        "Content-Type": "text/plain; charset=utf-8",
+        Vary: "Origin",
+      });
+      res.end(`Forbidden Origin: ${rawOrigin} is not in the allowed origins list.`);
+      return;
+    }
+    allowedOrigin = rawOrigin;
+  }
+
+  applyCorsHeaders(res, allowedOrigin);
 
   if (req.method === "OPTIONS") {
     res.setHeader("Access-Control-Max-Age", "86400");
@@ -130,8 +304,11 @@ async function handleProxy(req: IncomingMessage, res: ServerResponse, parsedUrl:
   }
 
   if (req.method !== "POST" && req.method !== "GET") {
-    res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Method Not Allowed: /ch-proxy accepts POST and OPTIONS.");
+    res.writeHead(405, {
+      "Content-Type": "text/plain; charset=utf-8",
+      Allow: "GET, POST, OPTIONS",
+    });
+    res.end("Method Not Allowed: /ch-proxy accepts GET, POST, and OPTIONS.");
     return;
   }
 
@@ -151,10 +328,22 @@ async function handleProxy(req: IncomingMessage, res: ServerResponse, parsedUrl:
     return;
   }
 
-  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
-    res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end(`Unsupported target scheme ${targetUrl.protocol}: only http: and https: are allowed.`);
+  const targetCheck = validateProxyTarget(targetUrl, config.allowedTargets);
+  if (!targetCheck.ok) {
+    res.writeHead(targetCheck.status, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(targetCheck.reason);
     return;
+  }
+
+  // Upfront Content-Length guard before reading body.
+  const contentLengthHeader = req.headers["content-length"];
+  if (req.method === "POST" && contentLengthHeader !== undefined) {
+    const parsedLen = Number(Array.isArray(contentLengthHeader) ? contentLengthHeader[0] : contentLengthHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > config.maxBodyBytes) {
+      res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(`Payload Too Large: Content-Length ${parsedLen} exceeds limit of ${config.maxBodyBytes} bytes.`);
+      return;
+    }
   }
 
   // Forward any additional query parameters passed beside `target` (e.g. wait_end_of_query, param_*).
@@ -179,7 +368,7 @@ async function handleProxy(req: IncomingMessage, res: ServerResponse, parsedUrl:
   res.on("close", onClose);
 
   try {
-    const body = req.method === "POST" ? await readRequestBody(req) : undefined;
+    const body = req.method === "POST" ? await readRequestBody(req, config.maxBodyBytes) : undefined;
     const upstream = await fetch(targetUrl, {
       method: req.method,
       headers: forwardHeaders,
@@ -189,14 +378,29 @@ async function handleProxy(req: IncomingMessage, res: ServerResponse, parsedUrl:
     });
 
     const outHeaders: Record<string, string> = {};
+    let upstreamVary = "";
     upstream.headers.forEach((v, k) => {
       const lower = k.toLowerCase();
       if (HOP_BY_HOP_RESPONSE.has(lower)) return;
       if (lower.startsWith("access-control-")) return;
+      if (lower === "vary") {
+        upstreamVary = v;
+        return;
+      }
       outHeaders[k] = v;
     });
-    outHeaders["Access-Control-Allow-Origin"] = "*";
-    outHeaders["Access-Control-Expose-Headers"] = "*";
+    const cors = buildCorsHeaders(allowedOrigin);
+    Object.assign(outHeaders, cors);
+    if (upstreamVary) {
+      const parts = new Set(
+        upstreamVary
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      parts.add("Origin");
+      outHeaders["Vary"] = [...parts].join(", ");
+    }
 
     res.writeHead(upstream.status, outHeaders);
     if (upstream.body) {
@@ -214,6 +418,15 @@ async function handleProxy(req: IncomingMessage, res: ServerResponse, parsedUrl:
       res.end();
     }
   } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      if (!res.headersSent) {
+        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(err.message);
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+      return;
+    }
     if (ac.signal.aborted) {
       if (!res.writableEnded) res.end();
       return;
@@ -298,15 +511,50 @@ function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string
   stream.pipe(res);
 }
 
+function formatHostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+function buildAllowedOriginSet(
+  host: string,
+  actualPort: number,
+  extraOrigins: readonly string[] = [],
+): ReadonlySet<string> {
+  const origins = new Set<string>([
+    `http://localhost:${actualPort}`,
+    `http://127.0.0.1:${actualPort}`,
+    `http://[::1]:${actualPort}`,
+    `http://${formatHostForUrl(host)}:${actualPort}`,
+  ]);
+  for (const raw of extraOrigins) {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) continue;
+    try {
+      origins.add(new URL(trimmed).origin);
+    } catch {
+      origins.add(trimmed);
+    }
+  }
+  return origins;
+}
+
 export async function startServer(options: {
   readonly port?: number;
   readonly host?: string;
   readonly base?: string;
   readonly open?: boolean;
+  readonly allowedOrigins?: readonly string[];
+  readonly allowedTargets?: readonly string[];
+  readonly maxBodyBytes?: number;
 } = {}) {
   const port = options.port ?? 4173;
   const host = options.host ?? "127.0.0.1";
   const base = options.base ?? "";
+  const maxBodyBytes =
+    typeof options.maxBodyBytes === "number" && Number.isFinite(options.maxBodyBytes) && options.maxBodyBytes > 0
+      ? Math.floor(options.maxBodyBytes)
+      : DEFAULT_MAX_BODY_BYTES;
+  const allowedTargets = options.allowedTargets ?? [];
 
   if (!existsSync(resolve(DEMO_DIST, "index.html"))) {
     console.log("demo/dist/index.html missing — running demo:build ...");
@@ -314,11 +562,26 @@ export async function startServer(options: {
   }
 
   const proxyPaths = new Set(base ? ["/ch-proxy", `${base}/ch-proxy`] : ["/ch-proxy"]);
+  let boundPort = port;
+  let boundOrigin = `http://${formatHostForUrl(host)}:${boundPort}`;
+  let allowedOriginSet = buildAllowedOriginSet(host, boundPort, options.allowedOrigins);
+  const proxyConfig: ProxyConfig = {
+    getAllowedOrigins: () => allowedOriginSet,
+    allowedTargets,
+    maxBodyBytes,
+  };
 
   const server = createServer((req, res) => {
-    const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${port}`}`);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", boundOrigin);
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request: malformed URL");
+      return;
+    }
     if (proxyPaths.has(parsedUrl.pathname)) {
-      void handleProxy(req, res, parsedUrl);
+      void handleProxy(req, res, parsedUrl, proxyConfig);
       return;
     }
     serveStatic(req, res, parsedUrl.pathname, base);
@@ -334,10 +597,14 @@ export async function startServer(options: {
 
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const url = `http://${host}:${actualPort}${base}/`;
+  boundPort = actualPort;
+  boundOrigin = `http://${formatHostForUrl(host)}:${actualPort}`;
+  allowedOriginSet = buildAllowedOriginSet(host, actualPort, options.allowedOrigins);
+
+  const url = `${boundOrigin}${base}/`;
   console.log(`chdf playground listening at ${url}`);
   console.log(`  static root: ${DEMO_DIST}`);
-  console.log(`  CORS proxy:  http://${host}:${actualPort}${base}/ch-proxy?target=<encoded-url>`);
+  console.log(`  CORS proxy:  ${boundOrigin}${base}/ch-proxy?target=<encoded-url>`);
 
   if (options.open) openBrowser(url);
   return { server, url, port: actualPort };

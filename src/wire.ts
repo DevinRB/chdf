@@ -25,7 +25,7 @@ export function validateParamType(type: string): void {
   typeText(type);
 }
 
-const RAW_WIRE = Symbol("rawWire");
+export const RAW_WIRE = Symbol("rawWire");
 
 function unwrapDtype(d: ChDtype): ChDtype {
   let cur = d;
@@ -78,6 +78,7 @@ function compositeWire(d: ChDtype, value: Canonical): string {
 function one(type: string, value: Canonical): unknown {
   validateParamType(type);
   if (value === null) return null;
+  if (typeof value === "object" && RAW_WIRE in value) return value;
   if (/^Array\(Tuple\(/.test(type) && typeof value === "string") return { [RAW_WIRE]: value };
   const d = unwrapDtype(parseDtype(type));
   if (d.kind === "tuple" || d.kind === "map" || (d.kind === "geo" && d.geo !== "Geometry")) return { [RAW_WIRE]: compositeWire(d, value) };

@@ -1,4 +1,4 @@
-import { geo, lit, t, tableRef, toLocal } from "@chdf/chdf";
+import { geo, t, tableRef, toLocal } from "@chdf/chdf";
 import {
   distanceDecay,
   geoBboxFilter,
@@ -121,4 +121,3 @@ const pruned = await readParquet(pqBytes, {
 });
 console.log(`GeoParquet version=${pqMeta.geo?.version}, pruned rows=${pruned.numRows}`);
 console.log(JSON.stringify(geoBboxFilter([-122.6, 37.6, -122.3, 37.9], { bboxColumn: "bbox" })));
-void lit;

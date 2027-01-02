@@ -9,10 +9,11 @@
 // - Provides Command Palette actions for `chdf pull`, `chdf doctor`, and `chdf guide`.
 
 import { randomBytes } from "node:crypto";
-import type { ExtensionContext, TextDocument, VscodeApi, WebviewPanel } from "./vscode.d.ts";
+import type { Disposable, ExtensionContext, TextDocument, VscodeApi, WebviewPanel } from "./vscode.d.ts";
 import {
   buildCliCommand,
   compileChainPreview,
+  detectShellKind,
   findChdfChains,
   inspectCatalogFile,
   renderOfflineGuide,
@@ -26,7 +27,7 @@ const TS_PLUGIN_ID = "chdf-ts-plugin";
 const TS_EXTENSION_ID = "vscode.typescript-language-features";
 
 interface ChdfTsPluginOptions {
-  readonly catalog?: string;
+  readonly catalog: string;
   readonly disableHoverSimplification: boolean;
   readonly disableFormulaDiagnostics: boolean;
   readonly inlayHints: boolean;
@@ -36,7 +37,7 @@ function readPluginOptions(vscode: VscodeApi): ChdfTsPluginOptions {
   const cfg = vscode.workspace.getConfiguration("chdf");
   const catalog = cfg.get<string>("catalog", "").trim();
   return {
-    ...(catalog ? { catalog } : {}),
+    catalog,
     disableHoverSimplification: !cfg.get<boolean>("hoverSimplification", true),
     disableFormulaDiagnostics: !cfg.get<boolean>("formulaDiagnostics", true),
     inlayHints: cfg.get<boolean>("inlayHints", false),
@@ -62,18 +63,7 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const vscode: VscodeApi = vscodeOverride ?? (require("vscode") as VscodeApi);
 
-  // 1. Forward VS Code settings to bundled `chdf-ts-plugin` inside tsserver.
-  void syncTypeScriptPluginConfig(vscode);
-  context.subscriptions.push(
-    vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("chdf")) {
-        void syncTypeScriptPluginConfig(vscode);
-        refreshStatusBar();
-      }
-    }),
-  );
-
-  // 2. Catalog freshness status bar item (auto-refreshed on `catalog.json` edits).
+  // 1. Catalog freshness status bar item (auto-refreshed on configured catalog edits).
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBar.command = "chdf.pullCatalog";
   context.subscriptions.push(statusBar);
@@ -101,22 +91,63 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     statusBar.tooltip = summary.tooltip;
     statusBar.show();
   };
+
+  let catalogWatchPattern = "";
+  let catalogWatcherDisposables: Disposable[] = [];
+  const disposeCatalogWatcher = (): void => {
+    for (const d of catalogWatcherDisposables) {
+      try {
+        d.dispose();
+      } catch {
+        // ignore disposal errors
+      }
+    }
+    catalogWatcherDisposables = [];
+  };
+  const resolveCatalogWatchPattern = (): string => {
+    const configured = vscode.workspace.getConfiguration("chdf").get<string>("catalog", "").trim();
+    if (!configured) return "**/catalog.json";
+    const posixPath = configured.replaceAll("\\", "/").replace(/^\.\//, "");
+    if (posixPath.startsWith("/") || /^[A-Za-z]:\//.test(posixPath)) return posixPath;
+    return `**/${posixPath}`;
+  };
+  const rebuildCatalogWatcher = (): void => {
+    const nextPattern = resolveCatalogWatchPattern();
+    if (nextPattern === catalogWatchPattern && catalogWatcherDisposables.length > 0) return;
+    disposeCatalogWatcher();
+    catalogWatchPattern = nextPattern;
+    const watcher = vscode.workspace.createFileSystemWatcher(nextPattern);
+    catalogWatcherDisposables = [
+      watcher,
+      watcher.onDidChange(refreshStatusBar),
+      watcher.onDidCreate(refreshStatusBar),
+      watcher.onDidDelete(refreshStatusBar),
+    ];
+  };
+
+  // 2. Forward VS Code settings to bundled `chdf-ts-plugin` inside tsserver.
+  void syncTypeScriptPluginConfig(vscode);
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("chdf")) {
+        void syncTypeScriptPluginConfig(vscode);
+        rebuildCatalogWatcher();
+        refreshStatusBar();
+      }
+    }),
+  );
+
   refreshStatusBar();
+  rebuildCatalogWatcher();
+  context.subscriptions.push({ dispose: disposeCatalogWatcher });
 
   const editorWatcher = vscode.window.onDidChangeActiveTextEditor?.(refreshStatusBar);
   if (editorWatcher) context.subscriptions.push(editorWatcher);
 
-  const watcher = vscode.workspace.createFileSystemWatcher("**/catalog.json");
-  context.subscriptions.push(
-    watcher,
-    watcher.onDidChange(refreshStatusBar),
-    watcher.onDidCreate(refreshStatusBar),
-    watcher.onDidDelete(refreshStatusBar),
-  );
-
   // 3. Live side-by-side SQL & Result-Row Preview Webview + CodeLens.
   let previewPanel: WebviewPanel | undefined;
   let previewTarget: { readonly filePath: string; readonly symbolName?: string; readonly mode: "sql" | "rows" } | undefined;
+  let previewSeq = 0;
 
   const ensurePreviewPanel = (): WebviewPanel => {
     if (!previewPanel) {
@@ -145,6 +176,7 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
   };
 
   const updateSqlPreview = async (filePath: string, symbolName?: string): Promise<void> => {
+    const seq = ++previewSeq;
     previewTarget = { filePath, ...(symbolName ? { symbolName } : {}), mode: "sql" };
     const panel = ensurePreviewPanel();
     const cfg = vscode.workspace.getConfiguration("chdf");
@@ -156,7 +188,7 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
       ...(catalog ? { catalog } : {}),
       ...(cwd ? { cwd } : {}),
     });
-    if (previewPanel === panel) {
+    if (seq === previewSeq && previewPanel === panel) {
       const nonce = randomBytes(16).toString("hex");
       panel.title = `${result.symbol} — chdf SQL`;
       panel.webview.html = renderSqlPreviewHtml(result, { nonce });
@@ -164,6 +196,7 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
   };
 
   const updateRowsPreview = async (filePath: string, symbolName?: string): Promise<void> => {
+    const seq = ++previewSeq;
     previewTarget = { filePath, ...(symbolName ? { symbolName } : {}), mode: "rows" };
     const panel = ensurePreviewPanel();
     const cfg = vscode.workspace.getConfiguration("chdf");
@@ -181,7 +214,7 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
       ...(catalog ? { catalog } : {}),
       ...(cwd ? { cwd } : {}),
     });
-    if (previewPanel === panel) {
+    if (seq === previewSeq && previewPanel === panel) {
       const nonce = randomBytes(16).toString("hex");
       panel.title = `${result.symbol} — chdf Rows`;
       panel.webview.html = renderRowsPreviewHtml(result, { nonce });
@@ -235,6 +268,23 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
   const outputChannel = vscode.window.createOutputChannel("chdf");
   context.subscriptions.push(outputChannel);
 
+  const runCliInTerminal = (
+    action: "pull" | "doctor",
+    opts: Parameters<typeof buildCliCommand>[1],
+  ): void => {
+    try {
+      const shell = detectShellKind(vscode.env?.shell);
+      const cmd = buildCliCommand(action, { ...opts, shell });
+      const term = vscode.window.createTerminal("chdf");
+      term.show(false);
+      term.sendText(cmd);
+    } catch (err) {
+      vscode.window.showWarningMessage(
+        `chdf ${action} cancelled: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
   context.subscriptions.push(
     vscode.commands.registerCommand("chdf.previewSql", async (fileArg?: unknown, symbolArg?: unknown) => {
       const filePath = typeof fileArg === "string" ? fileArg : vscode.window.activeTextEditor?.document.fileName;
@@ -267,13 +317,10 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
       const trimmed = target.trim();
       const isUrl = /^https?:\/\//i.test(trimmed);
       const configuredCatalog = vscode.workspace.getConfiguration("chdf").get<string>("catalog", "").trim();
-      const cmd = buildCliCommand("pull", {
+      runCliInTerminal("pull", {
         ...(isUrl ? { target: trimmed } : trimmed ? { file: trimmed } : { local: true }),
         ...(configuredCatalog ? { catalog: configuredCatalog } : { out: "catalog.json", types: "catalog.d.ts" }),
       });
-      const term = vscode.window.createTerminal("chdf");
-      term.show(false);
-      term.sendText(cmd);
     }),
   );
 
@@ -285,10 +332,7 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
       });
       if (target === undefined) return;
       const trimmed = target.trim();
-      const cmd = buildCliCommand("doctor", trimmed ? { target: trimmed } : { local: true });
-      const term = vscode.window.createTerminal("chdf");
-      term.show(false);
-      term.sendText(cmd);
+      runCliInTerminal("doctor", trimmed ? { target: trimmed } : { local: true });
     }),
   );
 

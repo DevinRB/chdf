@@ -126,6 +126,9 @@ export interface VscodeApi {
   readonly languages: {
     registerCodeLensProvider(selector: readonly { readonly language: string }[], provider: CodeLensProvider): Disposable;
   };
+  readonly env?: {
+    readonly shell?: string;
+  };
   readonly extensions: {
     getExtension(extensionId: string): {
       readonly isActive: boolean;

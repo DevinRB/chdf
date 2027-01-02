@@ -35,6 +35,7 @@ import { dualFrame, requireCol, requireFrame, requirePrefix } from "../_cols.ts"
 import {
   additiveRole,
   asFloatExpr,
+  assertNoOnAndOrderBy,
   byListOf,
   nonAdditiveRole,
   nonInferredEntityKeys,
@@ -94,6 +95,7 @@ export const volTargetWeights: {
   ): FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volTargetWeights() takes an options record.");
     rejectWindowAndRows(opts, "qf.volTargetWeights");
+    assertNoOnAndOrderBy("qf.volTargetWeights", opts.on, opts.orderBy);
     const hasPrice = opts.price !== undefined;
     const hasReturns = opts.returns !== undefined;
     if (hasPrice === hasReturns) {
@@ -366,6 +368,7 @@ export const rollingBeta: {
   ): FrameFn<S, RollingBetaSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingBeta() takes an options record.");
     rejectWindowAndRows(opts, "qf.rollingBeta");
+    assertNoOnAndOrderBy("qf.rollingBeta", opts.on, opts.orderBy);
     const assetCol = ident(opts.assetReturn);
     const factorCol = ident(opts.factorReturn);
     const minPeriods = opts.minPeriods ?? 2;
@@ -599,6 +602,7 @@ export const rollingSharpe: {
   ): FrameFn<S, RollingSharpeSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingSharpe() takes an options record.");
     rejectWindowAndRows(opts, "qf.rollingSharpe");
+    assertNoOnAndOrderBy("qf.rollingSharpe", opts.on, opts.orderBy);
     const retCol = ident(opts.returns);
     const rf = opts.riskFree ?? 0;
     if (typeof rf !== "number" || !Number.isFinite(rf)) {
@@ -706,6 +710,7 @@ export const rollingSortino: {
   ): FrameFn<S, RollingSortinoSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingSortino() takes an options record.");
     rejectWindowAndRows(opts, "qf.rollingSortino");
+    assertNoOnAndOrderBy("qf.rollingSortino", opts.on, opts.orderBy);
     const retCol = ident(opts.returns);
     const rf = opts.riskFree ?? 0;
     if (typeof rf !== "number" || !Number.isFinite(rf)) {

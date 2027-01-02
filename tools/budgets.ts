@@ -168,10 +168,12 @@ export const wkGeoJsonStubPlugin: Plugin = {
 };
 
 /**
- * `src/guide.ts` uses only `types` and `operators` from `spec/data/types.json`, not the large
- * `binary` / `unary` promotion tables. Node ESM JSON modules expose only `default`, so bundling
- * `types.json` verbatim retains ~1.3 kB gz of dead tables; this plugin strips them during bundling
- * while keeping `spec/data/types.json` as the single normative source.
+ * Trims unused normative metadata when bundling `@chdf/chdf/guide` (`src/guide.ts`) and
+ * `@chdf/chdf/guide/packs` (`src/guide-packs.ts`):
+ * - Drops `types.binary` / `types.unary` promotion tables from `spec/data/types.json` (#414).
+ * - Drops unused provenance metadata (`source`, `reviewed`, and `verbs[*].staging`) from
+ *   `spec/data/{docs,errors,functions,pack-docs,rules,signatures,verbs}.json` while keeping
+ *   all normative files intact on disk.
  */
 export const guideTypesTrimPlugin: Plugin = {
   name: "trim-guide-types-json",
@@ -179,6 +181,23 @@ export const guideTypesTrimPlugin: Plugin = {
     b.onLoad({ filter: /spec[/\\]data[/\\]types\.json$/ }, (args) => {
       const raw = JSON.parse(readFileSync(args.path, "utf8")) as { readonly types: unknown; readonly operators: unknown };
       return { contents: JSON.stringify({ types: raw.types, operators: raw.operators }), loader: "json" };
+    });
+    b.onLoad({ filter: /spec[/\\]data[/\\](?:docs|errors|functions|pack-docs|rules|signatures|verbs)\.json$/ }, (args) => {
+      const raw = JSON.parse(readFileSync(args.path, "utf8")) as Record<string, unknown>;
+      const trimmed: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (k === "source" || k === "reviewed") continue;
+        if (k === "verbs" && Array.isArray(v)) {
+          trimmed[k] = v.map((entry) => {
+            if (!entry || typeof entry !== "object") return entry;
+            const { staging: _staging, ...rest } = entry as Record<string, unknown>;
+            return rest;
+          });
+        } else {
+          trimmed[k] = v;
+        }
+      }
+      return { contents: JSON.stringify(trimmed), loader: "json" };
     });
   },
 };

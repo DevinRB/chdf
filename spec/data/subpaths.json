@@ -168,7 +168,7 @@
       "budgetKey": "packs.otel.gzip",
       "demo": true,
       "isolation": ["no-node"],
-      "summary": "RED metrics, latency quantiles, slow/error span queries, SLO error budgets & Apdex, trace summaries, service dependency call graphs, trace-correlated logs, cumulative `counterRate`, and `histogramQuantiles` over ClickHouse OpenTelemetry schemas."
+      "summary": "RED metrics, latency quantiles, slow/error span queries, SLO error budgets, `burnRateAlert` & Apdex, trace summaries, service dependency call graphs, trace-correlated logs, cumulative `counterRate`, and `histogramQuantiles` over ClickHouse OpenTelemetry schemas."
     },
     {
       "subpath": "./packs/analytics",
@@ -216,7 +216,7 @@
       "budgetKey": "packs.ops.gzip",
       "demo": true,
       "isolation": ["no-node"],
-      "summary": "Operational health and query diagnostics over system.query_log, system.parts, system.columns, system.mutations, system.merges, system.replicas (`replicaHealth`), disk caches (`diskCacheHealth`), and dictionaries (`dictionaryHealth`) — also powering `chdf top` and `chdf audit`."
+      "summary": "Operational health and query diagnostics over system.query_log (`queryLogSummary`, `slowQueries`, `fullScanQueries`, `queryErrors`, `sealedQueryStats`), system.processes (`liveQueries`), system.parts, system.columns, system.mutations, system.merges, system.replicas (`replicaHealth`), disk caches (`diskCacheHealth`), and dictionaries (`dictionaryHealth`) — also powering `chdf top` and `chdf audit`."
     },
     {
       "subpath": "./ts-plugin",
@@ -383,7 +383,7 @@
       "defaultSize": "optional subpath",
       "demo": true,
       "isolation": ["no-node", "no-arrow", "no-hyparquet"],
-      "summary": "Zero-dependency audience views (`defineAudienceView`, `renderAudienceHtml`) emitting zero-CDN, CSP-strict Tufte-slate HTML with clickable provenance drawers, plus SSR-safe `<chdf-explore>` Shadow-DOM Custom Element (`defineChdfExploreElement`)."
+      "summary": "Zero-dependency audience views (`defineAudienceView`, `renderAudienceHtml`, `renderAudienceHtmlAsync`) emitting zero-CDN, CSP-strict Tufte-slate HTML with clickable provenance drawers, plus SSR-safe `<chdf-explore>` Shadow-DOM Custom Element (`defineChdfExploreElement`)."
     },
     {
       "subpath": "./lake",

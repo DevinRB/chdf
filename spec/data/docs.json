@@ -390,6 +390,14 @@
     "unpivot": {
       "summary": "Melt wide compatible columns into long `(nameAs, valueAs)` rows (`ARRAY JOIN` over parameterized names and widened values; defaults `nameAs: \"name\"`, `valueAs: \"value\"`).",
       "example": "metrics.unpivot({ columns: [\"open\", \"high\", \"low\", \"close\"], nameAs: \"field\", valueAs: \"px\" })"
+    },
+    "nest": {
+      "summary": "Collapse detail columns into a grouped `Array(Tuple(...))` column (`{ by?, select, sortBy?, limit? }`).",
+      "example": ".nest(\"items\", { by: \"region\", select: [\"town\", \"price\"] })"
+    },
+    "joinLocal": {
+      "summary": "Join a Frame with local JS rows or an `externalTable()` payload (`on`, `how?`, `suffix?`).",
+      "example": ".joinLocal([{ symbol: \"AAPL\", tier: \"A\" }], \"symbol\")"
     }
   },
   "terminals": {
@@ -2275,6 +2283,58 @@
     "geoBboxFilter": {
       "summary": "Build Iceberg bbox pushdown filter with antimeridian split (`@chdf/chdf/geo`).",
       "signature": "geoBboxFilter(bbox, options?)"
+    },
+    "withPlugin": {
+      "summary": "Attach a lifecycle `ConnectionPlugin` (plan/row hooks) to a `Connection`.",
+      "signature": "conn.withPlugin(plugin)"
+    },
+    "getBytes": {
+      "summary": "Read raw binary bytes for row `i` from a `String`/`FixedString` `Column` (`null` if NULL).",
+      "signature": "col.getBytes(row)"
+    },
+    "toBytes": {
+      "summary": "Extract all rows of a `String`/`FixedString` `Column` as `(Uint8Array | null)[]`.",
+      "signature": "col.toBytes()"
+    },
+    "readParquet": {
+      "summary": "Read a Parquet buffer or HTTP Range URL into a `Table` (`@chdf/chdf/parquet`).",
+      "signature": "readParquet(source, options?)"
+    },
+    "readParquetMetadata": {
+      "summary": "Parse Parquet footer metadata and row-group stats (`@chdf/chdf/parquet`).",
+      "signature": "readParquetMetadata(source, options?)"
+    },
+    "parquetToLocal": {
+      "summary": "Read a Parquet source directly into an in-memory `LocalFrame` (`@chdf/chdf/parquet`).",
+      "signature": "parquetToLocal(source, options?)"
+    },
+    "writeParquet": {
+      "summary": "Serialize a `Table` or row array to Parquet bytes with optional GeoParquet 1.1 metadata (`@chdf/chdf/parquet`).",
+      "signature": "writeParquet(input, options?)"
+    },
+    "PARQUET_COMPRESSORS": {
+      "summary": "Pure-JS Parquet decompression table (LZ4, ZSTD, GZIP) (`@chdf/chdf/parquet`).",
+      "signature": "PARQUET_COMPRESSORS"
+    },
+    "decompressGzipAsync": {
+      "summary": "Inflate gzip bytes via Web `DecompressionStream` with size caps (`@chdf/chdf/parquet`).",
+      "signature": "decompressGzipAsync(bytes, options?)"
+    },
+    "createTableReceipt": {
+      "summary": "Build a signed analytical receipt bound to a `Table` payload (`@chdf/chdf/receipt`).",
+      "signature": "createTableReceipt(table, options)"
+    },
+    "createTableReceiptAsync": {
+      "summary": "Async WebCrypto Ed25519 receipt bound to a `Table` payload (`@chdf/chdf/receipt`).",
+      "signature": "createTableReceiptAsync(table, options)"
+    },
+    "verifyTableReceipt": {
+      "summary": "Verify a receipt signature and payload hash against a `Table` (`@chdf/chdf/receipt`).",
+      "signature": "verifyTableReceipt(receipt, table, options?)"
+    },
+    "verifyTableReceiptAsync": {
+      "summary": "Async WebCrypto Ed25519 verification of a receipt against a `Table` (`@chdf/chdf/receipt`).",
+      "signature": "verifyTableReceiptAsync(receipt, table, options?)"
     }
   }
 }

@@ -59,6 +59,15 @@ export interface AudienceMeasureRule {
   readonly format?: AudienceFormatSpec;
 }
 
+export interface AudienceReceiptSummary {
+  readonly receiptHash: string;
+  readonly algorithm: string;
+  readonly signed: boolean;
+  readonly verified: boolean;
+  readonly keyId?: string;
+  readonly issuedAt?: string;
+}
+
 export interface AudienceProvenanceEntry {
   readonly queryId: string;
   readonly alias?: string;
@@ -84,6 +93,7 @@ export interface AudienceProvenanceEntry {
   readonly approximate?: readonly string[];
   readonly source?: string;
   readonly receiptVerified?: boolean;
+  readonly receipt?: AudienceReceiptSummary;
 }
 
 export interface AudienceSectionSpec {
@@ -970,6 +980,41 @@ interface ResolvedOutputsResult {
   readonly signature?: unknown;
   readonly signatureVerified?: boolean;
   readonly receiptVerified?: boolean;
+  readonly receipt?: AudienceReceiptSummary;
+}
+
+function extractReceiptSummary(rawReceipt: unknown, verified: boolean): AudienceReceiptSummary | undefined {
+  if (!isPlainObject(rawReceipt)) return undefined;
+  const receiptHash = typeof rawReceipt["receiptHash"] === "string" && rawReceipt["receiptHash"].length > 0
+    ? rawReceipt["receiptHash"]
+    : undefined;
+  if (!receiptHash) return undefined;
+  const sig = isPlainObject(rawReceipt["signature"]) ? rawReceipt["signature"] : undefined;
+  const algorithm =
+    typeof rawReceipt["algorithm"] === "string" && rawReceipt["algorithm"].length > 0
+      ? rawReceipt["algorithm"]
+      : sig && typeof sig["alg"] === "string" && sig["alg"].length > 0
+        ? sig["alg"]
+        : "none";
+  const signed = rawReceipt["signed"] === true || sig !== undefined || (algorithm !== "none" && algorithm !== "");
+  const keyId =
+    typeof rawReceipt["keyId"] === "string" && rawReceipt["keyId"].length > 0
+      ? rawReceipt["keyId"]
+      : sig && typeof sig["keyId"] === "string" && sig["keyId"].length > 0
+        ? sig["keyId"]
+        : undefined;
+  const issuedAt =
+    typeof rawReceipt["issuedAt"] === "string" && rawReceipt["issuedAt"].length > 0
+      ? rawReceipt["issuedAt"]
+      : undefined;
+  return Object.freeze({
+    receiptHash,
+    algorithm,
+    signed,
+    verified,
+    ...(keyId !== undefined ? { keyId } : {}),
+    ...(issuedAt !== undefined ? { issuedAt } : {}),
+  });
 }
 
 function normalizeEntryMeasures(raw: unknown): Readonly<Record<string, AudienceMeasureRule>> | undefined {
@@ -1131,10 +1176,12 @@ function buildResolvedOutputsFromParsed(
       ...(approx !== undefined ? { approximate: approx } : {}),
       ...(base.source !== undefined ? { source: base.source } : {}),
       ...(base.receiptVerified ? { receiptVerified: true } : {}),
+      ...(base.receipt !== undefined ? { receipt: base.receipt } : {}),
     };
   };
 
   const topReceiptVerified = raw["receipt"] !== undefined && bundleCheck.verifiedReceipts.has(raw["receipt"]);
+  const topReceiptSummary = raw["receipt"] !== undefined ? extractReceiptSummary(raw["receipt"], topReceiptVerified) : undefined;
 
   if (isStaticSealBundleLike(raw)) {
     const manifest = raw.manifest as unknown as Record<string, unknown>;
@@ -1184,6 +1231,7 @@ function buildResolvedOutputsFromParsed(
           complete: true,
           source: "static-bundle",
           ...(topReceiptVerified ? { receiptVerified: true } : {}),
+          ...(topReceiptSummary !== undefined ? { receipt: topReceiptSummary } : {}),
         },
         qItem,
       );
@@ -1199,6 +1247,7 @@ function buildResolvedOutputsFromParsed(
       ...(sigVerified && raw.signature !== undefined ? { signature: raw.signature, signatureVerified: true } : {}),
       ...(!sigVerified && raw.signature !== undefined ? { signatureVerified: false } : {}),
       ...(topReceiptVerified ? { receiptVerified: true } : {}),
+      ...(topReceiptSummary !== undefined ? { receipt: topReceiptSummary } : {}),
     };
   }
 
@@ -1223,6 +1272,7 @@ function buildResolvedOutputsFromParsed(
           rowCount: rows.length,
           source: "table",
           ...(topReceiptVerified ? { receiptVerified: true } : {}),
+          ...(topReceiptSummary !== undefined ? { receipt: topReceiptSummary } : {}),
         },
         mEntry,
       );
@@ -1232,7 +1282,15 @@ function buildResolvedOutputsFromParsed(
       const cols = inferColumns(rows);
       const prov = mergeProv(
         id,
-        { queryId: id, alias: id, columns: cols, rowCount: rows.length, source: "rows", ...(topReceiptVerified ? { receiptVerified: true } : {}) },
+        {
+          queryId: id,
+          alias: id,
+          columns: cols,
+          rowCount: rows.length,
+          source: "rows",
+          ...(topReceiptVerified ? { receiptVerified: true } : {}),
+          ...(topReceiptSummary !== undefined ? { receipt: topReceiptSummary } : {}),
+        },
         mEntry,
       );
       datasets.set(id, { id, rows, columns: cols, provenance: prov });
@@ -1246,8 +1304,12 @@ function buildResolvedOutputsFromParsed(
       const meta = isPlainObject(val["meta"]) ? (val["meta"] as Partial<ResultMeta>) : undefined;
       const inlineProv = isPlainObject(val["provenance"]) ? (val["provenance"] as Partial<AudienceProvenanceEntry>) : undefined;
       const entryMeasures = normalizeEntryMeasures(val["measures"] ?? val["measureMeta"]);
-      const entryReceiptVerified =
-        (val["receipt"] !== undefined && bundleCheck.verifiedReceipts.has(val["receipt"])) || topReceiptVerified;
+      const ownReceiptVerified = val["receipt"] !== undefined && bundleCheck.verifiedReceipts.has(val["receipt"]);
+      const entryReceiptVerified = ownReceiptVerified || topReceiptVerified;
+      const entryReceiptSummary =
+        val["receipt"] !== undefined
+          ? extractReceiptSummary(val["receipt"], ownReceiptVerified)
+          : topReceiptSummary;
       const prov = mergeProv(
         id,
         {
@@ -1267,6 +1329,7 @@ function buildResolvedOutputsFromParsed(
           rowCount: rows.length,
           source: inlineProv?.source ?? "query-output",
           ...(entryReceiptVerified ? { receiptVerified: true } : {}),
+          ...(entryReceiptSummary !== undefined ? { receipt: entryReceiptSummary } : {}),
         },
         mEntry,
       );
@@ -1278,6 +1341,7 @@ function buildResolvedOutputsFromParsed(
   return {
     datasets,
     ...(topReceiptVerified || bundleCheck.verifiedReceipts.size > 0 ? { receiptVerified: true } : {}),
+    ...(topReceiptSummary !== undefined ? { receipt: topReceiptSummary } : {}),
   };
 }
 
@@ -1764,7 +1828,22 @@ const DRAWER_SCRIPT = `(function(){
       row(dl,"rows",q.rowCount!==undefined?String(q.rowCount):undefined);
       if(q.causal)row(dl,"causal",q.causal.ok?"ok":"violations ("+(q.causal.violations?q.causal.violations.length:0)+")");
       if(q.ledger)row(dl,"ledger",(q.ledger.laws?q.ledger.laws.length:0)+" law(s), "+(q.ledger.entries?q.ledger.entries.length:0)+" entry(s)");
-      if(q.receiptVerified)row(dl,"receipt","verified");
+      if(q.receipt){
+        var qr=q.receipt;
+        row(dl,"receipt",(qr.verified?"verified":qr.signed?"signed (unverified)":"attached")+" ("+qr.algorithm+")");
+        row(dl,"receiptHash",qr.receiptHash);
+        if(qr.keyId)row(dl,"keyId",qr.keyId);
+        if(qr.issuedAt)row(dl,"issuedAt",qr.issuedAt);
+      }else if(q.receiptVerified){
+        row(dl,"receipt","verified");
+      }
+    }
+    if(prov.receipt&&!(q&&q.receipt)){
+      var pr=prov.receipt;
+      row(dl,"receipt",(pr.verified?"verified":pr.signed?"signed (unverified)":"attached")+" ("+pr.algorithm+")");
+      row(dl,"receiptHash",pr.receiptHash);
+      if(pr.keyId)row(dl,"keyId",pr.keyId);
+      if(pr.issuedAt)row(dl,"issuedAt",pr.issuedAt);
     }
     if(prov.bundleHash)row(dl,"bundleHash",prov.bundleHash+(prov.bundleVerified?" (verified)":""));
     if(prov.signatureVerified===true)row(dl,"signature","verified");
@@ -1807,6 +1886,32 @@ function formatCausalSummary(causal: AudienceProvenanceEntry["causal"]): { reado
   if (causal.ok) return { text: "verified causal", cls: "badge-ok" };
   const n = Array.isArray(causal.violations) ? causal.violations.length : 0;
   return { text: `${n} violation(s)`, cls: "badge-err" };
+}
+
+function formatReceiptSummary(
+  receipt: AudienceReceiptSummary | undefined,
+): { readonly text: string; readonly short: string; readonly cls: string } | undefined {
+  if (!receipt) return undefined;
+  const hashShort = receipt.receiptHash.slice(0, 12);
+  if (receipt.verified) {
+    return {
+      text: `verified (${receipt.algorithm})`,
+      short: `verified: ${hashShort} (${receipt.algorithm})`,
+      cls: "badge-ok",
+    };
+  }
+  if (receipt.signed) {
+    return {
+      text: `signed · unverified (${receipt.algorithm})`,
+      short: `unverified: ${hashShort} (${receipt.algorithm})`,
+      cls: "badge-warn",
+    };
+  }
+  return {
+    text: `attached (${receipt.algorithm})`,
+    short: `attached: ${hashShort} (${receipt.algorithm})`,
+    cls: "",
+  };
 }
 
 const RENDER_AUDIENCE_OPTIONS_SPEC =
@@ -2065,6 +2170,7 @@ function renderResolvedAudienceHtml(
       ...(resolved.signatureVerified === true && resolved.signature !== undefined ? { signature: resolved.signature } : {}),
       ...(resolved.signatureVerified !== undefined ? { signatureVerified: resolved.signatureVerified } : {}),
       ...(resolved.receiptVerified === true ? { receiptVerified: true } : {}),
+      ...(resolved.receipt ? { receipt: resolved.receipt } : {}),
       queries: usedQueries,
       bindings,
     };
@@ -2075,6 +2181,7 @@ function renderResolvedAudienceHtml(
         const q = usedQueries[b.query];
         const causal = formatCausalSummary(q?.causal);
         const ledger = formatLedgerSummary(q?.ledger);
+        const receiptBadge = formatReceiptSummary(q?.receipt);
         const dlRows: string[] = [
           `<dt>binding</dt><dd>${escHtml(b.id)} (${escHtml(b.kind)})</dd>`,
           `<dt>source</dt><dd>${escHtml(b.source)}</dd>`,
@@ -2091,7 +2198,17 @@ function renderResolvedAudienceHtml(
                 ...(q.rowCount !== undefined ? [`<dt>rows</dt><dd>${escHtml(q.rowCount)}</dd>`] : []),
                 ...(causal ? [`<dt>causal</dt><dd><span class="badge ${causal.cls}">${escHtml(causal.text)}</span></dd>`] : []),
                 ...(ledger ? [`<dt>ledger</dt><dd>${escHtml(ledger)}</dd>`] : []),
-                ...(q.receiptVerified ? [`<dt>receipt</dt><dd><span class="badge badge-ok">verified</span></dd>`] : []),
+                ...(q.receipt && receiptBadge
+                  ? [
+                      `<dt>receipt</dt><dd><span class="badge${receiptBadge.cls ? ` ${receiptBadge.cls}` : ""}">${escHtml(receiptBadge.text)}</span></dd>`,
+                      `<dt>receiptHash</dt><dd>${escHtml(q.receipt.receiptHash)}</dd>`,
+                      `<dt>algorithm</dt><dd>${escHtml(q.receipt.algorithm)}</dd>`,
+                      ...(q.receipt.keyId ? [`<dt>keyId</dt><dd>${escHtml(q.receipt.keyId)}</dd>`] : []),
+                      ...(q.receipt.issuedAt ? [`<dt>issuedAt</dt><dd>${escHtml(q.receipt.issuedAt)}</dd>`] : []),
+                    ]
+                  : q.receiptVerified
+                    ? [`<dt>receipt</dt><dd><span class="badge badge-ok">verified</span></dd>`]
+                    : []),
                 ...(q.advisories?.length
                   ? [`<dt>advisories</dt><dd>${q.advisories.map((a) => `${escHtml(a.code)}: ${escHtml(a.message)}`).join("; ")}</dd>`]
                   : []),
@@ -2099,7 +2216,7 @@ function renderResolvedAudienceHtml(
             : []),
         ];
         const sqlHtml = q?.sql ? `<pre class="prov-sql">${escHtml(q.sql)}</pre>` : "";
-        return `<details class="prov-item" id="prov-${escHtml(b.id)}"><summary>${escHtml(b.id)} · ${escHtml(b.kind)} · ${escHtml(b.source)}${causal ? ` <span class="badge ${causal.cls}">${escHtml(causal.text)}</span>` : ""}</summary><dl class="prov-dl">${dlRows.join("")}</dl>${sqlHtml}</details>`;
+        return `<details class="prov-item" id="prov-${escHtml(b.id)}"><summary>${escHtml(b.id)} · ${escHtml(b.kind)} · ${escHtml(b.source)}${causal ? ` <span class="badge ${causal.cls}">${escHtml(causal.text)}</span>` : ""}${receiptBadge ? ` <span class="badge${receiptBadge.cls ? ` ${receiptBadge.cls}` : ""}">receipt ${escHtml(receiptBadge.short)}</span>` : ""}</summary><dl class="prov-dl">${dlRows.join("")}</dl>${sqlHtml}</details>`;
       })
       .join("\n");
 
@@ -2107,6 +2224,11 @@ function renderResolvedAudienceHtml(
     const scriptPart = interactive ? ` script-src 'sha256-${encodeBase64Bytes(sha256Bytes(DRAWER_SCRIPT))}';` : " script-src 'none';";
     const csp = `default-src 'none';${scriptPart} style-src 'sha256-${styleHash}'; img-src data:; base-uri 'none'; form-action 'none'`;
 
+    const headerReceipt =
+      resolved.receipt ??
+      Object.values(usedQueries).find((q) => q.receipt?.verified)?.receipt ??
+      Object.values(usedQueries).find((q) => q.receipt !== undefined)?.receipt;
+    const headerReceiptBadge = formatReceiptSummary(headerReceipt);
     const metaBits = [
       view.author ? `author: ${escHtml(view.author)}` : "",
       view.audience ? `audience: ${escHtml(view.audience)}` : "",
@@ -2117,9 +2239,11 @@ function renderResolvedAudienceHtml(
       resolved.signatureVerified === true
         ? `<span class="badge badge-ok">signature verified</span>`
         : "",
-      resolved.receiptVerified === true
-        ? `<span class="badge badge-ok">receipt verified</span>`
-        : "",
+      headerReceiptBadge
+        ? `<span class="badge${headerReceiptBadge.cls ? ` ${headerReceiptBadge.cls}` : ""}">receipt ${escHtml(headerReceiptBadge.short)}</span>`
+        : resolved.receiptVerified === true
+          ? `<span class="badge badge-ok">receipt verified</span>`
+          : "",
     ].filter(Boolean);
 
     const drawerHtml = interactive
@@ -2576,7 +2700,13 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         this.#render();
       }
 
-      #resolveActiveDataset(): { readonly ds?: ResolvedDataset; readonly bundleHash?: string; readonly bundleVerified?: boolean; readonly err?: string } {
+      #resolveActiveDataset(): {
+        readonly ds?: ResolvedDataset;
+        readonly bundleHash?: string;
+        readonly bundleVerified?: boolean;
+        readonly receipt?: AudienceReceiptSummary;
+        readonly err?: string;
+      } {
         const input = this.#bundle ?? this.#data;
         if (input === undefined) return {};
         const wantedQuery = this.#query ?? this.#getAttr("query") ?? undefined;
@@ -2595,15 +2725,15 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
           }
           if (isPlainObject(input) && Array.isArray(input["rows"])) {
             const wrapped = resolveOutputs({ [wantedQuery ?? "data"]: input as unknown as AudienceQueryOutputEntry }, { strict: false }, {});
-            return { ds: [...wrapped.datasets.values()][0] };
+            return { ds: [...wrapped.datasets.values()][0], receipt: wrapped.receipt };
           }
           if (isTableLike(input)) {
             const wrapped = resolveOutputs({ [wantedQuery ?? "data"]: input }, { strict: false }, {});
-            return { ds: [...wrapped.datasets.values()][0] };
+            return { ds: [...wrapped.datasets.values()][0], receipt: wrapped.receipt };
           }
           const wrapped = resolveOutputs(input as AudienceOutputsInput, { strict: false }, {});
           const ds = wantedQuery ? wrapped.datasets.get(wantedQuery) : [...wrapped.datasets.values()][0];
-          return { ds, bundleHash: wrapped.bundleHash, bundleVerified: wrapped.bundleVerified };
+          return { ds, bundleHash: wrapped.bundleHash, bundleVerified: wrapped.bundleVerified, receipt: wrapped.receipt };
         } catch (err) {
           return { err: err instanceof Error ? err.message : String(err) };
         }
@@ -2810,8 +2940,17 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
 
         // Clickable provenance `<details>` drawer built strictly with textContent.
         const prov = ds.provenance;
+        const rcpt = prov.receipt ?? active.receipt;
+        const rcptBadge = formatReceiptSummary(rcpt);
         const details = makeEl(doc, "details", "prov");
-        details.appendChild(makeEl(doc, "summary", undefined, `Provenance · ${prov.queryId}`));
+        details.appendChild(
+          makeEl(
+            doc,
+            "summary",
+            undefined,
+            `Provenance · ${prov.queryId}${rcptBadge ? ` · receipt ${rcptBadge.short}` : ""}`,
+          ),
+        );
         const dl = makeEl(doc, "dl");
         const addProv = (k: string, v: string | undefined): void => {
           if (v === undefined || v === "") return;
@@ -2823,6 +2962,15 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         addProv("compilerVersion", prov.compilerVersion);
         addProv("asOf", prov.asOf);
         if (active.bundleHash) addProv("bundleHash", `${active.bundleHash}${active.bundleVerified ? " (verified)" : ""}`);
+        if (rcpt && rcptBadge) {
+          addProv("receipt", rcptBadge.text);
+          addProv("receiptHash", rcpt.receiptHash);
+          addProv("algorithm", rcpt.algorithm);
+          if (rcpt.keyId) addProv("keyId", rcpt.keyId);
+          if (rcpt.issuedAt) addProv("issuedAt", rcpt.issuedAt);
+        } else if (prov.receiptVerified) {
+          addProv("receipt", "verified");
+        }
         const causal = formatCausalSummary(prov.causal);
         if (causal) addProv("causal", causal.text);
         const ledger = formatLedgerSummary(prov.ledger);
