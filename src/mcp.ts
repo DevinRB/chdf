@@ -54,6 +54,7 @@ import { fromRequest, safeValidateRequest } from "./model.ts";
 import { planHash } from "./plan.ts";
 import {
   createReceiptLedger,
+  hashPayload,
   type AnalyticalReceipt,
   type Ed25519PublicJwk,
   type ReceiptAlgorithm,
@@ -1731,6 +1732,24 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   if (onReceipt !== undefined && typeof onReceipt !== "function") {
     fail("E-TYPE", "createMcpServer({ receipts: { onReceipt } }) must be a function.");
   }
+  interface McpAuditMeta {
+    readonly params?: unknown;
+    readonly rows?: unknown;
+    readonly asOf?: string;
+    readonly settings?: unknown;
+    readonly ledger?: unknown;
+  }
+  const auditMetaMap = new WeakMap<object, McpAuditMeta>();
+  const compactReceiptSummary = (receipt: AnalyticalReceipt): Readonly<Record<string, unknown>> => ({
+    receiptHash: receipt.receiptHash,
+    prevHash: receipt.prevHash,
+    payloadHash: receipt.payloadHash,
+    algorithm: receipt.algorithm,
+    issuedAt: receipt.issuedAt,
+    ...(receipt.keyId !== undefined ? { keyId: receipt.keyId } : {}),
+    ...(receipt.signature !== undefined ? { signature: receipt.signature } : {}),
+  });
+
   const AUDITED_RECEIPT_TOOLS = new Set([
     "query_semantic_model",
     "run_sealed_query",
@@ -1742,15 +1761,21 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     decision: "ALLOW" | "REFUSE",
     args: unknown,
     resultOrError: Record<string, unknown>,
-  ): Promise<void> => {
-    if (!receiptLedger || !AUDITED_RECEIPT_TOOLS.has(toolName)) return;
+  ): Promise<AnalyticalReceipt | undefined> => {
+    if (!receiptLedger || !AUDITED_RECEIPT_TOOLS.has(toolName)) return undefined;
     const payload: Record<string, unknown> = { tool: toolName, decision };
     if (decision === "ALLOW") {
+      const meta = auditMetaMap.get(resultOrError);
       if (typeof resultOrError["model"] === "string") payload["model"] = resultOrError["model"];
       if (typeof resultOrError["query"] === "string") payload["query"] = resultOrError["query"];
       if (typeof resultOrError["hash"] === "string") payload["queryHash"] = resultOrError["hash"];
       if (typeof resultOrError["planHash"] === "string") payload["planHash"] = resultOrError["planHash"];
       if (typeof resultOrError["sql"] === "string") payload["sqlHash"] = sha256Hex(resultOrError["sql"]);
+      if (meta && meta.params !== undefined) payload["paramsHash"] = hashPayload(meta.params);
+      if (meta && meta.rows !== undefined) payload["rowsHash"] = hashPayload(meta.rows);
+      if (meta && meta.asOf !== undefined) payload["asOf"] = meta.asOf;
+      if (meta && meta.settings !== undefined) payload["settingsHash"] = hashPayload(meta.settings);
+      if (meta && meta.ledger !== undefined && meta.ledger !== null) payload["ledgerHash"] = hashPayload(meta.ledger);
       if (typeof resultOrError["rowCount"] === "number") payload["rowCount"] = resultOrError["rowCount"];
       if (typeof resultOrError["truncated"] === "boolean") payload["truncated"] = resultOrError["truncated"];
       if (Array.isArray(resultOrError["redactedColumns"])) {
@@ -1791,6 +1816,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         // Keep audit callback failures from breaking tool responses.
       }
     }
+    return receipt;
   };
 
   const serverParams = options.serverParams;
@@ -2088,6 +2114,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     readonly rows: Record<string, unknown>[];
     readonly columns: readonly { readonly name: string; readonly type: string }[];
     readonly compiled: CompiledQuery;
+    readonly asOf?: string;
     readonly advisories: readonly unknown[];
     readonly causal: unknown;
     readonly ledger: unknown;
@@ -2097,10 +2124,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     readonly complete: boolean | "unknown";
     readonly redactedColumns: readonly string[];
   }> => {
+    const asOf = options.now ? options.now() : undefined;
     const displayLimit = opts.applyLimit ?? opts.displayLimit ?? maxRows;
     let targetFrame = opts.applyLimit !== undefined ? frame.limit(opts.applyLimit + 1) : frame;
     if (serverParams && typeof targetFrame.sql === "function" && typeof targetFrame.bind === "function") {
-      const preCompiled = targetFrame.sql(options.now ? { now: options.now() } : {});
+      const preCompiled = targetFrame.sql(asOf ? { now: asOf } : {});
       const unboundNames = new Set((preCompiled.unbound ?? []).map((u) => String(u.name)));
       const matched: Record<string, BindValue> = {};
       for (const [k, v] of Object.entries(serverParams)) {
@@ -2122,7 +2150,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       fail("E-OFFLINE", "No ClickHouse connection (`conn`) is configured on this MCP server.");
     }
     const attached = options.conn.attach(targetFrame);
-    const compiled = attached.sql(options.now ? { now: options.now() } : {});
+    const compiled = attached.sql(asOf ? { now: asOf } : {});
     const advisories = typeof attached.advise === "function" ? attached.advise() : [];
     const ledger = toJsonSafe(typeof attached.ledger === "function" ? attached.ledger() : null);
 
@@ -2150,6 +2178,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       rows,
       columns,
       compiled,
+      ...(asOf !== undefined ? { asOf } : {}),
       advisories,
       causal: causalCert ? toJsonSafe(causalCert) : null,
       ledger,
@@ -2606,7 +2635,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     if (planTargets.length === 0) planTargets.push({ database: dbPart, table: tblPart });
 
     const res = await runFrameWithGuardrails(frame, { displayLimit: effectiveLimit, targets: planTargets });
-    return {
+    const out: Record<string, unknown> = {
       model: modelName,
       rows: res.rows,
       columns: res.columns,
@@ -2623,6 +2652,15 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       ...(tenantId !== undefined ? { tenantId } : {}),
       ...(res.redactedColumns.length > 0 ? { redactedColumns: res.redactedColumns } : {}),
     };
+    const effectiveAsOf = res.asOf ?? (typeof validation.value.recordedAt === "string" ? validation.value.recordedAt : undefined);
+    auditMetaMap.set(out, {
+      params: toJsonSafe(res.compiled.params),
+      rows: res.rows,
+      ...(effectiveAsOf !== undefined ? { asOf: effectiveAsOf } : {}),
+      ...(res.compiled.settings !== undefined ? { settings: res.compiled.settings } : {}),
+      ...(res.ledger !== undefined && res.ledger !== null ? { ledger: res.ledger } : {}),
+    });
+    return out;
   };
 
   const handleQuerySafePlan = async (
@@ -2675,7 +2713,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       ...(alreadyBounded ? { displayLimit: effectiveLimit } : { applyLimit: effectiveLimit }),
       targets: planTables,
     });
-    return {
+    const out: Record<string, unknown> = {
       rows: res.rows,
       columns: res.columns,
       sql: res.compiled.sql,
@@ -2691,6 +2729,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       ...(tenantId !== undefined ? { tenantId } : {}),
       ...(res.redactedColumns.length > 0 ? { redactedColumns: res.redactedColumns } : {}),
     };
+    auditMetaMap.set(out, {
+      params: toJsonSafe(res.compiled.params),
+      rows: res.rows,
+      ...(res.asOf !== undefined ? { asOf: res.asOf } : {}),
+      ...(res.compiled.settings !== undefined ? { settings: res.compiled.settings } : {}),
+      ...(res.ledger !== undefined && res.ledger !== null ? { ledger: res.ledger } : {}),
+    });
+    return out;
   };
 
   const handleRunSealedQuery = async (
@@ -2740,6 +2786,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     }
     const serverOnlySpecs = entry.parameters.filter((p) => p.serverOnly);
     const sealedCall = bindSealedParams(entry, bindInput);
+    const asOf = options.now ? options.now() : undefined;
+    let auditParams: unknown = serverOnlySpecs.length > 0 && options.sealedExecutor ? executorParams : sealedCall.params;
+    let auditSettings: readonly (readonly [string, string])[] | undefined = "settings" in entry ? entry.settings : undefined;
 
     let resultData: Table | readonly Record<string, unknown>[];
     let directColumns: readonly { readonly name: string; readonly type: string }[] | undefined;
@@ -2763,6 +2812,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         };
         directCall = bindSealedParams(relaxedEntry as SealedEntry, executorParams);
       }
+      auditParams = directCall.params;
       const present = new Set<string>(directCall.params.map((p) => p.name));
       const omitted = entry.parameters
         .filter((p) => !p.required && !present.has(p.name))
@@ -2772,6 +2822,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         ["max_result_rows", String(effectiveLimit + 1)],
         ["result_overflow_mode", "break"],
       ];
+      auditSettings = directSettings;
       const compiledLike = {
         planHash: entry.planHash,
         irVersion: "0.5.0",
@@ -2831,7 +2882,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     const bounded = hitLimit ? rawRows.slice(0, effectiveLimit) : rawRows;
     const { rows, redactedColumns } = redactRows(bounded, undefined, true);
     const outCols = directColumns ?? (columns.length > 0 ? columns : entry.columns.map((c) => ({ name: c.name, type: c.type })));
-    return {
+    const out: Record<string, unknown> = {
       query: entry.alias,
       hash: entry.hash,
       rows,
@@ -2842,6 +2893,15 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       ...(tenantId !== undefined ? { tenantId } : {}),
       ...(redactedColumns.length > 0 ? { redactedColumns } : {}),
     };
+    const sealedLedger = entry.governance?.ledger !== undefined ? toJsonSafe(entry.governance.ledger) : undefined;
+    auditMetaMap.set(out, {
+      params: toJsonSafe(auditParams),
+      rows,
+      ...(asOf !== undefined ? { asOf } : {}),
+      ...(auditSettings !== undefined ? { settings: auditSettings } : {}),
+      ...(sealedLedger !== undefined ? { ledger: sealedLedger } : {}),
+    });
+    return out;
   };
 
   const formatVqrSummary = (entry: VerifiedQueryEntry, ev: EvaluatedVerifiedQuery, score?: number): Record<string, unknown> => ({
@@ -3011,11 +3071,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         request: drilledReq,
         ...(args["model"] !== undefined ? { model: args["model"] } : {}),
       });
-      return {
+      const drilled: Record<string, unknown> = {
         ...out,
         complete: out["complete"] !== undefined ? out["complete"] : out["truncated"] !== true,
         drilldown: { source, appliedFilters: appliedMeta },
       };
+      const outMeta = auditMetaMap.get(out);
+      if (outMeta) auditMetaMap.set(drilled, outMeta);
+      return drilled;
     }
 
     if (source === "sealed") {
@@ -3038,11 +3101,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         },
         effectiveLimit,
       );
-      return {
+      const drilled: Record<string, unknown> = {
         ...out,
         complete: out["complete"] !== undefined ? out["complete"] : out["truncated"] !== true,
         drilldown: { source, appliedFilters: appliedMeta },
       };
+      const outMeta = auditMetaMap.get(out);
+      if (outMeta) auditMetaMap.set(drilled, outMeta);
+      return drilled;
     }
 
     if (hasAnyRequiredFilters(effectivePolicy.requiredFilters)) {
@@ -3052,11 +3118,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       { plan: args["plan"], limit: effectiveLimit },
       addedFilters,
     );
-    return {
+    const drilled: Record<string, unknown> = {
       ...out,
       complete: out["complete"] !== undefined ? out["complete"] : out["truncated"] !== true,
       drilldown: { source, appliedFilters: appliedMeta },
     };
+    const outMeta = auditMetaMap.get(out);
+    if (outMeta) auditMetaMap.set(drilled, outMeta);
+    return drilled;
   };
 
   // ---- Resources -------------------------------------------------------------------------------
@@ -3241,10 +3310,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     args: unknown,
     payload: Record<string, unknown>,
   ): Promise<McpToolResult> => {
+    let receipt: AnalyticalReceipt | undefined;
     try {
-      await recordToolReceipt(name, "ALLOW", args, payload);
+      receipt = await recordToolReceipt(name, "ALLOW", args, payload);
     } catch (auditErr) {
       return makeToolError(formatErrorPayload(auditErr));
+    }
+    if (receipt) {
+      return makeToolSuccess({ ...payload, receipt: compactReceiptSummary(receipt) });
     }
     return makeToolSuccess(payload);
   };
@@ -3295,7 +3368,10 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           : formatErrorPayload(err);
       if (typeof name === "string" && AUDITED_RECEIPT_TOOLS.has(name)) {
         try {
-          await recordToolReceipt(name, "REFUSE", rawArgs, errorPayload);
+          const receipt = await recordToolReceipt(name, "REFUSE", rawArgs, errorPayload);
+          if (receipt) {
+            return makeToolError({ ...errorPayload, receipt: compactReceiptSummary(receipt) });
+          }
         } catch {
           // Never mask tool errors or reject out of callTool if receipt persistence fails.
         }

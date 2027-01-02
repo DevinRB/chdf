@@ -274,8 +274,8 @@ describe("@chdf/chdf/ossie (Apache Ossie / OSI)", () => {
     assert.equal(res.datasets[0]!.table, "orders");
     assert.equal(res.datasets[0]!.roles?.eventTime, "order_date");
     assert.deepEqual(res.datasets[0]!.measures[0]!.filters, ["status = 'paid'"]);
-    assert.deepEqual(res.datasets[0]!.measures[0]!.irExpr, { kind: "agg", op: "sum", args: [{ kind: "col", name: "amount" }] });
-    assert.deepEqual(res.datasets[0]!.measures[1]!.irExpr, { kind: "agg", op: "nunique", args: [{ kind: "col", name: "customer_id" }] });
+    assert.deepEqual(res.datasets[0]!.measures[0]!.irExpr, { kind: "agg", kernel: "sum", args: [{ kind: "col", name: "amount" }], options: {}, where: null, distinct: false });
+    assert.deepEqual(res.datasets[0]!.measures[1]!.irExpr, { kind: "agg", kernel: "nunique", args: [{ kind: "col", name: "customer_id" }], options: {}, where: null, distinct: false });
     assert.equal(res.relationships[0]!.cardinality, "many_to_one");
   });
 

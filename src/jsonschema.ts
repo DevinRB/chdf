@@ -100,7 +100,7 @@ function dtypeToJsonSchema(
     case "float":
       return { type: "number" };
     case "string":
-      return { type: "string" };
+      return cur.fixed !== undefined ? { type: "string", maxLength: cur.fixed } : { type: "string" };
     case "date":
       return {
         type: "string",
@@ -367,8 +367,8 @@ const DEFAULT_SCHEMA_MAX_HOPS = 4;
 const HARD_SCHEMA_MAX_HOPS = 16;
 const MAX_SCHEMA_REL_NODES = 256;
 
-const IMPOSSIBLE_STRING_SCHEMA: JsonSchemaObject = { type: "string", enum: [] };
-const ABSENT_PROP_SCHEMA: JsonSchemaObject = { enum: [] };
+const IMPOSSIBLE_STRING_SCHEMA: JsonSchemaObject = { type: "string", minLength: 1, maxLength: 0, pattern: "^[^\\s\\S]$" };
+const ABSENT_PROP_SCHEMA: JsonSchemaObject = { allOf: [{ type: "string" }, { type: "number" }] };
 
 export interface ModelMeasureSchemaHint {
   readonly typeText: string;
@@ -939,8 +939,7 @@ function buildSemanticModelJsonSchema(
           }
         : onImpossible
           ? {
-              type: "string",
-              enum: [],
+              ...IMPOSSIBLE_STRING_SCHEMA,
               ...(withDescriptions ? { description: "Temporal column for bucketing or timeRange." } : {}),
             }
           : {
@@ -1137,8 +1136,7 @@ function buildSemanticModelJsonSchema(
 
   const reqProps: Record<string, JsonSchema> = {};
   setProp(reqProps, "from", {
-    type: "string",
-    enum: allowedTableNames,
+    ...stringEnumOrImpossible(allowedTableNames),
     description: "Target semantic model table (database.table).",
   });
   setProp(reqProps, "select", topScoped["select"]!);

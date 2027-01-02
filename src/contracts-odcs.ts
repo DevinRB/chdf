@@ -33,7 +33,7 @@ import { IR_VERSION } from "./plan.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { COMPILER_VERSION, quote } from "./sql.ts";
 import { isPlainObject } from "./takes.ts";
-import { t, type TypeSpecImpl } from "./types.ts";
+import { enumOf, t, type TypeSpecImpl } from "./types.ts";
 
 // ---- Public ODCS v3.2 Types --------------------------------------------------------------------
 
@@ -355,6 +355,7 @@ export interface OdcsImportedTable {
   readonly checks: readonly DataCheck[];
   readonly quality: readonly OdcsQualityRule[];
   readonly customProperties: readonly OdcsCustomProperty[];
+  readonly propertyCustomProperties?: Readonly<Record<string, readonly OdcsCustomProperty[]>>;
 }
 
 export interface OdcsImportResult {
@@ -379,6 +380,7 @@ export interface OdcsImportResult {
 // ---- Helpers -----------------------------------------------------------------------------------
 
 const F = Object.freeze;
+const FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 const CHECK_KINDS = new Set<string>(["rowCount", "nullRate", "unique", "range", "regex", "quantileTDigest", "welchTTest", "mannWhitneyUTest"]);
 const LOGICAL_TYPES = new Set<string>(["string", "integer", "number", "boolean", "date", "timestamp", "time", "array", "object", "map", "vector"]);
 const QUANTILE_DIGITS_RE = /^(?:0(?:\.\d{1,12})?|1(?:\.0{1,12})?)$/;
@@ -394,11 +396,20 @@ function isPlainRecord(x: unknown): x is Record<string, unknown> {
   return isPlainObject(x);
 }
 
+function isNullableDtype(dtype: ChDtype | undefined, typeText: string): boolean {
+  let cur = dtype ?? parseDtype(typeText);
+  while (cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+    cur = cur.inner;
+  }
+  return cur.kind === "nullable";
+}
+
 function chTypeToLogical(typeText: string | undefined, dtype?: ChDtype): OdcsLogicalType {
   if (dtype) {
     switch (dtype.kind) {
       case "nullable":
       case "lowCardinality":
+      case "simpleAggregateFunction":
         return chTypeToLogical(undefined, dtype.inner);
       case "bool":
         return "boolean";
@@ -438,6 +449,35 @@ function chTypeToLogical(typeText: string | undefined, dtype?: ChDtype): OdcsLog
   return "string";
 }
 
+function isNonNullableComposite(spec: TypeSpecImpl): boolean {
+  return (
+    spec.rt.kind === "array" ||
+    spec.rt.kind === "map" ||
+    spec.rt.kind === "tuple" ||
+    spec.rt.kind === "json" ||
+    spec.rt.kind === "geo" ||
+    spec.rt.kind === "opaque"
+  );
+}
+
+/** Make a ClickHouse TypeSpec optional safely: `LowCardinality(T)` -> `LowCardinality(Nullable(T))`, skip non-nullable composites. */
+function wrapOptionalSpec(spec: TypeSpecImpl): TypeSpecImpl {
+  if (spec.rt.nullable || isNonNullableComposite(spec)) return spec;
+  const lcMatch = /^LowCardinality\((.+)\)$/s.exec(spec.text);
+  if (lcMatch) {
+    const innerText = lcMatch[1]!.trim();
+    const inner = parseTypeSpec(innerText);
+    if (!inner || inner.rt.nullable || isNonNullableComposite(inner)) return spec;
+    const branded = spec.brand !== undefined && inner.rt.kind === "string"
+      ? t.Brand(spec.brand)
+      : spec.rt.kind === "h3"
+        ? t.H3Index
+        : inner;
+    return t.LowCardinality(t.Nullable(branded));
+  }
+  return t.Nullable(spec);
+}
+
 function logicalToChTypeSpec(logical: OdcsLogicalType | undefined, required: boolean): TypeSpecImpl {
   let base: TypeSpecImpl;
   switch (logical) {
@@ -474,12 +514,7 @@ function logicalToChTypeSpec(logical: OdcsLogicalType | undefined, required: boo
       base = t.String;
       break;
   }
-  const canNull = base.rt.kind !== "array" && base.rt.kind !== "map" && base.rt.kind !== "tuple" && base.rt.kind !== "json";
-  return !required && canNull ? t.Nullable(base) : base;
-}
-
-function isNonNullableComposite(spec: TypeSpecImpl): boolean {
-  return spec.rt.kind === "array" || spec.rt.kind === "map" || spec.rt.kind === "tuple" || spec.rt.kind === "json";
+  return !required ? wrapOptionalSpec(base) : base;
 }
 
 function splitPhysicalName(raw: string, fallbackName: string, defaultDb: string): { readonly database: string; readonly table: string } {
@@ -710,6 +745,8 @@ interface ExportTableNormalized {
     readonly nullable: boolean;
     readonly comment?: string;
     readonly semanticType?: "column" | "measure" | "dimension";
+    readonly h3?: boolean;
+    readonly brand?: string;
   }[];
 }
 
@@ -719,9 +756,30 @@ function normalizeExportInput(input: OdcsExportInput): readonly ExportTableNorma
   }
   if (input === null) fail("E-TYPE", "toOdcs() input cannot be null.");
 
-  // DefinedTable duck-type
+  // DefinedTable duck-type (preserve H3Index / Brand metadata from `.columns` alongside `toTableInfo()`)
   if (typeof (input as { toTableInfo?: unknown }).toTableInfo === "function") {
-    return normalizeExportInput((input as { toTableInfo: () => TableInfo }).toTableInfo());
+    const tables = normalizeExportInput((input as { toTableInfo: () => TableInfo }).toTableInfo());
+    const rawCols = (input as { readonly columns?: unknown }).columns;
+    if (isPlainRecord(rawCols) && tables.length === 1) {
+      const tbl = tables[0]!;
+      return [
+        {
+          ...tbl,
+          columns: tbl.columns.map((col) => {
+            const spec = rawCols[col.name] as TypeSpecImpl | undefined;
+            if (!spec || typeof spec !== "object" || !("rt" in spec)) return col;
+            const isH3 = spec.rt.kind === "h3";
+            const brand = !isH3 ? (spec.brand ?? spec.rt.brand) : undefined;
+            return {
+              ...col,
+              ...(isH3 ? { h3: true } : {}),
+              ...(brand !== undefined ? { brand } : {}),
+            };
+          }),
+        },
+      ];
+    }
+    return tables;
   }
   // SemanticModel duck-type
   if (typeof (input as { describe?: unknown }).describe === "function") {
@@ -745,11 +803,16 @@ function normalizeExportInput(input: OdcsExportInput): readonly ExportTableNorma
       }
       const impl = rawSpec as unknown as TypeSpecImpl;
       const typeText = typeof impl.text === "string" ? impl.text : impl.rt.text;
+      const dtype = parseDtype(typeText);
+      const isH3 = impl.rt.kind === "h3";
+      const brand = !isH3 ? (impl.brand ?? impl.rt.brand) : undefined;
       return {
         name,
         typeText,
-        dtype: parseDtype(typeText),
-        nullable: impl.rt.nullable,
+        dtype,
+        nullable: impl.rt.nullable || isNullableDtype(dtype, typeText),
+        ...(isH3 ? { h3: true } : {}),
+        ...(brand !== undefined ? { brand } : {}),
       };
     });
     const pk = Array.isArray(rec["primaryKey"]) ? (rec["primaryKey"] as string[]) : [];
@@ -784,18 +847,39 @@ function normalizeExportInput(input: OdcsExportInput): readonly ExportTableNorma
       : undefined;
     const measureNames = new Set((roles?.measures ?? []).map(([name]) => name));
     const dimNames = new Set((roles?.dimensions ?? []).map(([name]) => name));
+    const idSchemeByCol = new Map<string, string>();
+    for (const entry of roles?.identifiers ?? []) {
+      const [cName, spec] = entry;
+      if (spec && typeof spec === "object" && "scheme" in spec && typeof spec.scheme === "string") {
+        idSchemeByCol.set(cName, spec.scheme);
+      }
+    }
+
+    const unwrapBaseKind = (dtype: ChDtype): ChDtype => {
+      let cur = dtype;
+      while (cur.kind === "lowCardinality" || cur.kind === "nullable" || cur.kind === "simpleAggregateFunction") {
+        cur = cur.inner;
+      }
+      return cur;
+    };
 
     const cols = rawCols.map((c) => {
       if (typeof c === "string") {
         const meta = metaByName.get(c);
         const typeText = typeof meta?.["typeText"] === "string" ? meta["typeText"] : "String";
-        const nullable = meta?.["nullable"] === true || typeText.startsWith("Nullable(");
         const dtype = (meta?.["dtype"] as ChDtype | undefined) ?? parseDtype(typeText);
+        const nullable = meta?.["nullable"] === true || isNullableDtype(dtype, typeText);
+        const scheme = idSchemeByCol.get(c);
+        const base = unwrapBaseKind(dtype);
+        const isH3 = scheme === "h3" && base.kind === "int" && base.bits === 64 && !base.signed;
+        const brand = !isH3 && scheme && base.kind === "string" ? scheme : undefined;
         return {
           name: c,
           typeText,
           dtype,
           nullable,
+          ...(isH3 ? { h3: true } : {}),
+          ...(brand !== undefined ? { brand } : {}),
           ...(typeof meta?.["comment"] === "string" ? { comment: meta["comment"] } : {}),
           semanticType: measureNames.has(c)
             ? ("measure" as const)
@@ -806,12 +890,19 @@ function normalizeExportInput(input: OdcsExportInput): readonly ExportTableNorma
       }
       const ci = c as ColumnInfo;
       const typeText = ci.typeText;
-      const nullable = typeText.startsWith("Nullable(");
+      const dtype = parseDtype(typeText);
+      const nullable = isNullableDtype(dtype, typeText);
+      const scheme = idSchemeByCol.get(ci.name);
+      const base = unwrapBaseKind(dtype);
+      const isH3 = scheme === "h3" && base.kind === "int" && base.bits === 64 && !base.signed;
+      const brand = !isH3 && scheme && base.kind === "string" ? scheme : undefined;
       return {
         name: ci.name,
         typeText,
-        dtype: parseDtype(typeText),
+        dtype,
         nullable,
+        ...(isH3 ? { h3: true } : {}),
+        ...(brand !== undefined ? { brand } : {}),
         ...(ci.comment !== undefined ? { comment: ci.comment } : {}),
         semanticType: measureNames.has(ci.name)
           ? ("measure" as const)
@@ -851,30 +942,52 @@ export function toOdcs(input: OdcsExportInput, options: ToOdcsOptions = {}): Odc
   const tables = normalizeExportInput(input);
   if (tables.length === 0) fail("E-TYPE", "toOdcs() requires at least one table.");
 
-  const checksByCol = new Map<string, OdcsQualityRule[]>();
-  const tableChecks: OdcsQualityRule[] = [];
+  const tableColSets = tables.map((tbl) => new Set(tbl.columns.map((c) => c.name)));
+  const checksByTableCol = tables.map(() => new Map<string, OdcsQualityRule[]>());
+  const tableChecksByIdx = tables.map(() => [] as OdcsQualityRule[]);
+
   for (const chk of options.checks ?? []) {
     validateCheck(chk, "toOdcs().options.checks");
     const rule = checkToOdcsQualityRule(chk);
-    if ((chk.kind === "nullRate" || chk.kind === "range" || chk.kind === "regex" || chk.kind === "quantileTDigest" || chk.kind === "welchTTest" || chk.kind === "mannWhitneyUTest") && chk.column) {
-      const list = checksByCol.get(chk.column) ?? [];
+    const singleCol =
+      (chk.kind === "nullRate" || chk.kind === "range" || chk.kind === "regex" || chk.kind === "quantileTDigest" || chk.kind === "welchTTest" || chk.kind === "mannWhitneyUTest") && chk.column
+        ? chk.column
+        : chk.kind === "unique" && chk.column && !chk.columns
+          ? chk.column
+          : undefined;
+    const reqCols = singleCol ? [singleCol] : chk.kind === "unique" && chk.columns ? chk.columns : [];
+    const rawTable = (chk as unknown as { readonly table?: unknown }).table;
+    const explicitTable = typeof rawTable === "string" ? rawTable : undefined;
+    let targetIdx = 0;
+    if (explicitTable !== undefined) {
+      const found = tables.findIndex((t) => t.table === explicitTable || `${t.database}.${t.table}` === explicitTable);
+      if (found < 0) fail("E-NAME", `toOdcs() check references unknown table ${JSON.stringify(explicitTable)}.`);
+      targetIdx = found;
+    } else if (reqCols.length > 0) {
+      const found = tableColSets.findIndex((set) => reqCols.every((c) => set.has(c)));
+      if (found >= 0) targetIdx = found;
+    }
+
+    if (singleCol && tableColSets[targetIdx]!.has(singleCol)) {
+      const byCol = checksByTableCol[targetIdx]!;
+      const list = byCol.get(singleCol) ?? [];
       list.push(rule);
-      checksByCol.set(chk.column, list);
-    } else if (chk.kind === "unique" && chk.column && !chk.columns) {
-      const list = checksByCol.get(chk.column) ?? [];
-      list.push(rule);
-      checksByCol.set(chk.column, list);
+      byCol.set(singleCol, list);
     } else {
-      tableChecks.push(rule);
+      tableChecksByIdx[targetIdx]!.push(rule);
     }
   }
 
   const schema: OdcsSchemaObject[] = tables.map((tbl, idx) => {
     const pkIndex = new Map(tbl.primaryKey.map((col, i) => [col, i + 1]));
+    const byCol = checksByTableCol[idx]!;
     const properties: OdcsSchemaProperty[] = tbl.columns.map((col) => {
       const pkPos = pkIndex.get(col.name);
       const enumLabels = extractEnumLabels(col.typeText);
-      const colQuality = idx === 0 ? checksByCol.get(col.name) : undefined;
+      const colQuality = byCol.get(col.name);
+      const propCustom: OdcsCustomProperty[] = [];
+      if (col.h3) propCustom.push(F({ property: "chdf.h3", value: true, vendor: "chdf" }));
+      else if (col.brand !== undefined) propCustom.push(F({ property: "chdf.brand", value: col.brand, vendor: "chdf" }));
       return F({
         name: col.name,
         logicalType: chTypeToLogical(col.typeText, col.dtype),
@@ -885,6 +998,7 @@ export function toOdcs(input: OdcsExportInput, options: ToOdcsOptions = {}): Odc
         ...(col.semanticType !== undefined ? { semanticType: col.semanticType } : {}),
         ...(enumLabels ? { enum: enumLabels } : {}),
         ...(colQuality && colQuality.length > 0 ? { quality: F(colQuality) } : {}),
+        ...(propCustom.length > 0 ? { customProperties: F(propCustom) } : {}),
       });
     });
 
@@ -898,7 +1012,7 @@ export function toOdcs(input: OdcsExportInput, options: ToOdcsOptions = {}): Odc
     if (tbl.samplingKey) customProps.push(F({ property: "clickhouse.samplingKey", value: tbl.samplingKey, vendor: "chdf" }));
     if (tbl.roles && Object.keys(tbl.roles).length > 0) customProps.push(F({ property: "chdf.roles", value: tbl.roles, vendor: "chdf" }));
 
-    const objQuality = idx === 0 && tableChecks.length > 0 ? tableChecks : undefined;
+    const objQuality = tableChecksByIdx[idx]!.length > 0 ? tableChecksByIdx[idx]! : undefined;
     return F({
       name: tbl.table,
       physicalName: `${tbl.database}.${tbl.table}`,
@@ -1007,7 +1121,9 @@ export function fromOdcs(doc: unknown, options: FromOdcsOptions = {}): OdcsImpor
       fail("E-TYPE", `${objLabel}.properties must be a non-empty array.`);
     }
 
-    const columnsRec: Record<string, TypeSpec<ValidType, boolean>> = {};
+    const columnsRec: Record<string, TypeSpec<ValidType, boolean>> = Object.create(null) as Record<string, TypeSpec<ValidType, boolean>>;
+    const propCustomByCol: Record<string, readonly OdcsCustomProperty[]> = Object.create(null) as Record<string, readonly OdcsCustomProperty[]>;
+    let hasPropCustom = false;
     const colInfos: ColumnInfo[] = [];
     const seenCols = new Set<string>();
     const pkWithPos: { readonly name: string; readonly pos: number }[] = [];
@@ -1030,11 +1146,15 @@ export function fromOdcs(doc: unknown, options: FromOdcsOptions = {}): OdcsImpor
       const pLabel = `${objLabel}.properties[${j}]`;
       if (!isPlainRecord(prop)) fail("E-TYPE", `${pLabel} must be an object.`);
       const colName = userName(prop["name"], pLabel);
+      if (FORBIDDEN_KEYS.has(colName)) {
+        fail("E-NAME", `Forbidden column name ${JSON.stringify(colName)} in ODCS table ${JSON.stringify(tableKey)}.`);
+      }
       if (seenCols.has(colName)) {
         fail("E-DUPCOL", `Duplicate column ${JSON.stringify(colName)} in ODCS table ${JSON.stringify(tableKey)}.`);
       }
       seenCols.add(colName);
-      const required = prop["required"] !== false;
+      // ODCS v3 spec: omitted `required` defaults to `false`.
+      const required = prop["required"] === true;
       const logicalRaw = typeof prop["logicalType"] === "string" ? prop["logicalType"] : undefined;
       if (logicalRaw !== undefined && !LOGICAL_TYPES.has(logicalRaw)) {
         if (strict) fail("E-CAPABILITY", `${pLabel}.logicalType ${JSON.stringify(logicalRaw)} is not supported.`);
@@ -1042,6 +1162,15 @@ export function fromOdcs(doc: unknown, options: FromOdcsOptions = {}): OdcsImpor
       }
       const logical = logicalRaw && LOGICAL_TYPES.has(logicalRaw) ? (logicalRaw as OdcsLogicalType) : undefined;
       const physTypeRaw = typeof prop["physicalType"] === "string" ? prop["physicalType"].trim() : undefined;
+      const propCustom = readCustomProps(prop["customProperties"], pLabel);
+      if (propCustom.length > 0) {
+        propCustomByCol[colName] = propCustom;
+        hasPropCustom = true;
+      }
+
+      const isH3Prop = findCustomProp(propCustom, "chdf.h3") === true;
+      const chdfBrandRaw = findCustomProp(propCustom, "chdf.brand");
+      const chdfBrand = typeof chdfBrandRaw === "string" && chdfBrandRaw.trim().length > 0 ? chdfBrandRaw : undefined;
 
       let spec: TypeSpecImpl | undefined;
       if (physTypeRaw) {
@@ -1053,10 +1182,44 @@ export function fromOdcs(doc: unknown, options: FromOdcsOptions = {}): OdcsImpor
           warnings.push(`${pLabel}: physicalType ${JSON.stringify(physTypeRaw)} mapped via logicalType fallback.`);
         }
       }
+      if (!spec && Array.isArray(prop["enum"]) && prop["enum"].length > 0) {
+        const enumLabels: string[] = [];
+        let allStrings = true;
+        for (const entry of prop["enum"]) {
+          if (typeof entry === "string") {
+            enumLabels.push(entry);
+          } else if (isPlainRecord(entry) && typeof entry["value"] === "string") {
+            enumLabels.push(entry["value"]);
+          } else {
+            allStrings = false;
+            break;
+          }
+        }
+        if (allStrings && enumLabels.length > 0) {
+          const uniqueLabels = [...new Set(enumLabels)];
+          const bits: 8 | 16 = uniqueLabels.length <= 127 ? 8 : 16;
+          spec = enumOf(uniqueLabels.map((l, idx) => [l, idx + 1] as const), bits);
+        }
+      }
       if (!spec) {
         spec = logicalToChTypeSpec(logical, required);
-      } else if (!required && !spec.rt.nullable && !isNonNullableComposite(spec) && !physTypeRaw?.startsWith("Nullable(")) {
-        spec = t.Nullable(spec);
+      } else if (!required && !spec.rt.nullable) {
+        spec = wrapOptionalSpec(spec);
+      }
+
+      // Restore nominal H3Index / Brand metadata when tagged via customProperties.
+      if (isH3Prop && spec.rt.kind === "int" && spec.rt.bits === 64 && !spec.rt.signed) {
+        const lcWrap = /^LowCardinality\(/.test(spec.text);
+        let h3Spec: TypeSpecImpl = t.H3Index;
+        if (spec.rt.nullable) h3Spec = t.Nullable(h3Spec);
+        if (lcWrap) h3Spec = t.LowCardinality(h3Spec);
+        spec = h3Spec;
+      } else if (chdfBrand !== undefined && spec.rt.kind === "string") {
+        const lcWrap = /^LowCardinality\(/.test(spec.text);
+        let bSpec: TypeSpecImpl = t.Brand(chdfBrand);
+        if (spec.rt.nullable) bSpec = t.Nullable(bSpec);
+        if (lcWrap) bSpec = t.LowCardinality(bSpec);
+        spec = bSpec;
       }
 
       columnsRec[colName] = spec as unknown as TypeSpec<ValidType, boolean>;
@@ -1081,10 +1244,17 @@ export function fromOdcs(doc: unknown, options: FromOdcsOptions = {}): OdcsImpor
       }
 
       const propQuality = readQualityArray(prop["quality"], pLabel);
+      let hasUniqueCheck = false;
       for (let qIdx = 0; qIdx < propQuality.length; qIdx++) {
         tableQuality.push(propQuality[qIdx]!);
         const chk = qualityRuleToCheck(propQuality[qIdx]!, colName, warnings, strict, `${pLabel}.quality[${qIdx}]`);
-        if (chk) tableChecks.push(chk);
+        if (chk) {
+          if (chk.kind === "unique" && chk.column === colName && !chk.columns) hasUniqueCheck = true;
+          tableChecks.push(chk);
+        }
+      }
+      if (prop["unique"] === true && !hasUniqueCheck) {
+        tableChecks.push(F({ kind: "unique" as const, name: `unique:${colName}`, column: colName, maxDuplicates: 0 }));
       }
     }
 
@@ -1139,6 +1309,7 @@ export function fromOdcs(doc: unknown, options: FromOdcsOptions = {}): OdcsImpor
         checks: F(tableChecks),
         quality: F(tableQuality),
         customProperties: objCustom,
+        ...(hasPropCustom ? { propertyCustomProperties: F(propCustomByCol) } : {}),
       }),
     );
   }
@@ -1299,7 +1470,7 @@ function compileWhereExpr(expr: WhereExpr, binder: ParamBinder): string {
     case "endsWith":
       return `coalesce(endsWith(toString(${col}), ${binder.add(clause.value, "String")}), 0)`;
     case "matches":
-      return `coalesce(isNotNull(${col}) AND match(assumeNotNull(toString(${col})), ${binder.add(clause.value, "String")}), 0)`;
+      return `coalesce(isNotNull(${col}) AND match(ifNull(toString(${col}), ''), ${binder.add(clause.value, "String")}), 0)`;
     case "like":
       return `coalesce(like(toString(${col}), ${binder.add(clause.value, "String")}), 0)`;
     case "ilike":
@@ -1389,10 +1560,17 @@ export function compileDataChecks(
 
     if (chk.kind === "unique") {
       const cols = chk.columns && chk.columns.length > 0 ? chk.columns : [chk.column!];
-      const uniqArg = cols.length === 1
-        ? quote(userName(cols[0]!, `checks[${i}].column`))
-        : `tuple(${cols.map((c) => quote(userName(c, `checks[${i}].columns[]`))).join(", ")})`;
-      exprs.push(`toFloat64(uniqExact(${uniqArg})) AS \`${p}_uniq\``);
+      if (cols.length === 1) {
+        const qCol = quote(userName(cols[0]!, `checks[${i}].column`));
+        // Per SQL standard, NULL values are not duplicates: count(col) & uniqExact(col) both skip NULLs.
+        exprs.push(`toFloat64(count(${qCol})) AS \`${p}_nn\``);
+        exprs.push(`toFloat64(uniqExact(${qCol})) AS \`${p}_uniq\``);
+      } else {
+        const qCols = cols.map((c) => quote(userName(c, `checks[${i}].columns[]`)));
+        const allNotNull = qCols.map((q) => `isNotNull(${q})`).join(" AND ");
+        exprs.push(`toFloat64(countIf(${allNotNull})) AS \`${p}_nn\``);
+        exprs.push(`toFloat64(uniqExactIf(tuple(${qCols.join(", ")}), ${allNotNull})) AS \`${p}_uniq\``);
+      }
       continue;
     }
 
@@ -1420,9 +1598,10 @@ export function compileDataChecks(
     if (chk.kind === "regex") {
       const col = quote(userName(chk.column, `checks[${i}].column`));
       const patSlot = binder.add(chk.pattern, "String");
+      const strCol = `ifNull(toString(${col}), '')`;
       const badExpr = chk.allowNulls === false
-        ? `(isNull(${col}) OR NOT match(assumeNotNull(toString(${col})), ${patSlot}))`
-        : `(isNotNull(${col}) AND NOT match(assumeNotNull(toString(${col})), ${patSlot}))`;
+        ? `(isNull(${col}) OR NOT match(${strCol}, ${patSlot}))`
+        : `(isNotNull(${col}) AND NOT match(${strCol}, ${patSlot}))`;
       exprs.push(`toFloat64(countIf(${badExpr})) AS \`${p}_bad\``);
       continue;
     }
@@ -1430,8 +1609,9 @@ export function compileDataChecks(
     if (chk.kind === "quantileTDigest") {
       const col = quote(userName(chk.column, `checks[${i}].column`));
       const qLit = formatQuantileLevel(chk.quantile);
-      const xv = `toFloat64(assumeNotNull(${col}))`;
-      const ok = `(isNotNull(${col}) AND isFinite(${xv}))`;
+      // Avoid assumeNotNull vectorized UB: NULL maps to nan and isFinite(nan) is 0.
+      const xv = `ifNull(toFloat64(${col}), nan)`;
+      const ok = `isFinite(${xv})`;
       exprs.push(`toFloat64(countIf(${ok})) AS \`${p}_n\``);
       exprs.push(
         `if(countIf(${ok}) > 0, toFloat64(quantileTDigestIf(${qLit})(${xv}, ${ok})), CAST(NULL AS Nullable(Float64))) AS \`${p}_q\``,
@@ -1441,8 +1621,9 @@ export function compileDataChecks(
 
     if (chk.kind === "welchTTest" || chk.kind === "mannWhitneyUTest") {
       const col = quote(userName(chk.column, `checks[${i}].column`));
-      const xv = `toFloat64(assumeNotNull(${col}))`;
-      const ok = `(isNotNull(${col}) AND isFinite(${xv}))`;
+      // Avoid assumeNotNull vectorized UB: NULL maps to nan and isFinite(nan) is 0.
+      const xv = `ifNull(toFloat64(${col}), nan)`;
+      const ok = `isFinite(${xv})`;
       const b = `coalesce(${compileWhereExpr(chk.baseline, binder)}, 0)`;
       const c = `coalesce(${compileWhereExpr(chk.current, binder)}, 0)`;
       const n0Expr = `countIf(${ok} AND ${b} AND NOT ${c})`;
@@ -1554,19 +1735,27 @@ async function executeSingleSelect(
     query?(sql: string, format?: string): unknown;
   };
   const finalSql = inlineParams(compiled.sql, compiled.params);
+  const extractRow = async (res: unknown): Promise<Readonly<Record<string, unknown>>> => {
+    let val: unknown = res;
+    if (val !== null && typeof val === "object") {
+      const maybe = val as { json?: unknown; text?: unknown };
+      if (typeof maybe.json === "function") val = await (maybe.json as () => unknown)();
+      else if (typeof maybe.text === "function") val = await (maybe.text as () => unknown)();
+    }
+    const parsed = typeof val === "string"
+      ? (val.trim().length > 0 ? (JSON.parse(val) as { data?: Record<string, unknown>[] }) : {})
+      : (val as { data?: Record<string, unknown>[] });
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.data)) return parsed.data[0] ?? {};
+    if (Array.isArray(val)) return (val[0] as Record<string, unknown>) ?? {};
+    return {};
+  };
   if (typeof obj.queryAsync === "function") {
     const res = await obj.queryAsync(finalSql, signal ? { format: "JSON", signal } : { format: "JSON" });
-    const parsed = typeof res === "string" ? (JSON.parse(res) as { data?: Record<string, unknown>[] }) : (res as { data?: Record<string, unknown>[] });
-    if (parsed && Array.isArray(parsed.data)) return parsed.data[0] ?? {};
-    if (Array.isArray(res)) return (res[0] as Record<string, unknown>) ?? {};
-    return {};
+    return extractRow(res);
   }
   if (typeof obj.query === "function") {
     const res = await obj.query(finalSql, "JSON");
-    const parsed = typeof res === "string" ? (JSON.parse(res) as { data?: Record<string, unknown>[] }) : (res as { data?: Record<string, unknown>[] });
-    if (parsed && Array.isArray(parsed.data)) return parsed.data[0] ?? {};
-    if (Array.isArray(res)) return (res[0] as Record<string, unknown>) ?? {};
-    return {};
+    return extractRow(res);
   }
   return fail("E-CAPABILITY", "runDataChecks() requires a live Connection, LocalConnection, Transport, or queryable session.");
 }
@@ -1691,9 +1880,10 @@ export async function runDataChecks(
     if (chk.kind === "unique") {
       const cols = chk.columns && chk.columns.length > 0 ? chk.columns : [chk.column!];
       const name = chk.name ?? `unique:${cols.join(",")}`;
+      const nonNullCount = row[`${p}_nn`] !== undefined ? numOrZero(row[`${p}_nn`]) : totalCount;
       const distinctCount = numOrZero(row[`${p}_uniq`]);
-      const duplicateCount = Math.max(0, totalCount - distinctCount);
-      const duplicateRate = totalCount === 0 ? 0 : duplicateCount / totalCount;
+      const duplicateCount = Math.max(0, nonNullCount - distinctCount);
+      const duplicateRate = nonNullCount === 0 ? 0 : duplicateCount / nonNullCount;
       const passed = chk.maxDuplicateRate !== undefined
         ? duplicateRate <= chk.maxDuplicateRate
         : duplicateCount <= (chk.maxDuplicates ?? 0);
@@ -1708,7 +1898,7 @@ export async function runDataChecks(
           message: passed
             ? `${cols.join(", ")} has ${duplicateCount} duplicate row(s).`
             : `${cols.join(", ")} has ${duplicateCount} duplicate row(s) (${(duplicateRate * 100).toFixed(2)}%).`,
-          details: F({ totalCount, distinctCount, duplicateCount, duplicateRate }),
+          details: F({ totalCount, nonNullCount, distinctCount, duplicateCount, duplicateRate }),
         }),
       );
       continue;

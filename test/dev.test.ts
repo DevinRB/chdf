@@ -152,21 +152,27 @@ test("L8, L10 [fixture]: planMvVde emits deterministic mv_<name>__<hash8> DDL, p
   assert.equal(vde.hash8, vde.hash.slice(0, 8));
   assert.equal(vde.versionedView, `mv_regional_sales__${vde.hash8}`);
   assert.equal(vde.versionedTable, `mv_regional_sales__${vde.hash8}_target`);
+  assert.equal(vde.versionedReadView, `mv_regional_sales__${vde.hash8}_read`);
   assert.match(vde.tableDdl, new RegExp(`\`mv_regional_sales__${vde.hash8}_target\``));
   assert.match(vde.viewDdl, new RegExp(`\`mv_regional_sales__${vde.hash8}\``));
-  assert.match(vde.promoteSql, /^CREATE OR REPLACE VIEW `shop`\.`sales_live` AS\n/);
-  assert.ok(vde.promoteSql.includes(vde.fqVersionedTable));
+  assert.match(vde.readViewDdl, new RegExp(`^CREATE OR REPLACE VIEW \`shop\`\\.\`mv_regional_sales__${vde.hash8}_read\` AS\\n`));
+  assert.ok(vde.readViewDdl.includes(vde.fqVersionedTable));
+  assert.equal(vde.promoteSql, `CREATE OR REPLACE VIEW \`shop\`.\`sales_live\` AS\nSELECT * FROM ${vde.fqVersionedReadView}`);
   assert.ok(vde.rollbackSql);
-  assert.match(vde.rollbackSql, /^CREATE OR REPLACE VIEW `shop`\.`sales_live` AS\n/);
-  assert.ok(vde.rollbackSql.includes("`shop`.`mv_regional_sales__deadbeef_target`"));
-  assert.equal(vde.cleanupSql.length, 2);
-  assert.equal(vde.cleanupSql[0], "DROP VIEW IF EXISTS `shop`.`mv_regional_sales__cafebabe`");
-  assert.equal(vde.cleanupSql[1], "DROP TABLE IF EXISTS `shop`.`mv_regional_sales__cafebabe_target`");
-  assert.equal(vde.statements.length, 3);
+  assert.equal(vde.rollbackSql, "CREATE OR REPLACE VIEW `shop`.`sales_live` AS\nSELECT * FROM `shop`.`mv_regional_sales__deadbeef_read`");
+  assert.equal(vde.cleanupSql.length, 3);
+  assert.equal(vde.cleanupSql[0], "DROP VIEW IF EXISTS `shop`.`mv_regional_sales__cafebabe_read`");
+  assert.equal(vde.cleanupSql[1], "DROP VIEW IF EXISTS `shop`.`mv_regional_sales__cafebabe`");
+  assert.equal(vde.cleanupSql[2], "DROP TABLE IF EXISTS `shop`.`mv_regional_sales__cafebabe_target`");
+  assert.equal(vde.statements.length, 4);
 
-  // Refuses retiring the active hash and invalid hash strings (L8).
+  // Refuses retiring the active hash, setting previousHash === active hash, and invalid hash strings (L8).
   assert.throws(
     () => planMvVde(agg, { name: "regional_sales", retireHashes: [vde.hash8] }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-IR",
+  );
+  assert.throws(
+    () => planMvVde(agg, { name: "regional_sales", previousHash: vde.hash }),
     (err: unknown) => err instanceof ChdfError && err.code === "E-IR",
   );
   assert.throws(
@@ -568,7 +574,7 @@ test(
         database: db,
         previousHash: vde1.hash,
       });
-      await executeDdlStatements(conn, [vde2.tableDdl, vde2.viewDdl, vde2.mv.backfillSql, vde2.promoteSql]);
+      await executeDdlStatements(conn, [vde2.tableDdl, vde2.viewDdl, vde2.readViewDdl, vde2.mv.backfillSql, vde2.promoteSql]);
       assert.deepEqual(await readView(), { AAPL: 100, MSFT: 50 });
 
       // Atomic rollback to V1!
@@ -588,7 +594,7 @@ test(
 
       const guardProbe = await checkMvLatencyGuard(conn, mvSpec, `SELECT sym, amount FROM \`${db}\`.events`, { maxRows: 10, maxElapsedMs: 5000, maxThreads: 1 });
       assert.equal(guardProbe.ok, true);
-      assert.equal(guardProbe.rowsEvaluated, 3);
+      assert.equal(guardProbe.rowsEvaluated, 2);
 
       // --- 3. Structured log_comment + live system.query_log + sealedQueryStats() + chdf top --sealed ---
       const uniqueAlias = `f6_sealed_${Date.now()}`;

@@ -17,6 +17,7 @@ import type {
 } from "../spec/contracts.ts";
 import { ident, illFormed, userName } from "./classify.ts";
 import { fail } from "./errors.ts";
+import { loadExpr, readRoles } from "./load.ts";
 import { isPlainObject } from "./takes.ts";
 
 // ---- Public Types ------------------------------------------------------------------------------
@@ -312,6 +313,7 @@ function chTypeToOssieDatatype(typeText: string | undefined, dtype?: ChDtype): s
     switch (dtype.kind) {
       case "nullable":
       case "lowCardinality":
+      case "simpleAggregateFunction":
         return chTypeToOssieDatatype(undefined, dtype.inner);
       case "bool":
         return "BOOL";
@@ -336,6 +338,8 @@ function chTypeToOssieDatatype(typeText: string | undefined, dtype?: ChDtype): s
         return "ARRAY";
       case "map":
         return "MAP";
+      case "tuple":
+        return "STRUCT";
       case "json":
         return "JSON";
       case "geo":
@@ -350,6 +354,7 @@ function chTypeToOssieDatatype(typeText: string | undefined, dtype?: ChDtype): s
     inner = inner.replace(/^(?:Nullable|LowCardinality)\((.+)\)$/s, "$1").trim();
   }
   if (/^Bool$/i.test(inner)) return "BOOL";
+  if (/^H3Index$/i.test(inner)) return "UINT64";
   if (/^U?Int(?:8|16|32|64|128|256)$/i.test(inner)) return inner.toUpperCase();
   if (/^Float32$/i.test(inner)) return "FLOAT32";
   if (/^Float64$/i.test(inner)) return "FLOAT64";
@@ -358,18 +363,289 @@ function chTypeToOssieDatatype(typeText: string | undefined, dtype?: ChDtype): s
   if (/^DateTime/i.test(inner)) return "TIMESTAMP";
   if (/^Array\(/i.test(inner)) return "ARRAY";
   if (/^Map\(/i.test(inner)) return "MAP";
+  if (/^Tuple\(/i.test(inner)) return "STRUCT";
   if (/^JSON/i.test(inner)) return "JSON";
+  if (/^(?:Point|Ring|LineString|MultiPoint|MultiLineString|Polygon|MultiPolygon|Geometry)$/i.test(inner)) {
+    return inner.toUpperCase();
+  }
   if (/^(?:String|FixedString|UUID|IPv4|IPv6|Enum)/i.test(inner)) return "STRING";
   return undefined;
 }
 
 function isTemporalType(typeText: string | undefined, dtype?: ChDtype): boolean {
   if (dtype) {
-    if (dtype.kind === "nullable" || dtype.kind === "lowCardinality") return isTemporalType(undefined, dtype.inner);
+    if (dtype.kind === "nullable" || dtype.kind === "lowCardinality" || dtype.kind === "simpleAggregateFunction") {
+      return isTemporalType(undefined, dtype.inner);
+    }
     return dtype.kind === "date" || dtype.kind === "datetime" || dtype.kind === "datetime64";
   }
   if (!typeText) return false;
   return /(?:^|\()(?:Date|Date32|DateTime|DateTime64)\b/.test(typeText);
+}
+
+const FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+const MEASURE_SHARED_KEYS = /* @__PURE__ */ new Set(["currencyColumn", "unitColumn", "qualifiedBy", "unitMultiplier"]);
+const MEASURE_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  additive: new Set(["kind", "unit", "currency", ...MEASURE_SHARED_KEYS]),
+  snapshot: new Set(["kind", "entityKey", "unit", "currency", ...MEASURE_SHARED_KEYS]),
+  ratio: new Set(["kind", "numerator", "denominator", "scale", ...MEASURE_SHARED_KEYS]),
+  nonAdditive: new Set(["kind", "reason", "unit", "currency", ...MEASURE_SHARED_KEYS]),
+  none: new Set(["kind"]),
+};
+
+function checkClosedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const k of Object.keys(obj)) {
+    if (FORBIDDEN_KEYS.has(k) || !allowed.has(k)) {
+      fail("E-IR", `${label} contains unexpected property ${JSON.stringify(k)}.`);
+    }
+  }
+}
+
+/** Strictly validate an untrusted `nonportable_extensions.chdf.role` Measure payload (L11). */
+function validateChdfMeasureRole(extRole: Record<string, unknown>, label: string): Measure {
+  const kind = extRole["kind"];
+  if (typeof kind !== "string" || !Object.hasOwn(MEASURE_ALLOWED_KEYS, kind)) {
+    fail("E-IR", `${label} chdf.role.kind must be additive, ratio, snapshot, nonAdditive, or none.`);
+  }
+  checkClosedKeys(extRole, MEASURE_ALLOWED_KEYS[kind]!, `${label} chdf.role`);
+  if (kind === "none") return F({ kind: "none" });
+  const currencyColumn = readOptionalText(extRole, "currencyColumn", `${label} chdf.role`);
+  if (currencyColumn !== undefined) ident(currencyColumn);
+  const unitColumn = readOptionalText(extRole, "unitColumn", `${label} chdf.role`);
+  if (unitColumn !== undefined) ident(unitColumn);
+  const qualifiedBy = readOptionalStringList(extRole, "qualifiedBy", `${label} chdf.role`);
+  if (qualifiedBy !== undefined) for (const q of qualifiedBy) ident(q);
+  const unitMultiplierRaw = extRole["unitMultiplier"];
+  if (unitMultiplierRaw !== undefined && (typeof unitMultiplierRaw !== "number" || !Number.isFinite(unitMultiplierRaw) || unitMultiplierRaw <= 0)) {
+    fail("E-IR", `${label} chdf.role.unitMultiplier must be a positive finite number.`);
+  }
+  const shared = {
+    ...(currencyColumn !== undefined ? { currencyColumn } : {}),
+    ...(unitColumn !== undefined ? { unitColumn } : {}),
+    ...(qualifiedBy !== undefined ? { qualifiedBy } : {}),
+    ...(unitMultiplierRaw !== undefined ? { unitMultiplier: unitMultiplierRaw } : {}),
+  };
+  if (kind === "ratio") {
+    const numerator = ident(assertText(extRole["numerator"], `${label} chdf.role.numerator`));
+    const denominator = ident(assertText(extRole["denominator"], `${label} chdf.role.denominator`));
+    const scaleRaw = extRole["scale"];
+    if (scaleRaw !== undefined && (typeof scaleRaw !== "number" || !Number.isFinite(scaleRaw))) {
+      fail("E-IR", `${label} chdf.role.scale must be a finite number.`);
+    }
+    return F({
+      kind: "ratio",
+      numerator,
+      denominator,
+      ...(scaleRaw !== undefined ? { scale: scaleRaw } : {}),
+      ...shared,
+    });
+  }
+  const unit = readOptionalText(extRole, "unit", `${label} chdf.role`);
+  const currency = readOptionalText(extRole, "currency", `${label} chdf.role`);
+  if (kind === "additive") {
+    return F({
+      kind: "additive",
+      ...(unit !== undefined ? { unit } : {}),
+      ...(currency !== undefined ? { currency } : {}),
+      ...shared,
+    });
+  }
+  if (kind === "snapshot") {
+    const entityKey = readOptionalStringList(extRole, "entityKey", `${label} chdf.role`);
+    if (!entityKey || entityKey.length === 0) {
+      fail("E-IR", `${label} chdf.role snapshot requires a non-empty entityKey array.`);
+    }
+    for (const k of entityKey) ident(k);
+    return F({
+      kind: "snapshot",
+      entityKey,
+      ...(unit !== undefined ? { unit } : {}),
+      ...(currency !== undefined ? { currency } : {}),
+      ...shared,
+    });
+  }
+  const reason = readOptionalText(extRole, "reason", `${label} chdf.role`);
+  return F({
+    kind: "nonAdditive",
+    ...(reason !== undefined ? { reason } : {}),
+    ...(unit !== undefined ? { unit } : {}),
+    ...(currency !== undefined ? { currency } : {}),
+    ...shared,
+  });
+}
+
+const EQUI_REL_KEYS = /* @__PURE__ */ new Set(["kind", "name", "to", "on", "expect", "cardinality", "how"]);
+const ASOF_REL_KEYS = /* @__PURE__ */ new Set(["kind", "name", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak", "recordedAt"]);
+const REL_TO_KEYS = /* @__PURE__ */ new Set(["database", "table"]);
+const FIXED_DUR_KEYS = /* @__PURE__ */ new Set(["kind", "ns"]);
+const RECORDED_AT_KEYS = /* @__PURE__ */ new Set(["left", "right", "cutoff", "allowExact"]);
+
+/** Strictly validate an untrusted `nonportable_extensions.chdf.relation` payload (L11). */
+function validateChdfRelation(rawRel: unknown, label: string): TableRelation {
+  if (!isPlainObject(rawRel)) fail("E-IR", `${label} chdf.relation must be a plain object.`);
+  const kind = rawRel["kind"];
+  if (kind !== undefined && kind !== "equi" && kind !== "asof") {
+    fail("E-IR", `${label} chdf.relation.kind must be "equi" or "asof".`);
+  }
+  const isAsof = kind === "asof";
+  checkClosedKeys(rawRel, isAsof ? ASOF_REL_KEYS : EQUI_REL_KEYS, `${label} chdf.relation`);
+  const relName = userName(rawRel["name"], `${label} chdf.relation.name`);
+  const rawTo = rawRel["to"];
+  if (!isPlainObject(rawTo)) fail("E-IR", `${label} chdf.relation.to must be a plain object.`);
+  checkClosedKeys(rawTo, REL_TO_KEYS, `${label} chdf.relation.to`);
+  const toTable = ident(assertText(rawTo["table"], `${label} chdf.relation.to.table`));
+  const toDatabase = rawTo["database"] !== undefined ? ident(assertText(rawTo["database"], `${label} chdf.relation.to.database`)) : undefined;
+  const to = F({ ...(toDatabase !== undefined ? { database: toDatabase } : {}), table: toTable });
+
+  const howRaw = rawRel["how"];
+  if (howRaw !== undefined && howRaw !== "left" && howRaw !== "inner") {
+    fail("E-IR", `${label} chdf.relation.how must be "left" or "inner".`);
+  }
+  const how = howRaw as "left" | "inner" | undefined;
+
+  const parseOnPairs = (rawOn: unknown, required: boolean): readonly (readonly [string, string])[] | undefined => {
+    if (rawOn === undefined) {
+      if (required) fail("E-IR", `${label} chdf.relation.on is required.`);
+      return undefined;
+    }
+    if (!Array.isArray(rawOn) || (required && rawOn.length === 0)) {
+      fail("E-IR", `${label} chdf.relation.on must be a${required ? " non-empty" : ""} array of [left, right] pairs.`);
+    }
+    return F(
+      rawOn.map((pair, idx) => {
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          fail("E-IR", `${label} chdf.relation.on[${idx}] must be a [left, right] string pair.`);
+        }
+        return F([
+          ident(assertText(pair[0], `${label} chdf.relation.on[${idx}][0]`)),
+          ident(assertText(pair[1], `${label} chdf.relation.on[${idx}][1]`)),
+        ] as const);
+      }),
+    );
+  };
+
+  if (isAsof) {
+    const rawTime = rawRel["time"];
+    if (!Array.isArray(rawTime) || rawTime.length !== 2) {
+      fail("E-IR", `${label} chdf.relation.time must be a [left, right] string pair.`);
+    }
+    const time = F([
+      ident(assertText(rawTime[0], `${label} chdf.relation.time[0]`)),
+      ident(assertText(rawTime[1], `${label} chdf.relation.time[1]`)),
+    ] as const);
+    const on = parseOnPairs(rawRel["on"], false);
+    const direction = rawRel["direction"];
+    if (direction !== undefined && direction !== "backward" && direction !== "forward") {
+      fail("E-IR", `${label} chdf.relation.direction must be "backward" or "forward".`);
+    }
+    const allowExact = rawRel["allowExact"];
+    if (allowExact !== undefined && typeof allowExact !== "boolean") {
+      fail("E-IR", `${label} chdf.relation.allowExact must be a boolean.`);
+    }
+    let tolerance: { readonly kind: "fixed"; readonly ns: string } | undefined;
+    if (rawRel["tolerance"] !== undefined) {
+      const tol = rawRel["tolerance"];
+      if (!isPlainObject(tol)) fail("E-IR", `${label} chdf.relation.tolerance must be a canonical FixedDuration object.`);
+      checkClosedKeys(tol, FIXED_DUR_KEYS, `${label} chdf.relation.tolerance`);
+      if (tol["kind"] !== "fixed" || typeof tol["ns"] !== "string" || !/^[1-9]\d*$/.test(tol["ns"])) {
+        fail("E-IR", `${label} chdf.relation.tolerance must be { kind: "fixed", ns: "<positive digits>" }.`);
+      }
+      tolerance = F({ kind: "fixed" as const, ns: tol["ns"] });
+    }
+    let tieBreak: "unique" | readonly string[] | undefined;
+    if (rawRel["tieBreak"] !== undefined) {
+      const tb = rawRel["tieBreak"];
+      if (tb === "unique") {
+        tieBreak = "unique";
+      } else if (Array.isArray(tb) && tb.length > 0 && tb.every((s) => typeof s === "string")) {
+        tieBreak = F(tb.map((s) => ident(s)));
+      } else {
+        fail("E-IR", `${label} chdf.relation.tieBreak must be "unique" or a non-empty array of column names.`);
+      }
+    }
+    let recordedAt: Extract<TableRelation, { readonly kind: "asof" }>["recordedAt"] | undefined;
+    if (rawRel["recordedAt"] !== undefined) {
+      const ra = rawRel["recordedAt"];
+      if (!isPlainObject(ra)) fail("E-IR", `${label} chdf.relation.recordedAt must be a plain object.`);
+      checkClosedKeys(ra, RECORDED_AT_KEYS, `${label} chdf.relation.recordedAt`);
+      const rightCol = ident(assertText(ra["right"], `${label} chdf.relation.recordedAt.right`));
+      if (ra["allowExact"] !== undefined && typeof ra["allowExact"] !== "boolean") {
+        fail("E-IR", `${label} chdf.relation.recordedAt.allowExact must be a boolean.`);
+      }
+      const raAllowExact = ra["allowExact"] as boolean | undefined;
+      if (ra["left"] !== undefined && ra["cutoff"] !== undefined) {
+        fail("E-IR", `${label} chdf.relation.recordedAt cannot specify both left and cutoff.`);
+      }
+      if (ra["left"] !== undefined) {
+        const leftCol = ident(assertText(ra["left"], `${label} chdf.relation.recordedAt.left`));
+        recordedAt = F({ left: leftCol, right: rightCol, ...(raAllowExact !== undefined ? { allowExact: raAllowExact } : {}) });
+      } else {
+        const cutoff = readOptionalText(ra, "cutoff", `${label} chdf.relation.recordedAt`);
+        recordedAt = F({ right: rightCol, ...(cutoff !== undefined ? { cutoff } : {}), ...(raAllowExact !== undefined ? { allowExact: raAllowExact } : {}) });
+      }
+    }
+    return F({
+      kind: "asof" as const,
+      name: relName,
+      to,
+      ...(on !== undefined ? { on } : {}),
+      time,
+      ...(direction !== undefined ? { direction } : {}),
+      ...(tolerance !== undefined ? { tolerance } : {}),
+      ...(allowExact !== undefined ? { allowExact } : {}),
+      ...(how !== undefined ? { how } : {}),
+      ...(tieBreak !== undefined ? { tieBreak } : {}),
+      ...(recordedAt !== undefined ? { recordedAt } : {}),
+    });
+  }
+
+  const on = parseOnPairs(rawRel["on"], true)!;
+  const expectRaw = rawRel["expect"];
+  const cardRaw = rawRel["cardinality"];
+  if (expectRaw !== undefined && expectRaw !== "1:1" && expectRaw !== "m:1") {
+    fail("E-IR", `${label} chdf.relation.expect must be "1:1" or "m:1".`);
+  }
+  if (cardRaw !== undefined && cardRaw !== "1:1" && cardRaw !== "m:1" && cardRaw !== "1:m" && cardRaw !== "m:n") {
+    fail("E-IR", `${label} chdf.relation.cardinality must be "1:1", "m:1", "1:m", or "m:n".`);
+  }
+  if (expectRaw !== undefined && cardRaw !== undefined && expectRaw !== cardRaw) {
+    fail("E-IR", `${label} chdf.relation has conflicting expect (${expectRaw}) and cardinality (${cardRaw}).`);
+  }
+  if (expectRaw === undefined && cardRaw === undefined) {
+    fail("E-IR", `${label} chdf.relation requires expect or cardinality.`);
+  }
+  return F({
+    ...(kind !== undefined ? { kind } : {}),
+    name: relName,
+    to,
+    on,
+    ...(expectRaw !== undefined ? { expect: expectRaw } : {}),
+    ...(cardRaw !== undefined ? { cardinality: cardRaw } : {}),
+    ...(how !== undefined ? { how } : {}),
+  });
+}
+
+function chdfCardinalityToOssie(card: "1:1" | "m:1" | "1:m" | "m:n"): OssieRelationship["cardinality"] {
+  switch (card) {
+    case "1:1": return "one_to_one";
+    case "m:1": return "many_to_one";
+    case "1:m": return "one_to_many";
+    case "m:n": return "many_to_many";
+  }
+}
+
+function ossieCardinalityToChdf(card: OssieRelationship["cardinality"] | undefined): {
+  readonly expect?: "1:1" | "m:1";
+  readonly cardinality?: "1:1" | "m:1" | "1:m" | "m:n";
+} {
+  switch (card) {
+    case "one_to_one": return { expect: "1:1" };
+    case "one_to_many": return { cardinality: "1:m" };
+    case "many_to_many": return { cardinality: "m:n" };
+    case "many_to_one":
+    default:
+      return { expect: "m:1" };
+  }
 }
 
 /** Serialize a chdf Measure role onto portable Ossie metric attributes. */
@@ -426,11 +702,9 @@ function ossieToMeasureRole(
   chdfExt: Record<string, unknown> | undefined,
   label: string,
 ): Measure | undefined {
-  if (chdfExt && isPlainObject(chdfExt["role"])) {
-    const extRole = chdfExt["role"] as Record<string, unknown>;
-    if (extRole["kind"] === "additive" || extRole["kind"] === "ratio" || extRole["kind"] === "snapshot" || extRole["kind"] === "nonAdditive") {
-      return F({ ...extRole }) as unknown as Measure;
-    }
+  if (chdfExt && chdfExt["role"] !== undefined) {
+    if (!isPlainObject(chdfExt["role"])) fail("E-IR", `${label} chdf.role must be a plain object.`);
+    return validateChdfMeasureRole(chdfExt["role"] as Record<string, unknown>, label);
   }
   if (!aggregation || aggregation === "derived") return undefined;
   const unit = readOptionalText(raw, "unit", label);
@@ -500,6 +774,44 @@ function ossieToMeasureRole(
   return undefined;
 }
 
+const NUMERIC_IR_TYPE_RE = /^(?:U?Int(?:8|16|32|64|128|256)|Float(?:32|64)|Decimal(?:\(|32|64|128|256))/;
+const NUMERIC_LIT_STR_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+const KERNEL_TO_SQL: Readonly<Record<string, string>> = {
+  sum: "SUM",
+  mean: "AVG",
+  min: "MIN",
+  max: "MAX",
+  count: "COUNT",
+  nunique: "COUNT_DISTINCT",
+  std: "STDDEV",
+  var: "VARIANCE",
+  first: "FIRST_VALUE",
+  last: "LAST_VALUE",
+  any: "ANY",
+  anyLast: "ANY_LAST",
+  argMax: "ARG_MAX",
+  argMin: "ARG_MIN",
+};
+
+const BIN_OP_TO_SQL: Readonly<Record<string, string>> = {
+  ADD: "+",
+  SUB: "-",
+  MUL: "*",
+  DIV: "/",
+  INT_DIV_OR_NULL: "DIV",
+  MOD_OR_NULL: "%",
+  EQ: "=",
+  EQ_NULL_SAFE: "<=>",
+  NEQ: "!=",
+  LT: "<",
+  LTE: "<=",
+  GT: ">",
+  GTE: ">=",
+  AND: "AND",
+  OR: "OR",
+};
+
 /** Render a chdf IR expression node into portable SQL text when representable. */
 function irExprToSql(node: unknown): string | undefined {
   if (!isPlainObject(node)) return undefined;
@@ -508,22 +820,26 @@ function irExprToSql(node: unknown): string | undefined {
     return node["name"];
   }
   if (kind === "lit") {
-    if (node["value"] === null || node["value"] === undefined) return "NULL";
-    if (typeof node["value"] === "boolean") return node["value"] ? "TRUE" : "FALSE";
-    if (typeof node["value"] === "number" || typeof node["value"] === "bigint") return String(node["value"]);
-    if (typeof node["value"] === "string") return `'${node["value"].replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+    const val = node["value"];
+    if (val === null || val === undefined) return "NULL";
+    if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
+    if (typeof val === "number" || typeof val === "bigint") return String(val);
+    if (typeof val === "string") {
+      const ty = typeof node["type"] === "string" ? node["type"] : "";
+      if (ty === "Bool" && (val === "true" || val === "false")) return val.toUpperCase();
+      if (NUMERIC_IR_TYPE_RE.test(ty) && NUMERIC_LIT_STR_RE.test(val)) return val;
+      return `'${val.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+    }
     return undefined;
   }
-  if (kind === "agg" && typeof node["op"] === "string" && Array.isArray(node["args"])) {
-    const op = node["op"].toUpperCase();
-    const sqlOp =
-      op === "MEAN" ? "AVG"
-        : op === "NUNIQUE" ? "COUNT_DISTINCT"
-          : op === "STD" ? "STDDEV"
-            : op;
+  if (kind === "agg" && typeof node["kernel"] === "string" && Array.isArray(node["args"])) {
+    const kernel = node["kernel"];
+    const sqlOp = KERNEL_TO_SQL[kernel] ?? kernel.toUpperCase();
     const args = node["args"].map(irExprToSql);
     if (args.some((a) => a === undefined)) return undefined;
-    const filterSql = node["where"] !== undefined ? irExprToSql(node["where"]) : undefined;
+    const hasWhere = node["where"] !== null && node["where"] !== undefined;
+    const filterSql = hasWhere ? irExprToSql(node["where"]) : undefined;
+    if (hasWhere && filterSql === undefined) return undefined;
     const distinct = node["distinct"] === true;
     const base =
       sqlOp === "COUNT" && args.length === 0
@@ -534,59 +850,263 @@ function irExprToSql(node: unknown): string | undefined {
     return filterSql ? `${base} FILTER (WHERE ${filterSql})` : base;
   }
   if (kind === "bin" && typeof node["op"] === "string") {
-    const opMap: Readonly<Record<string, string>> = {
-      add: "+",
-      sub: "-",
-      mul: "*",
-      div: "/",
-      eq: "=",
-      ne: "!=",
-      lt: "<",
-      le: "<=",
-      gt: ">",
-      ge: ">=",
-      and: "AND",
-      or: "OR",
-    };
-    const sqlOp = opMap[node["op"]];
-    const left = irExprToSql(node["left"]);
-    const right = irExprToSql(node["right"]);
-    if (!sqlOp || !left || !right) return undefined;
-    return `(${left} ${sqlOp} ${right})`;
+    const op = node["op"];
+    const lhs = irExprToSql(node["lhs"]);
+    const rhs = irExprToSql(node["rhs"]);
+    if (!lhs || !rhs) return undefined;
+    if (op === "POW") return `POW(${lhs}, ${rhs})`;
+    const sqlOp = BIN_OP_TO_SQL[op];
+    if (!sqlOp) return undefined;
+    return `(${lhs} ${sqlOp} ${rhs})`;
   }
-  if (kind === "un" && typeof node["op"] === "string") {
+  if (kind === "decimalDiv") {
+    const num = irExprToSql(node["num"]);
+    const den = irExprToSql(node["den"]);
+    if (!num || !den) return undefined;
+    return `(${num} / ${den})`;
+  }
+  if (kind === "unary" && typeof node["op"] === "string") {
     const arg = irExprToSql(node["arg"]);
     if (!arg) return undefined;
-    if (node["op"] === "neg") return `(-${arg})`;
-    if (node["op"] === "not") return `(NOT ${arg})`;
+    switch (node["op"]) {
+      case "NEG": return `(-${arg})`;
+      case "NOT": return `(NOT ${arg})`;
+      case "IS_NULL": return `(${arg} IS NULL)`;
+      case "ABS": return `ABS(${arg})`;
+      case "IS_NAN": return `isNaN(${arg})`;
+      case "IS_FINITE": return `isFinite(${arg})`;
+      case "IS_INFINITE": return `isInfinite(${arg})`;
+      default: return undefined;
+    }
+  }
+  if (kind === "case" && Array.isArray(node["branches"]) && node["branches"].length > 0) {
+    const clauses: string[] = [];
+    for (const br of node["branches"]) {
+      if (!Array.isArray(br) || br.length !== 2) return undefined;
+      const w = irExprToSql(br[0]);
+      const th = irExprToSql(br[1]);
+      if (!w || !th) return undefined;
+      clauses.push(`WHEN ${w} THEN ${th}`);
+    }
+    const hasElse = node["otherwise"] !== null && node["otherwise"] !== undefined;
+    const elseSql = hasElse ? irExprToSql(node["otherwise"]) : undefined;
+    if (hasElse && elseSql === undefined) return undefined;
+    return `CASE ${clauses.join(" ")}${elseSql !== undefined ? ` ELSE ${elseSql}` : ""} END`;
+  }
+  if (kind === "cast" && typeof node["to"] === "string") {
+    const arg = irExprToSql(node["arg"]);
+    if (!arg) return undefined;
+    return `CAST(${arg} AS ${node["to"]})`;
   }
   return undefined;
 }
 
-/** Parse simple portable SQL expressions into validated chdf IR expression nodes. */
-function parseSimpleSqlToIr(sqlText: string, isMeasure: boolean): unknown | undefined {
+type SqlTok =
+  | { readonly t: "id"; readonly v: string }
+  | { readonly t: "num"; readonly v: string }
+  | { readonly t: "op"; readonly v: string };
+
+function tokenizeSimpleSql(sqlText: string): readonly SqlTok[] | undefined {
+  const toks: SqlTok[] = [];
+  let i = 0;
+  const n = sqlText.length;
+  while (i < n) {
+    const ch = sqlText[i]!;
+    if (/\s/.test(ch)) { i++; continue; }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sqlText[j]!)) j++;
+      toks.push({ t: "id", v: sqlText.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9]/.test(sqlText[j]!)) j++;
+      if (j < n && sqlText[j] === "." && j + 1 < n && /[0-9]/.test(sqlText[j + 1]!)) {
+        j++;
+        while (j < n && /[0-9]/.test(sqlText[j]!)) j++;
+      }
+      toks.push({ t: "num", v: sqlText.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === ",") {
+      toks.push({ t: "op", v: ch });
+      i++;
+      continue;
+    }
+    return undefined;
+  }
+  return toks;
+}
+
+function collectColNames(node: unknown, out: Set<string>): void {
+  if (!isPlainObject(node)) return;
+  if (node["kind"] === "col" && typeof node["name"] === "string") {
+    out.add(node["name"]);
+    return;
+  }
+  for (const v of Object.values(node)) {
+    if (Array.isArray(v)) {
+      for (const el of v) collectColNames(el, out);
+    } else if (isPlainObject(v)) {
+      collectColNames(v, out);
+    }
+  }
+}
+
+/** Parse simple portable SQL expressions into safe-validated chdf IR expression nodes. */
+function parseSimpleSqlToIr(sqlText: string, isMeasure: boolean, isDerived = false): unknown | undefined {
   const s = sqlText.trim();
-  if (!isMeasure) {
-    return SIMPLE_IDENT_RE.test(s) ? F({ kind: "col", name: s }) : undefined;
+  if (!s) return undefined;
+  if (!isMeasure && SIMPLE_IDENT_RE.test(s)) {
+    try {
+      return loadExpr({ kind: "col", name: s }, { mode: "safe" });
+    } catch {
+      return undefined;
+    }
   }
-  if (/^count\(\s*\*\s*\)$/i.test(s)) {
-    return F({ kind: "agg", op: "count", args: F([]) });
+  const toks = tokenizeSimpleSql(s);
+  if (!toks || toks.length === 0) return undefined;
+
+  let pos = 0;
+  let hasAgg = false;
+  let hasCompound = false;
+
+  const peek = (): SqlTok | undefined => toks[pos];
+  const consume = (): SqlTok | undefined => toks[pos++];
+  const matchOp = (v: string): boolean => {
+    const t = peek();
+    if (t && t.t === "op" && t.v === v) { pos++; return true; }
+    return false;
+  };
+
+  const makeAgg = (kernel: string, args: unknown[], options: Record<string, unknown> = {}): unknown => {
+    hasAgg = true;
+    return { kind: "agg", kernel, args, options, where: null, distinct: false };
+  };
+
+  const parsePrimary = (): unknown | undefined => {
+    const tok = peek();
+    if (!tok) return undefined;
+    if (tok.t === "op" && tok.v === "(") {
+      consume();
+      const inner = parseAdd();
+      if (inner === undefined || !matchOp(")")) return undefined;
+      return inner;
+    }
+    if (tok.t === "op" && tok.v === "-") {
+      consume();
+      const arg = parsePrimary();
+      if (arg === undefined) return undefined;
+      hasCompound = true;
+      return { kind: "unary", op: "NEG", arg };
+    }
+    if (tok.t === "num") {
+      consume();
+      const isFloat = tok.v.includes(".");
+      return { kind: "lit", type: isFloat ? "Float64" : "Int64", value: isFloat ? String(Number(tok.v)) : String(BigInt(tok.v)) };
+    }
+    if (tok.t === "id") {
+      consume();
+      const next = peek();
+      if (next && next.t === "op" && next.v === "(") {
+        consume();
+        const fn = tok.v.toUpperCase();
+        if (fn === "ABS") {
+          const arg = parseAdd();
+          if (arg === undefined || !matchOp(")")) return undefined;
+          hasCompound = true;
+          return { kind: "unary", op: "ABS", arg };
+        }
+        if (!isMeasure) return undefined;
+        if (fn === "COUNT") {
+          if (matchOp("*")) {
+            if (!matchOp(")")) return undefined;
+            return makeAgg("count", []);
+          }
+          const maybeDist = peek();
+          if (maybeDist && maybeDist.t === "id" && maybeDist.v.toUpperCase() === "DISTINCT") {
+            consume();
+            const arg = parseAdd();
+            if (arg === undefined || !matchOp(")")) return undefined;
+            return makeAgg("nunique", [arg]);
+          }
+          const arg = parseAdd();
+          if (arg === undefined || !matchOp(")")) return undefined;
+          return makeAgg("count", [arg]);
+        }
+        const arg = parseAdd();
+        if (arg === undefined || !matchOp(")")) return undefined;
+        switch (fn) {
+          case "SUM": return makeAgg("sum", [arg]);
+          case "AVG":
+          case "MEAN": return makeAgg("mean", [arg]);
+          case "MIN": return makeAgg("min", [arg]);
+          case "MAX": return makeAgg("max", [arg]);
+          case "COUNT_DISTINCT":
+          case "UNIQ":
+          case "UNIQEXACT": return makeAgg("nunique", [arg]);
+          case "STDDEV":
+          case "STD": return makeAgg("std", [arg], { ddof: 1 });
+          case "VARIANCE":
+          case "VAR": return makeAgg("var", [arg], { ddof: 1 });
+          case "FIRST_VALUE":
+          case "FIRST": return makeAgg("first", [arg]);
+          case "LAST_VALUE":
+          case "LAST": return makeAgg("last", [arg]);
+          case "ANY": return makeAgg("any", [arg]);
+          case "ANY_LAST": return makeAgg("anyLast", [arg]);
+          default: return undefined;
+        }
+      }
+      return { kind: "col", name: tok.v };
+    }
+    return undefined;
+  };
+
+  const parseMul = (): unknown | undefined => {
+    let lhs = parsePrimary();
+    if (lhs === undefined) return undefined;
+    while (true) {
+      const tok = peek();
+      if (!tok || tok.t !== "op" || (tok.v !== "*" && tok.v !== "/")) break;
+      consume();
+      const rhs = parsePrimary();
+      if (rhs === undefined) return undefined;
+      hasCompound = true;
+      lhs = { kind: "bin", op: tok.v === "*" ? "MUL" : "DIV", lhs, rhs };
+    }
+    return lhs;
+  };
+
+  const parseAdd = (): unknown | undefined => {
+    let lhs = parseMul();
+    if (lhs === undefined) return undefined;
+    while (true) {
+      const tok = peek();
+      if (!tok || tok.t !== "op" || (tok.v !== "+" && tok.v !== "-")) break;
+      consume();
+      const rhs = parseMul();
+      if (rhs === undefined) return undefined;
+      hasCompound = true;
+      lhs = { kind: "bin", op: tok.v === "+" ? "ADD" : "SUB", lhs, rhs };
+    }
+    return lhs;
+  };
+
+  const parsed = parseAdd();
+  if (parsed === undefined || pos !== toks.length) return undefined;
+  if (isMeasure && !isDerived && !hasAgg) return undefined;
+  if (isMeasure && isDerived && hasAgg) return undefined;
+  if (!isMeasure && hasAgg) return undefined;
+  void hasCompound;
+  try {
+    return loadExpr(parsed, { mode: "safe" });
+  } catch {
+    return undefined;
   }
-  const cdMatch = /^count\(\s*distinct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)$/i.exec(s);
-  if (cdMatch) {
-    return F({ kind: "agg", op: "nunique", args: F([F({ kind: "col", name: cdMatch[1]! })]) });
-  }
-  const uniqMatch = /^(?:uniq|uniqExact)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/i.exec(s);
-  if (uniqMatch) {
-    return F({ kind: "agg", op: "nunique", args: F([F({ kind: "col", name: uniqMatch[1]! })]) });
-  }
-  const aggMatch = /^(sum|avg|mean|min|max|count)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/i.exec(s);
-  if (aggMatch) {
-    const rawOp = aggMatch[1]!.toLowerCase();
-    const op = rawOp === "avg" ? "mean" : rawOp;
-    return F({ kind: "agg", op, args: F([F({ kind: "col", name: aggMatch[2]! })]) });
-  }
-  return undefined;
 }
 
 function selectExpression(
@@ -669,8 +1189,21 @@ function parseMetric(
   const role = ossieToMeasureRole(raw, aggregation, chdfExt, label);
   const kind: "base" | "derived" =
     aggregation === "derived" || chdfExt?.["kind"] === "derived" ? "derived" : "base";
-  const deps = chdfExt && Array.isArray(chdfExt["deps"]) ? F(chdfExt["deps"].filter((d): d is string => typeof d === "string")) : undefined;
-  const irExpr = chdfExt?.["expr"] !== undefined ? chdfExt["expr"] : parseSimpleSqlToIr(expression, true);
+  let deps: readonly string[] | undefined;
+  if (chdfExt && chdfExt["deps"] !== undefined) {
+    if (!Array.isArray(chdfExt["deps"]) || chdfExt["deps"].some((d) => typeof d !== "string")) {
+      fail("E-IR", `${label} chdf.deps must be an array of measure names.`);
+    }
+    deps = F(chdfExt["deps"].map((d) => ident(d)));
+  }
+  const irExpr = chdfExt?.["expr"] !== undefined
+    ? loadExpr(chdfExt["expr"], { mode: "safe" })
+    : parseSimpleSqlToIr(expression, true, kind === "derived");
+  if (kind === "derived" && deps === undefined && irExpr !== undefined) {
+    const inferred = new Set<string>();
+    collectColNames(irExpr, inferred);
+    if (inferred.size > 0) deps = F([...inferred]);
+  }
   if (strict && irExpr === undefined) {
     fail("E-CAPABILITY", `${label} expression ${JSON.stringify(expression)} cannot be lowered to a chdf IR node in strict mode.`, {
       suggestion: "Provide nonportable_extensions.chdf.expr or use a standard SUM/AVG/MIN/MAX/COUNT aggregate expression.",
@@ -830,7 +1363,9 @@ export function fromOssie(doc: unknown, options: FromOssieOptions = {}): OssieIm
         granularity = readOptionalText(f["dimension"], "granularity", `${fLabel}.dimension`);
       }
       const chTypeText = typeof fChdfExt?.["typeText"] === "string" ? fChdfExt["typeText"] : undefined;
-      const irExpr = fChdfExt?.["expr"] !== undefined ? fChdfExt["expr"] : parseSimpleSqlToIr(expr, false);
+      const irExpr = fChdfExt?.["expr"] !== undefined
+        ? loadExpr(fChdfExt["expr"], { mode: "safe" })
+        : parseSimpleSqlToIr(expr, false);
       fields.push(
         F({
           name: fName,
@@ -864,11 +1399,19 @@ export function fromOssie(doc: unknown, options: FromOssieOptions = {}): OssieIm
 
     const timeDimensions = F(fields.filter((f) => f.isTime));
     const dimensions = F(fields.filter((f) => !f.isTime));
-    const baseRoles = dsChdfExt && isPlainObject(dsChdfExt["roles"]) ? ({ ...dsChdfExt["roles"] } as Record<string, unknown>) : {};
+    let baseRoles: Record<string, unknown> = {};
+    if (dsChdfExt && dsChdfExt["roles"] !== undefined) {
+      if (!isPlainObject(dsChdfExt["roles"])) {
+        fail("E-IR", `${dsLabel} chdf.roles must be a plain object.`);
+      }
+      if (Object.keys(dsChdfExt["roles"]).length > 0) {
+        baseRoles = { ...readRoles(dsChdfExt["roles"]) };
+      }
+    }
     if (baseRoles["eventTime"] === undefined && timeDimensions.length === 1) {
       baseRoles["eventTime"] = timeDimensions[0]!.name;
     }
-    const roles = Object.keys(baseRoles).length > 0 ? (F(baseRoles) as Roles) : undefined;
+    const roles = Object.keys(baseRoles).length > 0 ? readRoles(baseRoles) : undefined;
 
     const importedDs: OssieImportedDataset = F({
       name: dsName,
@@ -901,10 +1444,13 @@ export function fromOssie(doc: unknown, options: FromOssieOptions = {}): OssieIm
     const rLabel = `ossie.relationships[${i}]`;
     if (!isPlainObject(r)) fail("E-TYPE", `${rLabel} must be an object.`);
     const relName = userName(r["name"], rLabel);
-    if (seenRels.has(relName)) fail("E-DUPCOL", `Duplicate Ossie relationship ${JSON.stringify(relName)}.`);
-    seenRels.add(relName);
     const from = userName(r["from"], `${rLabel}.from`);
     const to = userName(r["to"], `${rLabel}.to`);
+    const relKey = `${from}\0${relName}`;
+    if (seenRels.has(relKey)) {
+      fail("E-DUPCOL", `Duplicate Ossie relationship ${JSON.stringify(relName)} on dataset ${JSON.stringify(from)}.`);
+    }
+    seenRels.add(relKey);
     const fromDs = datasetByName.get(from);
     const toDs = datasetByName.get(to);
     if (!fromDs) fail("E-NAME", `${rLabel}.from references unknown dataset ${JSON.stringify(from)}.`);
@@ -943,10 +1489,10 @@ export function fromOssie(doc: unknown, options: FromOssieOptions = {}): OssieIm
     );
 
     const list = relsByFrom.get(from) ?? [];
-    if (rChdfExt && isPlainObject(rChdfExt["relation"])) {
-      list.push(F({ ...rChdfExt["relation"] }) as unknown as TableRelation);
+    if (rChdfExt && rChdfExt["relation"] !== undefined) {
+      list.push(validateChdfRelation(rChdfExt["relation"], rLabel));
     } else if (joinType === "asof" && fromColumns.length > 0) {
-      const pairs = fromColumns.map((col, idx) => F([col, toColumns[idx]!] as const));
+      const pairs = fromColumns.map((col, idx) => F([ident(col), ident(toColumns[idx]!)] as const));
       const timePair = pairs.at(-1)!;
       list.push(
         F({
@@ -959,14 +1505,14 @@ export function fromOssie(doc: unknown, options: FromOssieOptions = {}): OssieIm
         }),
       );
     } else if (fromColumns.length > 0) {
-      const expect: "1:1" | "m:1" = cardinality === "one_to_one" ? "1:1" : "m:1";
+      const cardSpec = ossieCardinalityToChdf(cardinality);
       list.push(
         F({
           kind: "equi",
           name: relName,
           to: F({ database: toDs.database, table: toDs.table }),
-          on: F(fromColumns.map((col, idx) => F([col, toColumns[idx]!] as const))),
-          expect,
+          on: F(fromColumns.map((col, idx) => F([ident(col), ident(toColumns[idx]!)] as const))),
+          ...cardSpec,
           how: joinType === "inner" ? "inner" : "left",
         }),
       );
@@ -1126,8 +1672,29 @@ export function toOssie(model: OssieExportSource, options: ToOssieOptions = {}):
   for (const tk of tableKeys) {
     tableNameCount.set(tk.table, (tableNameCount.get(tk.table) ?? 0) + 1);
   }
-  const datasetNameFor = (database: string, table: string): string =>
+  const rawCandidate = (database: string, table: string): string =>
     (tableNameCount.get(table) ?? 0) > 1 ? `${database}_${table}` : table;
+  const candCount = new Map<string, number>();
+  for (const tk of tableKeys) {
+    const c = rawCandidate(tk.database, tk.table);
+    candCount.set(c, (candCount.get(c) ?? 0) + 1);
+  }
+  const datasetNameByKey = new Map<string, string>();
+  const usedDatasetNames = new Set<string>();
+  for (const tk of tableKeys) {
+    const key = `${tk.database}.${tk.table}`;
+    const c = rawCandidate(tk.database, tk.table);
+    let candidate = (candCount.get(c) ?? 0) > 1 ? `${tk.database}_${tk.table}` : c;
+    if (usedDatasetNames.has(candidate)) {
+      let n = 2;
+      while (usedDatasetNames.has(`${candidate}_${n}`)) n++;
+      candidate = `${candidate}_${n}`;
+    }
+    usedDatasetNames.add(candidate);
+    datasetNameByKey.set(key, candidate);
+  }
+  const datasetNameFor = (database: string, table: string): string =>
+    datasetNameByKey.get(`${database}.${table}`) ?? rawCandidate(database, table);
 
   const datasets: OssieDataset[] = [];
   const relationships: OssieRelationship[] = [];
@@ -1322,6 +1889,7 @@ export function toOssie(model: OssieExportSource, options: ToOssieOptions = {}):
         fromCols.push(r.time[0]);
         toCols.push(r.time[1]);
       }
+      const effCard = r.kind !== "asof" ? (r.cardinality ?? r.expect) : undefined;
       relationships.push(
         F({
           name: r.name,
@@ -1329,7 +1897,7 @@ export function toOssie(model: OssieExportSource, options: ToOssieOptions = {}):
           to: targetName,
           ...(fromCols.length > 0 ? { from_columns: F(fromCols), to_columns: F(toCols) } : {}),
           join_type: r.kind === "asof" ? "asof" : (r.how ?? "left"),
-          ...(r.kind !== "asof" ? { cardinality: r.expect === "1:1" ? "one_to_one" : "many_to_one" } : {}),
+          ...(effCard !== undefined ? { cardinality: chdfCardinalityToOssie(effCard) } : {}),
           ...(includeExt ? { nonportable_extensions: F({ chdf: F({ relation: r }) }) } : {}),
         }),
       );
@@ -1339,13 +1907,14 @@ export function toOssie(model: OssieExportSource, options: ToOssieOptions = {}):
       const dot = r.to.indexOf(".");
       const targetDb = dot >= 0 ? r.to.slice(0, dot) : database;
       const targetTbl = dot >= 0 ? r.to.slice(dot + 1) : r.to;
+      const effCard = r.kind !== "asof" ? (r.cardinality ?? r.expect) : undefined;
       relationships.push(
         F({
           name: r.name,
           from: dsName,
           to: ident(datasetNameFor(targetDb, targetTbl)),
           join_type: r.kind === "asof" ? "asof" : "left",
-          ...(r.kind !== "asof" && r.expect ? { cardinality: r.expect === "1:1" ? "one_to_one" : "many_to_one" } : {}),
+          ...(effCard !== undefined ? { cardinality: chdfCardinalityToOssie(effCard) } : {}),
         }),
       );
     }

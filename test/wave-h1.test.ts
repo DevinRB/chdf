@@ -204,7 +204,7 @@ describe("Wave H1 (#799): single-pass L8 placeholder inlining and DDL snapshot v
         conn,
         mvSpec,
         {
-          sql: "SELECT {_chdf_p0:String} AS a, {_chdf_p1:String} AS b",
+          sql: "SELECT {_chdf_p0:String} AS a, {_chdf_p1:String} AS b, CAST(7 AS Int64) AS v",
           params: [
             { name: "_chdf_p0" as never, type: "String" as never, value: "{_chdf_p1:String}" },
             { name: "_chdf_p1" as never, type: "String" as never, value: "INJECTED" },
@@ -213,6 +213,7 @@ describe("Wave H1 (#799): single-pass L8 placeholder inlining and DDL snapshot v
         { maxElapsedMs: 60_000 },
       );
       assert.equal(guard.ok, true);
+      assert.equal(guard.rowsEvaluated, 1);
     } finally {
       await conn[Symbol.asyncDispose]();
     }

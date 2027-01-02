@@ -127,12 +127,14 @@ test("L8, L10 [property]: canonicalJson sorts keys deterministically, normalizes
   cyclic["self"] = cyclic;
   assert.throws(() => canonicalJson(cyclic), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
 
-  assert.throws(() => canonicalJson(BigInt(42)), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
-  assert.throws(() => canonicalJson(Number.NaN), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
-  assert.throws(() => canonicalJson(Number.POSITIVE_INFINITY), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
-  assert.throws(() => canonicalJson(new Date("2027-01-01T00:00:00Z")), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
+  assert.equal(canonicalJson(BigInt(42)), '{"$chdf":"bigint","v":"42"}');
+  assert.equal(canonicalJson(Number.NaN), '{"$chdf":"float","v":"NaN"}');
+  assert.equal(canonicalJson(Number.POSITIVE_INFINITY), '{"$chdf":"float","v":"Infinity"}');
+  assert.equal(canonicalJson(new Date("2027-01-01T00:00:00Z")), '{"$chdf":"date","v":"2027-01-01T00:00:00.000Z"}');
+  assert.throws(() => canonicalJson(new Date(Number.NaN)), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
   assert.throws(() => canonicalJson([1, undefined, 2]), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
   assert.throws(() => canonicalJson({ fn: () => 1 }), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
+  assert.throws(() => canonicalJson(Symbol("x")), (err: unknown) => (err as { code?: string }).code === "E-VALUE");
 });
 
 test("L10 [fixture]: createReceipt and verifyReceipt handle unsigned and HMAC-SHA256 deterministically and freeze outputs", () => {
@@ -303,7 +305,7 @@ test("L8, L10 [fixture]: tamper detection and createReceiptLedger chaining, mono
   assert.equal(verifyReceiptChain(tamperedHash, { key }).ok, false);
 
   // Forbidden key injected inside deserialized receipt
-  const polluted = JSON.parse(`{"receiptVersion":"1.0","__proto__":{"x":1},"issuedAt":"2027-01-01T00:00:00Z","prevHash":"${GENESIS_RECEIPT_HASH}","payload":{},"payloadHash":"${hashPayload({})}","receiptHash":"${"0".repeat(64)}","algorithm":"none"}`);
+  const polluted = JSON.parse(`{"receiptVersion":"1.1","__proto__":{"x":1},"issuedAt":"2027-01-01T00:00:00Z","prevHash":"${GENESIS_RECEIPT_HASH}","payload":{},"payloadHash":"${hashPayload({})}","receiptHash":"${"0".repeat(64)}","algorithm":"none"}`);
   assert.equal(verifyReceipt(polluted).ok, false);
 
   // Non-monotonic timestamp check

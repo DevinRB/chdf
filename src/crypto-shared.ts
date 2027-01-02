@@ -180,6 +180,23 @@ export async function resolveEd25519CryptoKey(
         ["verify"],
       );
     }
+    const candidate = publicKey as {
+      readonly type?: unknown;
+      readonly algorithm?: { readonly name?: unknown } | null;
+      readonly usages?: unknown;
+    };
+    if (
+      candidate.type === "public" &&
+      candidate.algorithm !== null &&
+      typeof candidate.algorithm === "object" &&
+      typeof candidate.algorithm.name === "string" &&
+      candidate.algorithm.name.toLowerCase() === "ed25519" &&
+      Array.isArray(candidate.usages) &&
+      candidate.usages.includes("verify")
+    ) {
+      return publicKey as CryptoKey;
+    }
+    return null;
   }
-  return publicKey as CryptoKey;
+  return null;
 }

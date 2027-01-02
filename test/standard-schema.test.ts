@@ -154,18 +154,26 @@ test("L5, L10 [fixture]: (#746) DefinedTable exposes frozen .columns, cached ~st
 
   // Insert shape: omitting DEFAULT/MATERIALIZED/ALIAS/nullable columns passes; missing required fails.
   assert.deepEqual(orders["~standard"].validate({ id: 1n, tenant: "acme" }).issues, undefined);
-  // Read shape: passing MATERIALIZED/ALIAS columns also validates cleanly.
+  // Insert shape: passing nullable and DEFAULT columns validates cleanly.
   assert.deepEqual(
     orders["~standard"].validate({
       id: 1n,
       tenant: "acme",
       note: null,
       created_at: "2026-05-01T00:00:00.000Z",
-      day: "2026-05-01",
-      tag: "ACME",
     }).issues,
     undefined,
   );
+  // MATERIALIZED and ALIAS columns are rejected on validate() (matching jsonSchema.input & $inferInsert).
+  const badReadonly = orders["~standard"].validate({
+    id: 1n,
+    tenant: "acme",
+    day: "2026-05-01",
+    tag: "ACME",
+  });
+  assert.ok(badReadonly.issues && badReadonly.issues.length === 2);
+  assert.ok(badReadonly.issues.some((i) => i.path?.[0] === "day"));
+  assert.ok(badReadonly.issues.some((i) => i.path?.[0] === "tag"));
 
   // Missing required column + invalid field + unknown key all collected.
   const bad = orders["~standard"].validate({ id: "bad", extra: 1 });

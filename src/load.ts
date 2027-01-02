@@ -1013,18 +1013,39 @@ export function loadPlan(json: unknown, options: LoadOptions): Plan {
   }
 }
 
-/** Validates an `ExprNode` against the closed expression grammar for `build.row()` / `build.agg()` (§5.6, #237). */
-export function loadExpr(node: unknown): Node {
+export interface LoadExprOptions {
+  readonly mode?: "safe" | "trusted";
+  readonly allowFunctions?: readonly string[];
+  readonly maxNodes?: number;
+  readonly maxDepth?: number;
+}
+
+/** Validates an `ExprNode` against the closed expression grammar for `build.row()` / `build.agg()` (§5.6, #237) and safe untrusted import (L11). */
+export function loadExpr(node: unknown, options?: LoadExprOptions): Node {
+  const mode = options?.mode ?? "trusted";
+  if (mode !== "trusted" && mode !== "safe") {
+    fail("E-TYPE", 'loadExpr() mode must be "safe" or "trusted".', { suggestion: 'Use { mode: "safe" } for untrusted expressions (L11).' });
+  }
+  const allowFunctions = options?.allowFunctions ?? [];
+  if (!Array.isArray(allowFunctions)) fail("E-TYPE", "allowFunctions must be an array of function names.");
+  const allowed = new Set<string>(allowFunctions.map((n) => fnName(n)));
+  const maxNodes = options?.maxNodes ?? MAX_NODES;
+  const maxDepth = options?.maxDepth ?? MAX_DEPTH;
   try {
-    return walk<Node>(node, 1, MAX_NODES, MAX_DEPTH);
+    scoped = false;
+    const expr = walk<Node>(node, 1, maxNodes, maxDepth);
+    const wrong = scoped ? misplaced(expr) : undefined;
+    if (wrong) refuse(wrong);
+    if (mode === "safe") heldNode(expr, allowed);
+    return expr;
   } catch (error) {
     return fail("E-IR", `Invalid expression node: ${reason(error)}.`);
   }
 }
 
-/** What safe mode refuses in a plan that was read (L11): a raw fragment, and a call outside `allowed`. The calls it allows are marked. A loop. */
-function held(plan: Plan, allowed: ReadonlySet<string>): void {
-  const todo: unknown[] = [plan.root];
+/** What safe mode refuses in a plan or expression that was read (L11): a raw fragment, and a call outside `allowed`. The calls it allows are marked. A loop. */
+function heldNode(root: unknown, allowed: ReadonlySet<string>): void {
+  const todo: unknown[] = [root];
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
@@ -1039,6 +1060,10 @@ function held(plan: Plan, allowed: ReadonlySet<string>): void {
     }
     for (const part of Object.values(value)) todo.push(part);
   }
+}
+
+function held(plan: Plan, allowed: ReadonlySet<string>): void {
+  heldNode(plan.root, allowed);
 }
 
 const KNOWN = new WeakSet<object>();
