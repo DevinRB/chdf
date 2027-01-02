@@ -399,6 +399,20 @@ function createRowBinaryCore(onUnderflow: (why: string) => never) {
         }
         return vals;
       }
+      case "geo": {
+        if (wt.geo === "Geometry") {
+          const d = readU8();
+          if (d === 0xff) return null;
+          const branch = GEO_VARIANT_BRANCHES[d];
+          if (!branch) truncated(`invalid Geometry discriminator ${d}`);
+          const coords = readJsonNode(geoWireDtype(branch), depth + 1);
+          return new Map<string, JsonNode>([
+            ["type", branch],
+            ["coordinates", coords],
+          ]);
+        }
+        return readJsonNode(geoWireDtype(wt.geo), depth);
+      }
       case "json": return readJsonObj(parseJsonTypedPaths(wt.text), depth);
       case "jsonObj": return readJsonObj(wt.typed, depth);
       default: return readUtf8Str();

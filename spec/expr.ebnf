@@ -35,7 +35,8 @@ primary        = number | string | boolean | "null" | interpolation, [ window-sc
 
 (* A call is a reduction (with optional .where()/.distinct() combinators and optional window scope), a built-in (its receiver first), a helper, or a server function. Anything else is E-NAME. *)
 call           = reduction, ws, "(", arg-list, ")", combinator, [ window-scope ]
-               | other-fn, ws, "(", arg-list, ")" ;
+               | other-fn, ws, "(", arg-list, ")"
+               | "geo.", name, ws, "(", arg-list, ")" ;
 combinator     = { ws, ".", ws, ( "where", ws, "(", ws, disjunction, ws, ")" | "distinct", ws, "(", ws, ")" ) } ;
 window-scope   = ws, ".", ws, ( "over" | "cum" | "roll" ), ws, "(", arg-list, ")" ;
 arg-list       = ws, [ arg, { ws, ",", ws, arg }, ws ] ;

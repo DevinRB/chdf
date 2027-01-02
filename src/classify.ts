@@ -145,8 +145,8 @@ const aggregates = (name: string, functions: Functions, depth = 0): boolean =>
  * aggregate called as a scalar would make the whole query an aggregation, so either way round is `E-TYPE`.
  */
 export function checkFunction(name: string, aggregate: boolean, lists: ReadonlySet<Functions>, allowed = false): void {
-  // Pure ClickHouse tuple() constructor used by nest() desugaring needs no catalog lookup (ADR 0250).
-  if (!aggregate && name === "tuple") return;
+  // Pure ClickHouse tuple() constructor (nest(), ADR 0250) and MVTEncode aggregate (mvtTileQuery(), ADR 0263) need no catalog lookup.
+  if ((!aggregate && name === "tuple") || (aggregate && name === "MVTEncode")) return;
   // A plan that arrived from outside names a function its reader allowed, and that is the check where no list is known (L11).
   if (!lists.size && !allowed) fail("E-NAME", `${aggregate ? "aggFn" : "fn"}.${name} requires validation against the server's function list, but this frame has no catalog function list.`, { suggestion: "Create the frame from a catalog snapshot that includes the server's functions (re-run chdf pull)." });
   for (const functions of lists) {
@@ -182,10 +182,10 @@ export function collationName(name: unknown): string {
   return name;
 }
 
-// A type is `Name` or `Name(arguments)`. Inside the parentheses are names, numbers,
-// quoted strings, commas and `=`, and every parenthesis is opened by a name and closed.
-// Nothing else is a token: no comment, semicolon, backtick, brace or operator.
-const TOKEN = /([A-Za-z_][A-Za-z0-9_]*)|-?\d+(?:\.\d+)?|'(?:[^'\\]|\\[^])*'|[(),=]| /y;
+// A type is `Name` or `Name(arguments)`. Inside the parentheses are names, backticked dotted paths
+// (for JSON(SHARED `a.b` T)), numbers, quoted strings, commas and `=`, and every parenthesis is opened
+// by a name and closed. Nothing else is a token: no comment, semicolon, brace or operator.
+const TOKEN = /([A-Za-z_][A-Za-z0-9_]*)|(`(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)`)|-?\d+(?:\.\d+)?|'(?:[^'\\]|\\[^])*'|[(),=]| /y;
 
 /** A server type string: exactly one type, and nothing after it. */
 export function typeText(text: unknown): TypeText {
@@ -193,6 +193,8 @@ export function typeText(text: unknown): TypeText {
   if (typeof text !== "string" || text.startsWith(" ") || text.endsWith(" ")) return bad();
   let depth = 0;
   let previous = "";
+  let lastName = "";
+  const heads: string[] = [];
   let closed = false;
   for (let at = 0; at < text.length; ) {
     TOKEN.lastIndex = at;
@@ -203,11 +205,17 @@ export function typeText(text: unknown): TypeText {
     if (token === " ") continue;
     if (closed) return bad();
     if (depth === 0 && (previous === "" ? !m[1] : token !== "(")) return bad();
+    if (m[2] && (depth === 0 || heads[heads.length - 1] !== "JSON")) return bad();
     if (token === "(") {
       if (previous !== "name") return bad();
+      heads.push(lastName);
       depth++;
-    } else if (token === ")" && --depth === 0) closed = true;
-    previous = m[1] ? "name" : token;
+    } else if (token === ")") {
+      heads.pop();
+      if (--depth === 0) closed = true;
+    }
+    if (m[1]) lastName = m[1];
+    previous = m[1] ? "name" : m[2] ? "path" : token;
   }
   if (depth !== 0 || previous === "") return bad();
   return text as TypeText;

@@ -38,6 +38,7 @@ import type {
   FixedDuration,
   FrameInfo,
   FrameRoles,
+  GeoKind,
   Ident,
   InstantValue,
   JoinCardinality,
@@ -73,6 +74,7 @@ import {
   formatIpv4,
   formatIpv6Bytes,
   formatUuidBigEndian,
+  geoWireDtype,
   instantISO,
   isDateValue,
   isDecimalValue,
@@ -147,7 +149,7 @@ import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, branchPathOf, dedupeAdvisories,
 import { JOINED, within } from "./formula.ts";
 import { describeInferred } from "./infer.ts";
 import { domainOf, rolesOf, said, tabled } from "./info.ts";
-import { readRoles } from "./load.ts";
+import { parseTypeSpec, readRoles } from "./load.ts";
 import { canonicalText, type Bucket, type Named, type PlanNode } from "./plan.ts";
 import {
   DateValueImpl,
@@ -169,8 +171,10 @@ import {
   registerLocalFrameData,
   registerLocalSubquery,
   registerSubqueryFrame,
+  registerTableRTypes,
   registerTableSemantics,
   subqueryFrame,
+  tableRTypes,
   tableSemantics,
   unwrapLocalFrame,
 } from "./semantics.ts";
@@ -638,22 +642,49 @@ function renameLocalCol(col: LocalCol, name: string): LocalCol {
   return col.info.name === name ? col : Object.freeze({ info: Object.freeze({ ...col.info, name }), rt: col.rt, base: col.base });
 }
 
+function hasCustomLocalRt(rt: RType): boolean {
+  return rt.kind === "h3" || Boolean(rt.brand) || Boolean(rt.hint) || Boolean(rt.item && hasCustomLocalRt(rt.item)) || Boolean(rt.key && hasCustomLocalRt(rt.key)) || Boolean(rt.elements?.some(hasCustomLocalRt));
+}
+
 function applyLocalHints(
   cols: readonly LocalCol[],
   dimensions?: readonly (readonly [string, { readonly values?: readonly string[] }])[],
+  identifiers?: readonly (readonly [string, { readonly scheme?: string } | { readonly enabled: false }])[],
+  rtypes?: ReadonlyMap<string, unknown>,
 ): readonly LocalCol[] {
-  if (!dimensions?.length) return cols;
   const hints = new Map<string, readonly string[]>();
-  for (const [col, dim] of dimensions) {
-    if (dim.values?.length) hints.set(col, dim.values);
+  if (dimensions?.length) {
+    for (const [col, dim] of dimensions) {
+      if (dim.values?.length) hints.set(col, dim.values);
+    }
   }
-  if (hints.size === 0) return cols;
+  const schemes = new Map<string, string>();
+  if (identifiers?.length) {
+    for (const [col, id] of identifiers) {
+      if ("scheme" in id && typeof id.scheme === "string") schemes.set(col, id.scheme);
+    }
+  }
+  if (hints.size === 0 && schemes.size === 0 && !rtypes?.size) return cols;
   let changed = false;
   const next = cols.map((c) => {
+    let rt = c.rt;
+    const custom = rtypes?.get(c.info.name) as RType | undefined;
+    if (custom) {
+      rt = custom.nullable === c.rt.nullable ? custom : nullable(custom, c.rt.nullable);
+    }
+    const scheme = schemes.get(c.info.name);
+    if (scheme === "h3" && rt.kind === "int" && rt.bits === 64 && rt.signed === false) {
+      rt = nullable(t.H3Index.rt, rt.nullable);
+    } else if (scheme && rt.kind === "string" && !rt.brand) {
+      rt = Object.freeze({ ...rt, brand: scheme });
+    }
     const hint = hints.get(c.info.name);
-    if (!hint || c.rt.kind !== "string") return c;
+    if (hint && rt.kind === "string") {
+      rt = Object.freeze({ ...rt, hint });
+    }
+    if (rt === c.rt) return c;
     changed = true;
-    return Object.freeze({ info: c.info, rt: Object.freeze({ ...c.rt, hint }), base: c.base });
+    return Object.freeze({ info: c.info, rt, base: c.base });
   });
   return changed ? next : cols;
 }
@@ -833,6 +864,10 @@ function fromLiteral(typeText: string, value: unknown): TypedVal {
   const dtype = parseDtype(typeText);
   const base = unwrapDtype(dtype);
   if (value === null) return { v: null, base };
+  if (base.kind === "geo" && base.geo !== "Geometry") {
+    const wire = geoWireDtype(base.geo);
+    return { v: fromLiteral(dtypeToText(wire), value).v, base };
+  }
   if (base.kind === "array" && Array.isArray(value)) {
     const itemBase = unwrapDtype(base.item);
     const itemText = dtypeToText(base.item);
@@ -1050,6 +1085,28 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
     const ry = enumRank(bb, b as string);
     return rx < ry ? -1 : rx > ry ? 1 : 0;
   }
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    const abytes = a instanceof Uint8Array ? a : encodeUtf8(String(a));
+    const bbytes = b instanceof Uint8Array ? b : encodeUtf8(String(b));
+    const len = Math.min(abytes.byteLength, bbytes.byteLength);
+    for (let i = 0; i < len; i++) {
+      if (abytes[i]! !== bbytes[i]!) return abytes[i]! < bbytes[i]! ? -1 : 1;
+    }
+    return abytes.byteLength < bbytes.byteLength ? -1 : abytes.byteLength > bbytes.byteLength ? 1 : 0;
+  }
+  if (ab.kind === "geo" && bb.kind === "geo") {
+    if (ab.geo === "Geometry" && bb.geo === "Geometry") {
+      const ga = a as { readonly type: Exclude<GeoKind, "Geometry">; readonly coordinates: unknown };
+      const gb = b as { readonly type: Exclude<GeoKind, "Geometry">; readonly coordinates: unknown };
+      if (ga.type !== gb.type) return ga.type < gb.type ? -1 : 1;
+      const w = geoWireDtype(ga.type);
+      return compareNonNull(ga.coordinates, w, gb.coordinates, w, forOrder);
+    }
+    if (ab.geo === bb.geo && ab.geo !== "Geometry") {
+      const w = geoWireDtype(ab.geo);
+      return compareNonNull(a, w, b, w, forOrder);
+    }
+  }
   if (typeof a === "string" && typeof b === "string") {
     const aFixed = ab.kind === "string" && ab.fixed !== undefined;
     const bFixed = bb.kind === "string" && bb.fixed !== undefined;
@@ -1141,6 +1198,19 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
 function evalEq(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, nullSafe: boolean): boolean | null {
   if (a === null && b === null) return nullSafe ? true : null;
   if (a === null || b === null) return nullSafe ? false : null;
+  if (ab.kind === "geo" && bb.kind === "geo") {
+    if (ab.geo === "Geometry" && bb.geo === "Geometry") {
+      const ga = a as { readonly type: Exclude<GeoKind, "Geometry">; readonly coordinates: unknown };
+      const gb = b as { readonly type: Exclude<GeoKind, "Geometry">; readonly coordinates: unknown };
+      if (ga.type !== gb.type) return false;
+      const w = geoWireDtype(ga.type);
+      return evalEq(ga.coordinates, w, gb.coordinates, w, nullSafe);
+    }
+    if (ab.geo === bb.geo && ab.geo !== "Geometry") {
+      const w = geoWireDtype(ab.geo);
+      return evalEq(a, w, b, w, nullSafe);
+    }
+  }
   if (ab.kind === "tuple" && bb.kind === "tuple") {
     if (ab.elements.length !== bb.elements.length) return false;
     const xs = a as readonly unknown[];
@@ -1216,6 +1286,11 @@ function groupKeyIdentity(v: unknown, base?: ChDtype): string {
   if (typeof v === "bigint") return `B:${base?.kind === "decimal" ? `${base.scale}:` : ""}${v.toString()}`;
   if (typeof v === "boolean") return v ? "T:1" : "T:0";
   if (typeof v === "string") return `S:${v.length}:${v}`;
+  if (v instanceof Uint8Array) {
+    let hex = "";
+    for (let i = 0; i < v.byteLength; i++) hex += v[i]!.toString(16).padStart(2, "0");
+    return `X:${v.byteLength}:${hex}`;
+  }
   if (typeof v === "object") {
     if (isDecimalObj(v)) return `B:${v.scale}:${v.unscaled.toString()}`;
     if (isDateObj(v)) return `D:${v.days}`;
@@ -1304,10 +1379,27 @@ function makeLazyLocalData(
   };
 }
 
-function hasNonUtf8Bytes(storage: ColumnStorage): boolean {
-  if (storage.kind === "utf8") return storage.bytes.byteLength > 0 && !isValidUtf8(storage.bytes);
+function hasNonUtf8Bytes(storage: ColumnStorage, n: number, validity?: Uint8Array): boolean {
+  if (n <= 0) return false;
+  if (storage.kind === "utf8") {
+    const start = Number(storage.offsets[0]!);
+    const end = Number(storage.offsets[n]!);
+    return end > start && !isValidUtf8(storage.bytes.subarray(start, end));
+  }
   if (storage.kind === "dictionary" && storage.dictionary.kind === "utf8") {
-    return storage.dictionary.bytes.byteLength > 0 && !isValidUtf8(storage.dictionary.bytes);
+    const dOffs = storage.dictionary.offsets;
+    const dBytes = storage.dictionary.bytes;
+    const seen = new Set<number>();
+    for (let r = 0; r < n; r++) {
+      if (validity && ((validity[r >> 3]! >>> (r & 7)) & 1) === 0) continue;
+      const code = storage.codes[r]!;
+      if (seen.has(code)) continue;
+      seen.add(code);
+      const s0 = Number(dOffs[code]!);
+      const s1 = Number(dOffs[code + 1]!);
+      if (s1 > s0 && !isValidUtf8(dBytes.subarray(s0, s1))) return true;
+    }
+    return false;
   }
   return false;
 }
@@ -1327,7 +1419,7 @@ function readTableData(table: Table): LocalData {
       break;
     }
     const validity = (col as { readonly validity?: Uint8Array }).validity;
-    const rawBinary = lc.base.kind === "string" && hasNonUtf8Bytes(storage);
+    const rawBinary = lc.base.kind === "string" && hasNonUtf8Bytes(storage, n, validity);
     rawCols[c] = {
       storage,
       ...(validity ? { validity } : {}),
@@ -1341,7 +1433,8 @@ function readTableData(table: Table): LocalData {
   const colData: unknown[][] = cols.map((c) => {
     const col = table.col(c.info.name);
     const storage = (col as { readonly storage?: ColumnStorage }).storage;
-    const rawBinary = c.base.kind === "string" && storage !== undefined && hasNonUtf8Bytes(storage);
+    const validity = (col as { readonly validity?: Uint8Array }).validity;
+    const rawBinary = c.base.kind === "string" && storage !== undefined && hasNonUtf8Bytes(storage, n, validity);
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) out[i] = toInternal(rawBinary ? col.getBytes(i) : col.get(i), c.base);
     return out;
@@ -2105,6 +2198,7 @@ function buildTable<S extends Schema>(
   metaInfo: LocalResultMetaInfo,
   ledger: Ledger = EMPTY_LEDGER,
   semantics?: { readonly facts: Facts; readonly proof: Proof },
+  declaredCols?: readonly LocalCol[],
 ): Table<S> {
   const inits = data.cols.map((c, i) => buildColumn(c.info, data.colData[i]!));
   const meta: ResultMeta = Object.freeze({
@@ -2120,6 +2214,12 @@ function buildTable<S extends Schema>(
   });
   const tbl = new TableImpl(data.numRows, inits, meta) as unknown as Table<S>;
   if (semantics) registerTableSemantics(tbl, semantics);
+  const srcCols = declaredCols ?? data.cols;
+  let rtypes: Map<string, RType> | undefined;
+  for (const c of srcCols) {
+    if (hasCustomLocalRt(c.rt)) (rtypes ??= new Map()).set(c.info.name, c.rt);
+  }
+  if (rtypes) registerTableRTypes(tbl, rtypes);
   return tbl;
 }
 
@@ -2149,6 +2249,10 @@ function rtOfBase(d: ChDtype): RType {
 }
 
 function rtOfTypeText(text: string): RType {
+  if (text.includes("H3Index")) {
+    const h3Spec = parseTypeSpec(text);
+    if (h3Spec) return h3Spec.rt;
+  }
   const parsed = parseDtype(text);
   const spec = specOfDtype(parsed);
   if (spec) return spec.rt;
@@ -2842,6 +2946,17 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
           }),
           base: target,
         };
+      }
+      return { v: inner.v, base: target };
+    }
+    case "geo": {
+      if (target.geo === "Geometry") {
+        if (inner.base.kind === "geo") {
+          if (inner.base.geo === "Geometry") return { v: inner.v, base: target };
+          if (inner.base.geo !== "Ring") {
+            return { v: Object.freeze({ type: inner.base.geo, coordinates: inner.v }), base: target };
+          }
+        }
       }
       return { v: inner.v, base: target };
     }
@@ -7741,7 +7856,7 @@ class LocalFrameImpl {
       rt.nullable && base.kind !== "array" && base.kind !== "map" && !(base.kind === "opaque" && !base.text.startsWith("JSON"))
         ? makeNullableCol(name, base, text)
         : Object.freeze({ name, typeText: text, dtype: base });
-    return Object.freeze([node, toLocalCol(info)] as const);
+    return Object.freeze([node, hasCustomLocalRt(rt) ? toLocalColWithRt(info, rt) : toLocalCol(info)] as const);
   }
 
   #criteria(
@@ -8076,7 +8191,7 @@ class LocalFrameImpl {
             rt.nullable && base.kind !== "array" && base.kind !== "map" && !(base.kind === "opaque" && !base.text.startsWith("JSON"))
               ? makeNullableCol(name, base, text)
               : Object.freeze({ name, typeText: text, dtype: base });
-          localCol = toLocalCol(info);
+          localCol = hasCustomLocalRt(rt) ? toLocalColWithRt(info, rt) : toLocalCol(info);
         }
         assigned.push(Object.freeze([name, node, localCol.info] as const));
         planExprs.push(Object.freeze([name, node] as const));
@@ -8331,7 +8446,11 @@ class LocalFrameImpl {
     const outInfo: ResultColumn = outer && itemDtype.kind !== "nullable" && !isCompositeBase(itemBase)
       ? makeNullableCol(asName, itemBase, itemText)
       : Object.freeze({ name: asName, typeText: itemText, dtype: itemDtype });
-    const outCol = toLocalCol(outInfo);
+    const itemRt = col.rt.item;
+    const outRt = itemRt && hasCustomLocalRt(itemRt)
+      ? (outer && SCALAR_LIT.test(itemRt.kind) ? nullable(itemRt, true) : itemRt)
+      : undefined;
+    const outCol = outRt ? toLocalColWithRt(outInfo, outRt) : toLocalCol(outInfo);
     const replaceIdx = this.#cols.findIndex((c) => c.info.name === asName);
     if (asName !== col.info.name && replaceIdx >= 0) {
       fail("E-DUPCOL", `explode() output column ${JSON.stringify(asName)} already exists.`);
@@ -10423,7 +10542,7 @@ class LocalFrameImpl {
     } else {
       for (const name of named(read)) this.#has(name);
     }
-    const nextCols = applyLocalHints(this.#cols, read.dimensions);
+    const nextCols = applyLocalHints(this.#cols, read.dimensions, read.identifiers);
     const made = this.#advance(
       { kind: "annotate", source: this.#plan, roles: read },
       nextCols,
@@ -10956,13 +11075,13 @@ class LocalFrameImpl {
   collect(options?: unknown): Table {
     const nowNs = this.#nowOption(options, "collect");
     const data = this._run(nowNs);
-    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof });
+    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof }, this.#cols);
   }
 
   toArrow(options?: unknown): Uint8Array {
     const nowNs = this.#nowOption(options, "toArrow");
     const data = this._run(nowNs);
-    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger()).toArrow();
+    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger(), undefined, this.#cols).toArrow();
   }
 
   #head(limit: number, nowNs: bigint | undefined): Table {
@@ -10982,7 +11101,7 @@ class LocalFrameImpl {
       numRows: cut,
       order: data.order,
     };
-    return buildTable(sliced, metaInfo, this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof });
+    return buildTable(sliced, metaInfo, this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof }, this.#cols);
   }
 
   head(n?: number, options?: unknown): Table {
@@ -11011,7 +11130,7 @@ class LocalFrameImpl {
       numRows: cut,
       order: data.order,
     };
-    return buildTable(sliced, metaInfo, this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof });
+    return buildTable(sliced, metaInfo, this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof }, this.#cols);
   }
 
   show(n?: number, options?: unknown): Table {
@@ -11312,7 +11431,7 @@ export function toLocal(tableOrRows: unknown, schemaOrOptions?: unknown, maybeOp
       requireColumnsWhenInferred: true,
     }) as unknown as AnyTable;
     const rawCols = table.columns.map(toLocalCol);
-    const cols = applyLocalHints(rawCols, undefined);
+    const cols = applyLocalHints(rawCols, undefined, undefined, tableRTypes(table as unknown as object));
     const scanPlan: PlanNode = Object.freeze({ kind: "scan", database: "local", table: "local", final: false });
     const initColSpecs: readonly Col[] = Object.freeze(cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
     LOCAL_SCAN_META.set(scanPlan, { cols: initColSpecs, facts: NONE });
@@ -11365,7 +11484,12 @@ export function toLocal(tableOrRows: unknown, schemaOrOptions?: unknown, maybeOp
   const sem = tableSemantics(tbl as unknown as object) as { readonly facts: Facts; readonly proof: Proof } | undefined;
   const colNameSet = new Set(rawCols.map((c) => c.info.name));
   const validSem = sem && named(sem.facts.roles).every((n) => colNameSet.has(n)) ? sem : undefined;
-  const cols = applyLocalHints(rawCols, validSem?.facts.roles.dimensions);
+  const cols = applyLocalHints(
+    rawCols,
+    validSem?.facts.roles.dimensions,
+    validSem?.facts.roles.identifiers,
+    tableRTypes(tbl as unknown as object),
+  );
   const scanPlan: PlanNode = Object.freeze({ kind: "scan", database: "local", table: "local", final: false });
   const initFacts: Facts = validSem ? { ...validSem.facts, dropped: null, verb: 0 } : NONE;
   const initProof: Proof = validSem

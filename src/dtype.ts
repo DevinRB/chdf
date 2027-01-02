@@ -241,6 +241,7 @@ function parseDtypeRaw(text: string): ChDtype {
   const dm = /^Decimal(32|64|128|256)$/.exec(head);
   if (dm) return { kind: "decimal", precision: ({ 32: 9, 64: 18, 128: 38, 256: 76 } as const)[dm[1] as "32" | "64" | "128" | "256"], scale: Number(args) };
   switch (head) {
+    case "H3Index": return { kind: "int", bits: 64, signed: false };
     case "Bool": return { kind: "bool" };
     case "Float32": case "Float64": return { kind: "float", bits: head === "Float32" ? 32 : 64 };
     case "String": return { kind: "string" };

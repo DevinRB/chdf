@@ -357,6 +357,15 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           for (i++; i < source.length && source[i] !== "'"; i++) if (source[i] === "\\") i++;
           continue;
         }
+        if (c === "`") {
+          for (i++; i < source.length; i++) {
+            if (source[i] === "`") {
+              if (source[i + 1] === "`") { i++; continue; }
+              break;
+            }
+          }
+          continue;
+        }
         if (c === "(") open++;
         if (c === ")" && --open === 0) {
           i++;

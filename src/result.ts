@@ -441,12 +441,10 @@ export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
   }
 
   #assertBytesCapable(method: string): void {
-    if (this.#readBytes) return;
-    if (this.#storage.kind === "utf8") return;
-    if (this.#storage.kind === "dictionary" && this.#storage.dictionary.kind === "utf8") return;
     const base = unwrapDtype(this.#info.dtype);
-    if (base.kind === "string") return;
-    fail("E-TYPE", `${method}() requires a String or FixedString column, not ${this.#info.typeText}.`);
+    if (base.kind !== "string") {
+      fail("E-TYPE", `${method}() requires a String or FixedString column, not ${this.#info.typeText}.`);
+    }
   }
 
   #bytesAt(row: number): Uint8Array | null {

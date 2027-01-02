@@ -353,7 +353,7 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
           return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a plain object or Map.`);
         }
         if (
-          keyRt.kind === "int" || keyRt.kind === "float" || keyRt.kind === "bool" ||
+          keyRt.kind === "int" || keyRt.kind === "h3" || keyRt.kind === "float" || keyRt.kind === "bool" ||
           keyRt.kind === "array" || keyRt.kind === "tuple" || keyRt.kind === "map"
         ) {
           return fail("E-TYPE", `${what} has non-string Map key type ${keyRt.text}, and a plain JavaScript object only has string keys.`, {
@@ -424,7 +424,7 @@ function parseDecParts(text: string): { neg: boolean; whole: string; frac: strin
 /** Exact order comparison of two canonical values of `rt`, or null if unordered / NaN. */
 export function compareCanonical(a: string, b: string, rt: RType): number | null {
   try {
-    if (rt.kind === "int" || rt.kind === "date" || rt.kind === "time") {
+    if (rt.kind === "int" || rt.kind === "h3" || rt.kind === "date" || rt.kind === "time") {
       const ba = BigInt(a);
       const bb = BigInt(b);
       return ba < bb ? -1 : ba > bb ? 1 : 0;

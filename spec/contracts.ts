@@ -4423,9 +4423,9 @@ export interface GeoBuilders {
   h3ToString(cell: GeoH3Arg): Expr<TStr, false>;
   /** Parse a hex H3 string into branded `TH3Index` (`stringToH3`). */
   stringToH3(hex: GeoStrArg): Expr<TH3Index, false>;
-  /** Cover a `Polygon` or `MultiPolygon` with H3 cells at resolution `res` (`h3PolygonToCellsWithContainment`, avoiding `26.10` `h3PolygonToCells` regression). */
+  /** Cover a `Ring`, `Polygon`, or `MultiPolygon` with H3 cells at resolution `res` (`h3PolygonToCellsWithContainment`, avoiding `26.10` `h3PolygonToCells` regression). */
   h3PolygonToCells(
-    polygon: Typed<"row", TGeo<"Polygon" | "MultiPolygon"> | TAny, boolean>,
+    polygon: Typed<"row", TGeo<"Ring" | "Polygon" | "MultiPolygon"> | TAny, boolean>,
     res: GeoIntArg,
     mode?: H3ContainmentMode,
   ): Expr<TArray<TH3Index, false>, false>;
@@ -10796,7 +10796,7 @@ export declare function fromStandardSchema<
 /** Structural ClickHouse dtype kinds accepted by `cols.byType()`. */
 export type ColTypeKind =
   | "int" | "float" | "decimal" | "bool" | "string" | "date" | "time"
-  | "enum" | "uuid" | "ip" | "array" | "map" | "tuple" | "json" | "opaque";
+  | "enum" | "uuid" | "ip" | "geo" | "h3" | "array" | "map" | "tuple" | "json" | "opaque";
 
 /** Input item accepted by `cols.byType()`. */
 export type ColSelectorInput =

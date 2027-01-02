@@ -1085,6 +1085,7 @@ function specFromDtype(d: ChDtype): TypeSpecImpl | undefined {
         rt: Object.freeze({ ...base.rt, elementNames }),
       });
     }
+    case "geo": return make[d.geo];
     case "json":
       return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
     case "opaque":

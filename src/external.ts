@@ -1,5 +1,5 @@
 // In-memory external temporary tables and `frame.joinLocal()` dual execution (ADR 0247).
-import type { ResultColumn, SchemaSpec, Table as ResultTable } from "../spec/contracts.ts";
+import type { ChDtype, ResultColumn, SchemaSpec, Table as ResultTable } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
 import { inferInlineSpecs } from "./connect.ts";
 import { isValidUtf8, parseDtype } from "./dtype.ts";
@@ -20,22 +20,88 @@ const ENC = new TextEncoder();
 export const JOIN_LOCAL_OPTS =
   "how kind schema name suffix nullsEqual where select expect validate knownAt recordedAt time direction allowExact tolerance tieBreak validateMatch maxExternalBytes maxExternalRows";
 
+function dtypeContainsGeo(d: ChDtype): boolean {
+  const base = unwrapDtype(d);
+  if (base.kind === "geo") return true;
+  if (base.kind === "array") return dtypeContainsGeo(base.item);
+  if (base.kind === "map") return dtypeContainsGeo(base.key) || dtypeContainsGeo(base.value);
+  if (base.kind === "tuple") return base.elements.some((el) => dtypeContainsGeo(el.dtype));
+  return false;
+}
+
+function dtypeContainsString(d: ChDtype): boolean {
+  const base = unwrapDtype(d);
+  if (base.kind === "string") return true;
+  if (base.kind === "array") return dtypeContainsString(base.item);
+  if (base.kind === "map") return dtypeContainsString(base.key) || dtypeContainsString(base.value);
+  if (base.kind === "tuple") return base.elements.some((el) => dtypeContainsString(el.dtype));
+  return false;
+}
+
+function valueContainsBinary(v: unknown, d: ChDtype): boolean {
+  if (v === null || v === undefined) return false;
+  const base = unwrapDtype(d);
+  if (base.kind === "string") {
+    return v instanceof Uint8Array && v.byteLength > 0 && !isValidUtf8(v);
+  }
+  if (base.kind === "array" && Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) if (valueContainsBinary(v[i], base.item)) return true;
+    return false;
+  }
+  if (base.kind === "map") {
+    const entries = v instanceof Map ? [...v.entries()] : typeof v === "object" ? Object.entries(v as Record<string, unknown>) : [];
+    for (const [k, val] of entries) {
+      if (valueContainsBinary(k, base.key) || valueContainsBinary(val, base.value)) return true;
+    }
+    return false;
+  }
+  if (base.kind === "tuple" && Array.isArray(v)) {
+    for (let i = 0; i < base.elements.length; i++) {
+      if (valueContainsBinary(v[i], base.elements[i]!.dtype)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 function needsRowBinaryExternal(tbl: ResultTable, info: readonly ResultColumn[]): boolean {
+  const n = tbl.numRows;
   for (let c = 0; c < info.length; c++) {
-    const base = unwrapDtype(info[c]!.dtype);
-    if (base.kind === "geo") return true;
+    const dt = info[c]!.dtype;
+    if (dtypeContainsGeo(dt)) return true;
+    const base = unwrapDtype(dt);
     if (base.kind === "string") {
       const col = tbl.col(info[c]!.name as never);
       const st = col.storage;
       if (st.kind === "utf8") {
-        if (st.bytes.byteLength > 0 && !isValidUtf8(st.bytes)) return true;
+        if (n > 0) {
+          const s0 = Number(st.offsets[0]!);
+          const s1 = Number(st.offsets[n]!);
+          if (s1 > s0 && !isValidUtf8(st.bytes.subarray(s0, s1))) return true;
+        }
       } else if (st.kind === "dictionary" && st.dictionary.kind === "utf8") {
-        if (st.dictionary.bytes.byteLength > 0 && !isValidUtf8(st.dictionary.bytes)) return true;
+        const dOffs = st.dictionary.offsets;
+        const dBytes = st.dictionary.bytes;
+        const checked = new Set<number>();
+        for (let r = 0; r < n; r++) {
+          if (col.validity && ((col.validity[r >> 3]! >>> (r & 7)) & 1) === 0) continue;
+          const code = st.codes[r]!;
+          if (checked.has(code)) continue;
+          checked.add(code);
+          const s0 = Number(dOffs[code]!);
+          const s1 = Number(dOffs[code + 1]!);
+          if (s1 > s0 && !isValidUtf8(dBytes.subarray(s0, s1))) return true;
+        }
       } else {
-        for (let r = 0; r < tbl.numRows; r++) {
+        for (let r = 0; r < n; r++) {
           const b = col.getBytes(r);
           if (b && b.byteLength > 0 && !isValidUtf8(b)) return true;
         }
+      }
+    } else if (dtypeContainsString(dt)) {
+      const col = tbl.col(info[c]!.name as never);
+      for (let r = 0; r < n; r++) {
+        if (valueContainsBinary(col.get(r), dt)) return true;
       }
     }
   }

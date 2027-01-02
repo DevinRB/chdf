@@ -73,7 +73,7 @@ export const GEO_OPS: Readonly<Record<GeoOp, GeoOpSpec>> = /* @__PURE__ */ Objec
   h3PointDistM: { minArgs: 4, maxArgs: 4, argKinds: ["num", "num", "num", "num"], ret: FLOAT },
   h3ToString: { minArgs: 1, maxArgs: 1, argKinds: ["h3"], ret: STR_RT },
   stringToH3: { minArgs: 1, maxArgs: 1, argKinds: ["str"], ret: H3_RT },
-  h3PolygonToCells: { minArgs: 2, maxArgs: 3, argKinds: ["poly", "int", "int"], ret: H3_ARR_RT },
+  h3PolygonToCells: { minArgs: 2, maxArgs: 3, argKinds: ["ringOrPoly", "int", "int"], ret: H3_ARR_RT },
   geohashEncode: { minArgs: 2, maxArgs: 3, argKinds: ["num", "num", "int"], ret: STR_RT },
   geohashDecode: { minArgs: 1, maxArgs: 1, argKinds: ["str"], ret: POINT_RT },
   geohashesInBox: { minArgs: 5, maxArgs: 5, argKinds: ["num", "num", "num", "num", "int"], ret: STR_ARR_RT },
@@ -132,9 +132,20 @@ export function checkGeoArgRt(rt: RType, expected: GeoArgKind): string | undefin
   }
 }
 
+/** True for geo ops whose ClickHouse return type is a non-nullable native geo value (`Point`, `Polygon`, etc.). */
+export const geoRejectsNullable = (op: GeoOp): boolean => GEO_OPS[op].ret.kind === "geo" && op !== "h3ToBoundary";
+
+/** Valid resolution-0 H3 cell (`geoToH3(0.0, 0.0, 0)`) used inside vectorized ClickHouse `if(...)` guards to prevent Code 117 on NULL/0 rows. */
+const H3_GUARD_SENTINEL = "578536630256664575";
+
 /** Emit verified ClickHouse SQL for a closed `{ kind: "geo" }` IR node (L9 & JIT-safe across 26.8 & 26.12). */
-export function emitGeoSql<F>(op: GeoOp, args: readonly F[]): { readonly sql: readonly (string | F)[]; readonly uint8Bool?: true } {
+export function emitGeoSql<F>(
+  op: GeoOp,
+  args: readonly F[],
+  nullableArgs?: readonly boolean[],
+): { readonly sql: readonly (string | F)[]; readonly uint8Bool?: true } {
   const [a0, a1, a2, a3, a4, a5, a6] = args;
+  const anyNull = Boolean(nullableArgs?.some(Boolean));
   switch (op) {
     case "point":
       return { sql: ["CAST((toFloat64(", a0!, "), toFloat64(", a1!, ")) AS Point)"] };
@@ -145,8 +156,13 @@ export function emitGeoSql<F>(op: GeoOp, args: readonly F[]): { readonly sql: re
     case "toH3":
       return {
         sql: [
-          "geoToH3(if(getSetting('geotoh3_argument_order') = 'lon_lat', toFloat64(", a0!, "), toFloat64(", a1!, ")), ",
-          "if(getSetting('geotoh3_argument_order') = 'lon_lat', toFloat64(", a1!, "), toFloat64(", a0!, ")), toUInt8(", a2!, "))",
+          "arrayMap(_chdf_p -> if(getSetting('geotoh3_argument_order') = 'lon_lat', geoToH3(_chdf_p.1, _chdf_p.2, _chdf_p.3), geoToH3(_chdf_p.2, _chdf_p.1, _chdf_p.3)), [(toFloat64(",
+          a0!,
+          "), toFloat64(",
+          a1!,
+          "), toUInt8(",
+          a2!,
+          "))])[1]",
         ],
       };
     case "h3IsValid":
@@ -156,8 +172,34 @@ export function emitGeoSql<F>(op: GeoOp, args: readonly F[]): { readonly sql: re
     case "h3Parent":
       return { sql: ["h3ToParent(toUInt64(", a0!, "), toUInt8(", a1!, "))"] };
     case "h3Children":
+      if (anyNull) {
+        return {
+          sql: [
+            "arrayMap((_chdf_h, _chdf_r) -> if(isNull(_chdf_h) OR isNull(_chdf_r) OR _chdf_h = 0, CAST([] AS Array(UInt64)), h3ToChildren(if(isNull(_chdf_h) OR _chdf_h = 0, toUInt64(",
+            H3_GUARD_SENTINEL,
+            "), assumeNotNull(_chdf_h)), toUInt8(if(isNull(_chdf_r), 0, assumeNotNull(_chdf_r))))), [toUInt64(",
+            a0!,
+            ")], [",
+            a1!,
+            "])[1]",
+          ],
+        };
+      }
       return { sql: ["h3ToChildren(toUInt64(", a0!, "), toUInt8(", a1!, "))"] };
     case "h3KRing":
+      if (anyNull) {
+        return {
+          sql: [
+            "arrayMap((_chdf_h, _chdf_k) -> if(isNull(_chdf_h) OR isNull(_chdf_k) OR _chdf_h = 0, CAST([] AS Array(UInt64)), h3kRing(if(isNull(_chdf_h) OR _chdf_h = 0, toUInt64(",
+            H3_GUARD_SENTINEL,
+            "), assumeNotNull(_chdf_h)), toUInt16(if(isNull(_chdf_k), 0, assumeNotNull(_chdf_k))))), [toUInt64(",
+            a0!,
+            ")], [",
+            a1!,
+            "])[1]",
+          ],
+        };
+      }
       return { sql: ["h3kRing(toUInt64(", a0!, "), toUInt16(", a1!, "))"] };
     case "h3Distance":
       return { sql: ["h3Distance(toUInt64(", a0!, "), toUInt64(", a1!, "))"] };
@@ -171,10 +213,36 @@ export function emitGeoSql<F>(op: GeoOp, args: readonly F[]): { readonly sql: re
         ],
       };
     case "h3ToBoundary":
+      if (anyNull) {
+        return {
+          sql: [
+            "arrayMap(_chdf_h -> if(isNull(_chdf_h) OR _chdf_h = 0, CAST([] AS Ring), flipCoordinates(CAST(h3ToGeoBoundary(if(isNull(_chdf_h) OR _chdf_h = 0, toUInt64(",
+            H3_GUARD_SENTINEL,
+            "), assumeNotNull(_chdf_h))) AS Ring))), [toUInt64(",
+            a0!,
+            ")])[1]",
+          ],
+        };
+      }
       return { sql: ["flipCoordinates(CAST(h3ToGeoBoundary(toUInt64(", a0!, ")) AS Ring))"] };
     case "h3IsPentagon":
       return { sql: ["h3IsPentagon(toUInt64(", a0!, "))"], uint8Bool: true };
     case "h3Line":
+      if (anyNull) {
+        return {
+          sql: [
+            "arrayMap((_chdf_a, _chdf_b) -> if(isNull(_chdf_a) OR isNull(_chdf_b) OR _chdf_a = 0 OR _chdf_b = 0, CAST([] AS Array(UInt64)), h3Line(if(isNull(_chdf_a) OR _chdf_a = 0, toUInt64(",
+            H3_GUARD_SENTINEL,
+            "), assumeNotNull(_chdf_a)), if(isNull(_chdf_b) OR _chdf_b = 0, toUInt64(",
+            H3_GUARD_SENTINEL,
+            "), assumeNotNull(_chdf_b)))), [toUInt64(",
+            a0!,
+            ")], [toUInt64(",
+            a1!,
+            ")])[1]",
+          ],
+        };
+      }
       return { sql: ["h3Line(toUInt64(", a0!, "), toUInt64(", a1!, "))"] };
     case "h3PointDistM":
       return { sql: ["h3PointDistM(toFloat64(", a1!, "), toFloat64(", a0!, "), toFloat64(", a3!, "), toFloat64(", a2!, "))"] };
@@ -268,6 +336,9 @@ export function emitGeoSql<F>(op: GeoOp, args: readonly F[]): { readonly sql: re
 // ---- Pure-JS local execution for portable geo ops (L10) ---------------------
 
 const WGS84_AUTHALIC_R = 6_371_007.180_918_475;
+const WGS84_A = 6_378_137.0;
+const WGS84_F = 1 / 298.257_223_563;
+const WGS84_B = WGS84_A * (1 - WGS84_F);
 const DEG2RAD = Math.PI / 180;
 const GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz";
 
@@ -282,6 +353,57 @@ function haversineRad(lon1: number, lat1: number, lon2: number, lat2: number): n
   const s2 = Math.sin(dLon / 2);
   const a = s1 * s1 + Math.cos(lat1 * DEG2RAD) * Math.cos(lat2 * DEG2RAD) * s2 * s2;
   return 2 * Math.asin(Math.min(1, Math.sqrt(Math.max(0, a))));
+}
+
+/** WGS-84 ellipsoidal geodesic distance in meters (Vincenty inverse, matching ClickHouse `geoDistance`). */
+function vincentyWgs84M(lon1: number, lat1: number, lon2: number, lat2: number): number {
+  if (lon1 === lon2 && lat1 === lat2) return 0;
+  const phi1 = lat1 * DEG2RAD;
+  const phi2 = lat2 * DEG2RAD;
+  const L = (lon2 - lon1) * DEG2RAD;
+  const U1 = Math.atan((1 - WGS84_F) * Math.tan(phi1));
+  const U2 = Math.atan((1 - WGS84_F) * Math.tan(phi2));
+  const sinU1 = Math.sin(U1), cosU1 = Math.cos(U1);
+  const sinU2 = Math.sin(U2), cosU2 = Math.cos(U2);
+  let lambda = L;
+  let sinSigma = 0, cosSigma = 0, sigma = 0, cosSqAlpha = 0, cos2SigmaM = 0;
+  let converged = false;
+  for (let iter = 0; iter < 100; iter++) {
+    const sinLambda = Math.sin(lambda), cosLambda = Math.cos(lambda);
+    const t1 = cosU2 * sinLambda;
+    const t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLambda;
+    sinSigma = Math.sqrt(t1 * t1 + t2 * t2);
+    if (sinSigma === 0) return 0;
+    cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+    sigma = Math.atan2(sinSigma, cosSigma);
+    const sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma;
+    cosSqAlpha = 1 - sinAlpha * sinAlpha;
+    cos2SigmaM = cosSqAlpha !== 0 ? cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha : 0;
+    const C = (WGS84_F / 16) * cosSqAlpha * (4 + WGS84_F * (4 - 3 * cosSqAlpha));
+    const prev = lambda;
+    lambda =
+      L +
+      (1 - C) *
+        WGS84_F *
+        sinAlpha *
+        (sigma + C * sinSigma * (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+    if (Math.abs(lambda - prev) < 1e-12) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) return WGS84_AUTHALIC_R * haversineRad(lon1, lat1, lon2, lat2);
+  const uSq = (cosSqAlpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B)) / (WGS84_B * WGS84_B);
+  const A = 1 + (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+  const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+  const deltaSigma =
+    B *
+    sinSigma *
+    (cos2SigmaM +
+      (B / 4) *
+        (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM) -
+          (B / 6) * cos2SigmaM * (-3 + 4 * sinSigma * sinSigma) * (-3 + 4 * cos2SigmaM * cos2SigmaM)));
+  return WGS84_B * A * (sigma - deltaSigma);
 }
 
 function pointInRingLocal(px: number, py: number, ring: readonly (readonly [number, number])[]): boolean {
@@ -327,7 +449,8 @@ function isPointTuple(x: unknown): x is readonly [number, number] {
 }
 
 function encodeGeohashLocal(lon: number, lat: number, precision: number): string {
-  const prec = Math.max(1, Math.min(12, Math.trunc(precision)));
+  const rawPrec = Math.trunc(precision);
+  const prec = rawPrec <= 0 ? 12 : Math.min(12, rawPrec);
   let minLon = -180, maxLon = 180, minLat = -90, maxLat = 90;
   let isLon = true, bit = 0, ch = 0, out = "";
   while (out.length < prec) {
@@ -368,23 +491,41 @@ function decodeGeohashLocal(hash: string): readonly [number, number] {
   return Object.freeze([(minLon + maxLon) / 2, (minLat + maxLat) / 2] as const);
 }
 
-function formatWktLocal(geo: GeoKind, v: unknown): string {
+function formatWktLocal(geo: GeoKind, v: unknown): string | null {
   const fmtPt = (p: readonly [number, number]): string => `${p[0]} ${p[1]}`;
   const fmtRing = (r: readonly (readonly [number, number])[]): string => `(${r.map(fmtPt).join(",")})`;
   const fmtPoly = (p: readonly (readonly (readonly [number, number])[])[]): string => `(${p.map(fmtRing).join(",")})`;
   if (geo === "Geometry") {
-    if (v === null || v === undefined) return "GEOMETRYCOLLECTION EMPTY";
+    if (v === null || v === undefined) return null;
     const g = v as { readonly type: Exclude<GeoKind, "Geometry">; readonly coordinates: unknown };
     return formatWktLocal(g.type, g.coordinates);
   }
   switch (geo) {
     case "Point": return `POINT(${fmtPt(v as readonly [number, number])})`;
-    case "Ring": return `POLYGON(${fmtRing(v as readonly (readonly [number, number])[])})`;
-    case "LineString": return `LINESTRING${fmtRing(v as readonly (readonly [number, number])[])}`;
-    case "MultiPoint": return `MULTIPOINT${fmtRing(v as readonly (readonly [number, number])[])}`;
-    case "MultiLineString": return `MULTILINESTRING${fmtPoly(v as readonly (readonly (readonly [number, number])[])[])}`;
-    case "Polygon": return `POLYGON${fmtPoly(v as readonly (readonly (readonly [number, number])[])[])}`;
-    case "MultiPolygon": return `MULTIPOLYGON(${(v as readonly (readonly (readonly (readonly [number, number])[])[])[]).map(fmtPoly).join(",")})`;
+    case "Ring": {
+      const r = v as readonly (readonly [number, number])[];
+      return r.length === 0 ? "POLYGON()" : `POLYGON(${fmtRing(r)})`;
+    }
+    case "LineString": {
+      const ls = v as readonly (readonly [number, number])[];
+      return ls.length === 0 ? "LINESTRING()" : `LINESTRING${fmtRing(ls)}`;
+    }
+    case "MultiPoint": {
+      const mp = v as readonly (readonly [number, number])[];
+      return mp.length === 0 ? "MULTIPOINT()" : `MULTIPOINT${fmtRing(mp)}`;
+    }
+    case "MultiLineString": {
+      const mls = v as readonly (readonly (readonly [number, number])[])[];
+      return mls.length === 0 || mls.every((l) => l.length === 0) ? "MULTILINESTRING()" : `MULTILINESTRING${fmtPoly(mls)}`;
+    }
+    case "Polygon": {
+      const poly = v as readonly (readonly (readonly [number, number])[])[];
+      return poly.length === 0 || poly.every((r) => r.length === 0) ? "POLYGON()" : `POLYGON${fmtPoly(poly)}`;
+    }
+    case "MultiPolygon": {
+      const mp = v as readonly (readonly (readonly (readonly [number, number])[])[])[];
+      return mp.length === 0 ? "MULTIPOLYGON()" : `MULTIPOLYGON(${mp.map(fmtPoly).join(",")})`;
+    }
   }
 }
 
@@ -398,9 +539,10 @@ export function evalGeoLocal(op: GeoOp, args: readonly unknown[], argGeoKinds?: 
       return (args[0] as readonly [number, number])[0];
     case "lat":
       return (args[0] as readonly [number, number])[1];
+    case "distanceM":
+      return vincentyWgs84M(toNum(args[0]), toNum(args[1]), toNum(args[2]), toNum(args[3]));
     case "haversineM":
     case "greatCircleM":
-    case "distanceM":
       return WGS84_AUTHALIC_R * haversineRad(toNum(args[0]), toNum(args[1]), toNum(args[2]), toNum(args[3]));
     case "greatCircleAngle":
       return haversineRad(toNum(args[0]), toNum(args[1]), toNum(args[2]), toNum(args[3])) / DEG2RAD;
@@ -430,13 +572,13 @@ export function evalGeoLocal(op: GeoOp, args: readonly unknown[], argGeoKinds?: 
     case "wkt":
       return formatWktLocal(argGeoKinds?.[0] ?? "Point", args[0]);
     case "readWktPoint": {
-      const m = /^\s*POINT\s*\(\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*\)\s*$/i.exec(String(args[0]));
+      const m = /^\s*POINT\s*\(\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*\)\s*$/i.exec(String(args[0]));
       if (!m) fail("E-VALUE", `readWktPoint(): invalid WKT Point ${JSON.stringify(args[0])}.`);
       return Object.freeze([Number(m[1]), Number(m[2])] as const);
     }
     default:
       fail("E-UNSUPPORTED-LOCAL", `geo.${op}() requires ClickHouse server execution and is not supported in LocalFrame.`, {
-        suggestion: "Run this plan against a ClickHouse Connection, or use portable geo ops (point, lon, lat, haversineM, pointInPolygon, polygonAreaCartesian, geohashEncode, geohashDecode).",
+        suggestion: "Run this plan against a ClickHouse Connection, or use portable geo ops (point, lon, lat, distanceM, haversineM, pointInPolygon, polygonAreaCartesian, geohashEncode, geohashDecode).",
       });
   }
 }

@@ -117,8 +117,9 @@ import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type Doc
 import type { Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
-import { registerTableSemantics, tableSemantics } from "./semantics.ts";
-import { needsWireCast, quote as quoteIdent, userName, wireTypeText, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
+import { isGeoKind, isValidUtf8 } from "./dtype.ts";
+import { registerTableRTypes, registerTableSemantics, tableSemantics } from "./semantics.ts";
+import { needsWireCast, quote as quoteIdent, registerInlineHexCols, userName, wireTypeText, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { given, isPlainObject, takes } from "./takes.ts";
 import {
   HTTP_SESSION_PARAMS,
@@ -133,11 +134,50 @@ import {
   validateUserSettings,
   type TransportWriter,
 } from "./transport.ts";
-import { t, type RType, type TypeSpecImpl } from "./types.ts";
+import { irTypeText, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
 import { civilDate, instantWire, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
 
 const F = Object.freeze;
+const INLINE_UTF8_ENC = new TextEncoder();
+const INLINE_UTF8_DEC = new TextDecoder();
+
+function bytesToHexLower(b: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < b.byteLength; i++) out += b[i]!.toString(16).padStart(2, "0");
+  return out;
+}
+
+function formatGeoInlineValue(value: unknown, geoKind: string, colName: string): string {
+  if (geoKind === "Geometry") {
+    if (value === null || value === undefined) return "NULL";
+    if (typeof value !== "object" || Array.isArray(value) || !("type" in value) || !("coordinates" in value)) {
+      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (Geometry) expected { type, coordinates } or null.`);
+    }
+    const g = value as { readonly type: unknown; readonly coordinates: unknown };
+    if (typeof g.type !== "string" || !isGeoKind(g.type) || g.type === "Geometry") {
+      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} has invalid Geometry type ${JSON.stringify(g.type)}.`);
+    }
+    return formatGeoInlineValue(g.coordinates, g.type, colName);
+  }
+  const fmtPt = (p: unknown): string => {
+    if (!Array.isArray(p) || p.length !== 2) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${geoKind}) expected [lon, lat] point tuple.`);
+    return `(${formatInlineCell(p[0], t.Float64.rt, colName)},${formatInlineCell(p[1], t.Float64.rt, colName)})`;
+  };
+  const fmtSeq = (s: unknown): string => {
+    if (!Array.isArray(s)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${geoKind}) expected array of points.`);
+    return `[${s.map(fmtPt).join(",")}]`;
+  };
+  const fmtRings = (rs: unknown): string => {
+    if (!Array.isArray(rs)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${geoKind}) expected array of rings.`);
+    return `[${rs.map(fmtSeq).join(",")}]`;
+  };
+  if (geoKind === "Point") return fmtPt(value);
+  if (geoKind === "Ring" || geoKind === "LineString" || geoKind === "MultiPoint") return fmtSeq(value);
+  if (geoKind === "Polygon" || geoKind === "MultiLineString") return fmtRings(value);
+  if (!Array.isArray(value)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (MultiPolygon) expected array of polygons.`);
+  return `[${value.map(fmtRings).join(",")}]`;
+}
 /** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
 const makeQueryId = (): string => randomQueryId("chdf");
 
@@ -198,8 +238,12 @@ const isInstantLike = (v: unknown): v is { readonly ticks: bigint; readonly prec
 /** Format one cell of an `inline` / `loadTable` row inside `Array(Tuple(...))` using strict canonical validation (L8, S23). */
 export function formatInlineCell(value: unknown, rt: RType, colName: string): string {
   if (value === null || value === undefined) {
+    if (rt.kind === "geo" && rt.geo === "Geometry") return "NULL";
     if (!rt.nullable) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${rt.text}) is not Nullable.`);
     return "NULL";
+  }
+  if (rt.kind === "geo" && rt.geo) {
+    return formatGeoInlineValue(value, rt.geo, colName);
   }
   if (rt.kind === "array") {
     if (!Array.isArray(value)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected an array.`);
@@ -270,12 +314,15 @@ export function formatInlineCell(value: unknown, rt: RType, colName: string): st
   } else if (rt.kind === "time" && isInstantLike(value)) {
     value = value.toISOString();
   } else if (rt.kind === "string" && value instanceof Uint8Array) {
-    value = new TextDecoder().decode(value);
+    if (value.byteLength > 0 && !isValidUtf8(value)) {
+      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} contains non-UTF-8 binary Uint8Array bytes outside a top-level String/FixedString column; use externalTable() or insert({ format: "arrow" }).`);
+    }
+    value = INLINE_UTF8_DEC.decode(value);
   }
   const canon = canonical(value, rt, `inline column ${JSON.stringify(colName)}`);
   if (canon === null) return "NULL";
   if (typeof canon !== "string") return `[${canon.map((el) => (el === null ? "NULL" : String(el))).join(",")}]`;
-  if (/^(int|float|decimal|bool)$/.test(rt.kind)) return canon;
+  if (/^(int|float|decimal|bool|h3)$/.test(rt.kind)) return canon;
   if (rt.kind === "time") return tupleString(instantWire(BigInt(canon), rt.precision ?? 0));
   if (rt.kind === "date") return tupleString(civilDate(BigInt(canon)).text);
   return tupleString(canon);
@@ -1645,15 +1692,26 @@ export function buildConnection(
     });
   };
 
+  const hasCustomRt = (rt: RType): boolean =>
+    rt.kind === "h3" || Boolean(rt.brand) || Boolean(rt.item && hasCustomRt(rt.item)) || Boolean(rt.key && hasCustomRt(rt.key)) || Boolean(rt.elements?.some(hasCustomRt));
+
   const finalizeResultTable = async (frame: Fr, tbl: ResultTable): Promise<ResultTable> => {
     const sem = { facts: factsOf(frame), proof: proofOf(frame) };
     registerTableSemantics(tbl, sem);
+    let rtypes: Map<string, RType> | undefined;
+    for (const c of frame.cols) {
+      if (hasCustomRt(c.rt)) (rtypes ??= new Map()).set(c.name, c.rt);
+    }
+    if (rtypes) registerTableRTypes(tbl, rtypes);
     const out = await applyResultPlugins(tbl);
     if (out !== tbl && !tableSemantics(out)) {
       const sameNames =
         out.columns.length === tbl.columns.length &&
         out.columns.every((c, i) => c.name === tbl.columns[i]!.name);
-      if (sameNames) registerTableSemantics(out, sem);
+      if (sameNames) {
+        registerTableSemantics(out, sem);
+        if (rtypes) registerTableRTypes(out, rtypes);
+      }
     }
     return out;
   };
@@ -3573,17 +3631,44 @@ export function buildConnection(
           if (!spec || typeof spec !== "object" || !("rt" in spec)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} needs a type from t.`);
           const clean = userName(colName, "A column");
           cols.push(Object.freeze({ name: clean, rt: spec.rt }));
-          colPairs.push(Object.freeze([clean, spec.text] as const));
+          colPairs.push(Object.freeze([clean, irTypeText(spec.rt)] as const));
+        }
+        const hexCols = new Set<string>();
+        for (const c of cols) {
+          if (c.rt.kind !== "string") continue;
+          for (let idx = 0; idx < rows.length; idx++) {
+            const r = rows[idx];
+            if (r !== null && typeof r === "object" && !Array.isArray(r) && Object.hasOwn(r, c.name)) {
+              const v = (r as Record<string, unknown>)[c.name];
+              if (v instanceof Uint8Array && v.byteLength > 0 && !isValidUtf8(v)) {
+                hexCols.add(c.name);
+                break;
+              }
+            }
+          }
         }
         const formattedRows = rows.map((r, idx) => {
           if (r === null || typeof r !== "object" || Array.isArray(r)) fail("E-TYPE", `Inline row ${idx} must be an object.`);
           const obj = r as Record<string, unknown>;
-          return `(${cols.map((c) => formatInlineCell(Object.hasOwn(obj, c.name) ? obj[c.name] : undefined, c.rt, c.name)).join(",")})`;
+          return `(${cols.map((c) => {
+            const rawVal = Object.hasOwn(obj, c.name) ? obj[c.name] : undefined;
+            if (hexCols.has(c.name)) {
+              if (rawVal === null || rawVal === undefined) {
+                if (!c.rt.nullable) fail("E-TYPE", `Inline column ${JSON.stringify(c.name)} (${c.rt.text}) is not Nullable.`);
+                return "NULL";
+              }
+              const bytes = rawVal instanceof Uint8Array ? rawVal : typeof rawVal === "string" ? INLINE_UTF8_ENC.encode(rawVal) : fail("E-TYPE", `Inline column ${JSON.stringify(c.name)} (${c.rt.text}) expected string or Uint8Array.`);
+              return tupleString(bytesToHexLower(bytes));
+            }
+            return formatInlineCell(rawVal, c.rt, c.name);
+          }).join(",")})`;
         });
         const pName = `inline_${inlineSeq++}`;
         const tupleArrayLiteral = `[${formattedRows.join(",")}]`;
+        const inlineNode: PlanNode = Object.freeze({ kind: "inline", param: pName, columns: Object.freeze(colPairs) });
+        if (hexCols.size > 0) registerInlineHexCols(inlineNode, hexCols);
         return sourceFrame(
-          { kind: "inline", param: pName, columns: Object.freeze(colPairs) },
+          inlineNode,
           cols,
           new Map([[pName, tupleArrayLiteral]]),
           exec,

@@ -26,7 +26,8 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
-import type { TypeSpecImpl } from "./types.ts";
+import { registerTableRTypes } from "./semantics.ts";
+import type { RType, TypeSpecImpl } from "./types.ts";
 
 export type ColumnBuilder = (info: ResultColumn, values: readonly unknown[]) => ColumnInit;
 
@@ -699,10 +700,21 @@ export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unkn
         return coerceNestedValue(raw, geoWireDtype(base.geo), colName);
       }
       if (raw === null || raw === undefined) return null;
-      if (typeof raw !== "object" || Array.isArray(raw)) {
+      let objVal: unknown = raw;
+      if (typeof raw === "string") {
+        const s = raw.trim();
+        if (s === "" || s === "null") return null;
+        try {
+          objVal = JSON.parse(s);
+        } catch {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid JSON for Geometry ${JSON.stringify(raw)}.`);
+        }
+        if (objVal === null) return null;
+      }
+      if (typeof objVal !== "object" || objVal === null || Array.isArray(objVal)) {
         fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Geometry object { type, coordinates } or null.`);
       }
-      const g = raw as { readonly type?: unknown; readonly coordinates?: unknown };
+      const g = objVal as { readonly type?: unknown; readonly coordinates?: unknown };
       if (typeof g.type !== "string" || !isGeoKind(g.type) || g.type === "Geometry") {
         fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid Geometry type tag ${JSON.stringify(g.type)}.`);
       }
@@ -1117,6 +1129,25 @@ export function resolveSchemaSpec(spec: SchemaSpec): readonly ResultColumn[] {
   });
 }
 
+function hasCustomRType(rt: RType): boolean {
+  if (rt.kind === "h3" || Boolean(rt.brand)) return true;
+  if (rt.item && hasCustomRType(rt.item)) return true;
+  if (rt.key && hasCustomRType(rt.key)) return true;
+  if (rt.elements?.some(hasCustomRType)) return true;
+  return false;
+}
+
+function attachSchemaRTypes(tbl: Table<DynamicSchema>, spec: SchemaSpec): Table<DynamicSchema> {
+  let map: Map<string, RType> | undefined;
+  for (const [name, raw] of Object.entries(spec)) {
+    if (isTypeSpec(raw) && hasCustomRType(raw.rt)) {
+      (map ??= new Map()).set(name, raw.rt);
+    }
+  }
+  if (map) registerTableRTypes(tbl, map);
+  return tbl;
+}
+
 export function buildTableFromRawColumns(
   names: readonly string[],
   rawCols: readonly (readonly unknown[])[],
@@ -1136,7 +1167,7 @@ export function buildTableFromRawColumns(
       }
       return buildCol(info, coerced);
     });
-    return new TableImpl(numRows, inits, LOCAL_IO_META) as unknown as Table<DynamicSchema>;
+    return attachSchemaRTypes(new TableImpl(numRows, inits, LOCAL_IO_META) as unknown as Table<DynamicSchema>, options.columns);
   }
 
   const inits = names.map((name, idx) => {
@@ -1204,7 +1235,7 @@ export function rowsToTable(
     for (let c = 0; c < numCols; c++) {
       inits[c] = buildCol(infos[c]!, coerced[c]!);
     }
-    return new TableImpl(n, inits, LOCAL_IO_META) as unknown as Table<DynamicSchema>;
+    return attachSchemaRTypes(new TableImpl(n, inits, LOCAL_IO_META) as unknown as Table<DynamicSchema>, options.columns);
   }
 
   const names: string[] = [];

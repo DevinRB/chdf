@@ -5,12 +5,12 @@
 --   scan(chdf, issues)
 --     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
 --     .assign(lon: -122.4194:Float64.add(number.cast(Float64).mul(0.0001:Float64)), lat: 37.7749:Float64)
---     .filter(lon.isFinite().and(lat.isFinite()).and(lon.ge(-180:Float64)).and(lon.le(180:Float64)).and(lat.ge(-90:Float64)).and(lat.le(90:Float64)))
+--     .filter(case([lon.cast(Float64).isFinite().and(lat.cast(Float64).isFinite()).and(lon.cast(Float64).ge(-180:Float64)).and(lon.cast(Float64).le(180:Float64)).and(lat.cast(Float64).ge(-90:Float64)).and(lat.cast(Float64).le(90:Float64)).isNull(), 'false':Bool], else: lon.cast(Float64).isFinite().and(lat.cast(Float64).isFinite()).and(lon.cast(Float64).ge(-180:Float64)).and(lon.cast(Float64).le(180:Float64)).and(lat.cast(Float64).ge(-90:Float64)).and(lat.cast(Float64).le(90:Float64))))
 --     .select(number: number, title: title, decay_w: geo('haversineM', lon, lat, -122.4194:Float64, 37.7749:Float64).cast(Float64).neg().div(5000:Float64).exp().round(decimals: 6))
 --     .sortBy(number.asc())
 --     .limit(5)
--- plan 9721b6d8ad64894ecff6e56b9d78aac4
-SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, roundBankers(exp((toFloat64(negate(toFloat64((2.0 * 6371007.180918475 * asin(least(1.0, sqrt(pow(sin(radians(toFloat64({_chdf_p3:Float64}) - toFloat64({_chdf_p3:Float64})) / 2.0), 2) + cos(radians(toFloat64({_chdf_p3:Float64}))) * cos(radians(toFloat64({_chdf_p3:Float64}))) * pow(sin(radians(toFloat64({_chdf_p1:Float64}) - toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})))) / 2.0), 2)))))))) / toFloat64({_chdf_p8:Float64}))), {_chdf_p9:Int8}) AS `decay_w` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (((((isFinite(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64}))) AND isFinite({_chdf_p3:Float64})) AND (({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})) >= {_chdf_p4:Float64})) AND (({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})) <= {_chdf_p5:Float64})) AND ({_chdf_p3:Float64} >= {_chdf_p6:Float64})) AND ({_chdf_p3:Float64} <= {_chdf_p7:Float64})) ORDER BY _chdf_0.`number` ASC NULLS LAST LIMIT 5
+-- plan c853ea197110af1ec168dfac4dc0c379
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, roundBankers(exp((toFloat64(negate(toFloat64((2.0 * 6371007.180918475 * asin(least(1.0, sqrt(pow(sin(radians(toFloat64({_chdf_p3:Float64}) - toFloat64({_chdf_p3:Float64})) / 2.0), 2) + cos(radians(toFloat64({_chdf_p3:Float64}))) * cos(radians(toFloat64({_chdf_p3:Float64}))) * pow(sin(radians(toFloat64({_chdf_p1:Float64}) - toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})))) / 2.0), 2)))))))) / toFloat64({_chdf_p9:Float64}))), {_chdf_p10:Int8}) AS `decay_w` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND ifNull((((((isFinite(toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})))) AND isFinite(toFloat64({_chdf_p3:Float64}))) AND (toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64}))) >= {_chdf_p4:Float64})) AND (toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64}))) <= {_chdf_p5:Float64})) AND (toFloat64({_chdf_p3:Float64}) >= {_chdf_p6:Float64})) AND (toFloat64({_chdf_p3:Float64}) <= {_chdf_p7:Float64})), {_chdf_p8:Bool}) ORDER BY _chdf_0.`number` ASC NULLS LAST LIMIT 5
 -- _chdf_p0 String = "open"
 -- _chdf_p1 Float64 = "-122.4194"
 -- _chdf_p2 Float64 = "0.0001"
@@ -19,8 +19,9 @@ SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, roundBankers(ex
 -- _chdf_p5 Float64 = "180"
 -- _chdf_p6 Float64 = "-90"
 -- _chdf_p7 Float64 = "90"
--- _chdf_p8 Float64 = "5000"
--- _chdf_p9 Int8 = "6"
+-- _chdf_p8 Bool = "false"
+-- _chdf_p9 Float64 = "5000"
+-- _chdf_p10 Int8 = "6"
 -- on the fixture:
 --   number	title	decay_w
 --   3	E1: Namespaces and completion	0.99474

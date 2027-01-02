@@ -562,14 +562,41 @@ function model(
   const overlays = new Map(declared);
   if (more !== undefined) for (const [table, roles] of overlaid(more, tables)) overlays.set(table, [...(overlays.get(table) ?? []), ...roles]);
   const resolvedDicts = dictionaries.length ? buildResolvedDictionaries(dictionaries) : undefined;
+function applyH3SchemeBrand(cols: readonly Col[], tableRoles: TableRoles, overlays?: readonly Roles[]): readonly Col[] {
+  const schemes = new Map<string, string | null>();
+  const record = (roles?: Roles): void => {
+    if (!roles?.identifiers) return;
+    for (const [col, spec] of roles.identifiers) {
+      if (spec === null || ("enabled" in spec && spec.enabled === false)) {
+        schemes.set(col, null);
+      } else if ("scheme" in spec && typeof spec.scheme === "string") {
+        schemes.set(col, spec.scheme);
+      }
+    }
+  };
+  record(tableRoles.inferred);
+  record(tableRoles.annotated);
+  if (overlays) for (const o of overlays) record(o);
+  let changed = false;
+  const out = cols.map((c) => {
+    if (c.rt.kind === "int" && c.rt.bits === 64 && !c.rt.signed && schemes.get(c.name) === "h3") {
+      changed = true;
+      return Object.freeze({ name: c.name, rt: Object.freeze({ ...c.rt, kind: "h3" as const, brand: "h3" }) });
+    }
+    return c;
+  });
+  return changed ? Object.freeze(out) : cols;
+}
+
   const parsedVersion = parseClickHouseVersion(serverVersion);
   const db = Object.create(null) as Record<string, Record<string, Table>>;
   const sources = new Map<string, readonly Col[]>();
   for (const table of tables) {
     const over = overlays.get(table);
-    // The columns are the key the roles are kept by, so a table with an overlay has an array of its own.
-    const cols = over ? Object.freeze([...table.cols]) : table.cols;
-    if (over) {
+    // The columns are the key the roles are kept by, so a table with an overlay or h3 scheme upgrade gets an array of its own.
+    const brandedCols = applyH3SchemeBrand(table.cols, table.roles, over);
+    const cols = over && brandedCols === table.cols ? Object.freeze([...table.cols]) : brandedCols;
+    if (over || brandedCols !== table.cols) {
       const why = declareRoles(cols, table.names, table.roles, over);
       if (why) {
         const missingMatch = /^role references missing column ("(?:[^"\\]|\\.)*")$/.exec(why);

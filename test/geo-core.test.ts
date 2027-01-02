@@ -145,7 +145,6 @@ function makeGeoSnapshot(serverVersion: string | undefined): CatalogSnapshot {
         "h3PolygonToCells",
         "lengthSpheroid",
         "exteriorRing",
-        "groupPolygonUnion",
       ].map((n) => build.fnName(n)),
       aggregate: ["groupPolygonUnion"].map((n) => build.fnName(n)),
       combinators: [],

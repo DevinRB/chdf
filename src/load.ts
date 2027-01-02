@@ -14,13 +14,13 @@
 // in both directions.
 
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
-import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName } from "./classify.ts";
+import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName, typeText } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, WINDOW_FUNNEL_MODES, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, IR_JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
 import { GEO_OPS, isGeoOp, type GeoOp } from "./geo-ops.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
-import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
+import { enumOf, irTypeText, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
 
 /**
@@ -76,7 +76,9 @@ function splitTypeArgs(inside: string): string[] {
 export function typeOf(text: unknown): RType {
   if (typeof text !== "string" || illFormed(text)) return refuse("type string is not valid UTF-8");
   const made = specOfText(text);
-  return made?.text === text ? made.rt : t.opaque(text).rt;
+  return made && typeof made === "object" && "rt" in made && (made.text === text || irTypeText(made.rt) === text)
+    ? made.rt
+    : t.opaque(text).rt;
 }
 
 /** Parse a ClickHouse type name (e.g. `'Float64'`, `'Decimal(18, 4)'`) into a `TypeSpecImpl`, or `undefined` if invalid. */
@@ -86,7 +88,7 @@ export function parseTypeSpec(text: string): TypeSpecImpl | undefined {
   const isSpec = (x: unknown): x is TypeSpecImpl =>
     x !== null && typeof x === "object" && "rt" in x && typeof (x as TypeSpecImpl).text === "string";
   const direct = specOfText(trimmed);
-  if (isSpec(direct) && direct.text === trimmed) return direct;
+  if (isSpec(direct) && (direct.text === trimmed || irTypeText(direct.rt) === trimmed)) return direct;
   // Tolerate missing space after commas outside single quotes (e.g. 'Decimal(18,4)' or 'DateTime64(3,\'UTC\')').
   let normalized = "";
   let inQuote = false;
@@ -106,7 +108,7 @@ export function parseTypeSpec(text: string): TypeSpecImpl | undefined {
   }
   if (normalized === trimmed) return undefined;
   const retry = specOfText(normalized);
-  return isSpec(retry) && retry.text === normalized ? retry : undefined;
+  return isSpec(retry) && (retry.text === normalized || irTypeText(retry.rt) === normalized) ? retry : undefined;
 }
 
 /** The type `t` builds with exactly this text, wrappers and all: `Nullable`, `LowCardinality`, `Array`, `Map`, and `Tuple` around the rest. */
@@ -138,21 +140,26 @@ function specOfText(text: string): TypeSpecImpl | undefined {
   if (name === "Tuple") {
     const parts = splitTypeArgs(inside);
     let named = false;
-    const canonParts: string[] = [];
+    const sqlParts: string[] = [];
+    const irParts: string[] = [];
     const elemNames: (string | undefined)[] = [];
     const items: (TypeSpecImpl | undefined)[] = parts.map((part) => {
       const fm = /^([A-Za-z_][A-Za-z0-9_]*) (.+)$/s.exec(part);
       if (fm) {
         const inner = specOfText(fm[2]!);
-        if (inner && inner.text === fm[2]) {
+        if (inner && (inner.text === fm[2] || irTypeText(inner.rt) === fm[2])) {
           named = true;
-          canonParts.push(`${fm[1]!} ${inner.text}`);
+          sqlParts.push(`${fm[1]!} ${inner.text}`);
+          irParts.push(`${fm[1]!} ${irTypeText(inner.rt)}`);
           elemNames.push(fm[1]!);
           return inner;
         }
       }
       const inner = specOfText(part);
-      if (inner) canonParts.push(inner.text);
+      if (inner) {
+        sqlParts.push(inner.text);
+        irParts.push(irTypeText(inner.rt));
+      }
       elemNames.push(undefined);
       return inner;
     });
@@ -160,8 +167,11 @@ function specOfText(text: string): TypeSpecImpl | undefined {
     const made = call(...items);
     if (!made) return undefined;
     if (!named) return made;
-    const canon = `Tuple(${canonParts.join(", ")})`;
-    return canon === text ? Object.freeze({ text, rt: Object.freeze({ ...made.rt, text, elementNames: Object.freeze(elemNames) }) }) : undefined;
+    const sqlCanon = `Tuple(${sqlParts.join(", ")})`;
+    const irCanon = `Tuple(${irParts.join(", ")})`;
+    return sqlCanon === text || irCanon === text
+      ? Object.freeze({ text: sqlCanon, rt: Object.freeze({ ...made.rt, text: sqlCanon, elementNames: Object.freeze(elemNames) }) })
+      : undefined;
   }
   if (/^Enum(8|16)$/.test(name)) {
     const members: [string, number][] = [];
@@ -170,6 +180,14 @@ function specOfText(text: string): TypeSpecImpl | undefined {
     try {
       // A label or a number twice, numbers out of order or past the width: no Enum the server writes.
       return MEMBER.lastIndex === inside.length ? enumOf(members, name === "Enum8" ? 8 : 16) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (name === "JSON") {
+    try {
+      const checked = typeText(text);
+      return Object.freeze({ text: checked, rt: Object.freeze({ kind: "json" as const, nullable: false, text: checked }) });
     } catch {
       return undefined;
     }
@@ -189,7 +207,7 @@ function specOfText(text: string): TypeSpecImpl | undefined {
  */
 function read(text: string, rt: RType): unknown {
   const digits = (most: number): boolean => new RegExp(`^-?\\d{1,${most}}$`).test(text);
-  if (rt.kind === "int" && digits(78)) return BigInt(text);
+  if ((rt.kind === "int" || rt.kind === "h3") && digits(78)) return BigInt(text);
   if (rt.kind === "float") return Number(text);
   if (rt.kind === "bool") return text === "true" || (text !== "false" && text);
   if (rt.kind === "date" && digits(7)) return new Date(Number(text) * 86_400_000).toISOString().slice(0, 10);
@@ -519,6 +537,16 @@ export const TABLES: readonly Record<string, Shape>[] = [
             todo.push([pair[1], baseVal, valRt.nullable]);
             todo.push([pair[0], keyRt, false]);
           }
+        } else if (rt.kind === "geo" && rt.geo && rt.geo !== "Geometry") {
+          const ptRt: RType = { kind: "tuple", nullable: false, text: "Tuple(Float64, Float64)", elements: [t.Float64.rt, t.Float64.rt] };
+          const ringRt: RType = { kind: "array", nullable: false, text: "Array(Tuple(Float64, Float64))", item: ptRt };
+          const polyRt: RType = { kind: "array", nullable: false, text: "Array(Array(Tuple(Float64, Float64)))", item: ringRt };
+          const wireRt: RType =
+            rt.geo === "Point" ? ptRt
+            : rt.geo === "Ring" || rt.geo === "LineString" || rt.geo === "MultiPoint" ? ringRt
+            : rt.geo === "Polygon" || rt.geo === "MultiLineString" ? polyRt
+            : { kind: "array", nullable: false, text: "Array(Array(Array(Tuple(Float64, Float64))))", item: polyRt };
+          todo.push([val, wireRt, false]);
         } else if (SCALAR_LIT.test(rt.kind) && rt.text) {
           if (typeof val !== "string") return refuse(`expected a string for ${rt.text} literal`);
           if (canonical(read(val, rt), rt) !== val) return refuse(`${show(val)} is not a valid canonical ${rt.text} literal`);
@@ -1003,7 +1031,10 @@ function held(plan: Plan, allowed: ReadonlySet<string>): void {
     const node = value as { kind?: unknown; fn?: string };
     if (node.kind === "raw" || node.kind === "rawQuery") refuse("raw SQL fragments are forbidden in safe mode");
     if (node.kind === "call" || node.kind === "aggCall") {
-      if (!(node.kind === "call" && node.fn === "tuple") && !allowed.has(node.fn!)) refuse(`function ${node.fn} is not in allowFunctions`);
+      const builtinSafeCall =
+        (node.kind === "call" && node.fn === "tuple") ||
+        (node.kind === "aggCall" && node.fn === "MVTEncode");
+      if (!builtinSafeCall && !allowed.has(node.fn!)) refuse(`function ${node.fn} is not in allowFunctions`);
       allowedCalls.add(value);
     }
     for (const part of Object.values(value)) todo.push(part);

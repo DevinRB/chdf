@@ -162,9 +162,9 @@ test("L10 [fixture]: (#783) pure-JS WKB/EWKB (LE/BE, Z/M/ZM, SRID), WKT/EWKT, Ge
   const expanded = slippyTileBbox(12, 655, 1583, 64 / 4096);
   assert.ok(expanded[0] < minLon && expanded[1] < minLat && expanded[2] > maxLon && expanded[3] > maxLat);
 
-  // geoBboxFilter covering & points + antimeridian split
+  // geoBboxFilter covering & points + antimeridian split (including stored antimeridian bboxes)
   const covStd = geoBboxFilter([-123, 37, -122, 38]);
-  assert.ok(Array.isArray(covStd.$and) && covStd.$and.length === 4);
+  assert.ok(Array.isArray(covStd.$and) && covStd.$and.length === 3 && "$or" in covStd.$and[0]!);
   const covAm = geoBboxFilter([170, -20, -170, 20]);
   assert.ok(Array.isArray(covAm.$and) && "$or" in covAm.$and[0]!);
   const ptsAm = geoBboxFilter([170, -20, -170, 20], { mode: "points", lonColumn: "lon", latColumn: "lat" });

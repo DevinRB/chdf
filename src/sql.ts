@@ -27,8 +27,14 @@ import { IR_VERSION, canonicalText, planHash, type PlanNode, type SampleSpec } f
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, arrayOf, containsFloat, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, t, tupleHasNullable, unionColType, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, arrayOf, containsFloat, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, sqlTypeText, t, tupleHasNullable, unionColType, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
+
+const INLINE_HEX_COLS = /* @__PURE__ */ new WeakMap<PlanNode, ReadonlySet<string>>();
+/** Register inline table columns whose wire tuple carries hex-encoded binary bytes decoded via `unhex()`. */
+export function registerInlineHexCols(node: PlanNode, cols: ReadonlySet<string>): void {
+  if (cols.size > 0) INLINE_HEX_COLS.set(node, cols);
+}
 
 const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
 const sampleNum = (n: number): string => {
@@ -1206,8 +1212,29 @@ class Printer {
     }
     if (node.kind === "inline") {
       const cols = this.bound.seen.frames.get(node) ?? [];
-      const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeText(typeStr)).join(", ")}))`;
-      const selectCols = node.columns.map(([colName], i) => `${i ? ", " : ""}_r.${i + 1} AS ${quote(colName)}`).join("");
+      const hexCols = INLINE_HEX_COLS.get(node);
+      const tupleType = `Array(Tuple(${node.columns
+        .map(([colName, typeStr]) => {
+          const sqlT = typeText(sqlTypeText(typeStr));
+          if (hexCols?.has(colName)) {
+            return sqlT.startsWith("Nullable(") ? "Nullable(String)" : "String";
+          }
+          return sqlT;
+        })
+        .join(", ")}))`;
+      const selectCols = node.columns
+        .map(([colName, typeStr], i) => {
+          const field = `_r.${i + 1}`;
+          let exprSql = field;
+          if (hexCols?.has(colName)) {
+            const sqlT = typeText(sqlTypeText(typeStr));
+            const baseT = sqlT.replace(/^Nullable\((.*)\)$/, "$1");
+            const unhexExpr = `unhex(${field})`;
+            exprSql = baseT.startsWith("FixedString(") ? `CAST(${unhexExpr} AS ${sqlT})` : unhexExpr;
+          }
+          return `${i ? ", " : ""}${exprSql} AS ${quote(colName)}`;
+        })
+        .join("");
       const source = span(at, `(SELECT ${selectCols} FROM (SELECT arrayJoin(${slot(node.param, tupleType)}) AS _r))`);
       return this.#open(source, keepCols(cols), at);
     }
@@ -3033,8 +3060,9 @@ class Printer {
     switch (node.kind) {
       case "lit": {
         const rt = nodeType.get(node) ?? ANY;
+        const sqlNodeType = sqlTypeText(node.type);
         if (node.value === null) {
-          const base = nullable(rt, false).text || node.type.replace(/^Nullable\((.*)\)$/, "$1");
+          const base = sqlTypeText(nullable(rt, false).text) || sqlNodeType.replace(/^Nullable\((.*)\)$/, "$1");
           return { sql: `CAST(NULL AS ${typeText(`Nullable(${base})`)})`, rt: nullable(rt, true) };
         }
         if (enumAsString && rt.kind === "enum") {
@@ -3047,8 +3075,8 @@ class Printer {
         ) {
           return { sql: this.#compositeLit(node.value, rt), rt };
         }
-        const type = slotType(node.type);
-        return { sql: stated(this.#litParam(type, node.value), node.type, type, compared), rt };
+        const type = slotType(sqlNodeType);
+        return { sql: stated(this.#litParam(type, node.value), sqlNodeType, type, compared), rt };
       }
       case "param": {
         const { type, rt } = this.bound.user.get(node.name) ?? defect(node.name);
@@ -3320,8 +3348,9 @@ class Printer {
       case "geo": {
         const spec = GEO_OPS[node.op];
         const compiled = node.args.map((a, i) => this.expr(a, below(at, "args", i), stage));
-        const anyNull = compiled.some((c) => c.rt.nullable);
-        const emitted = emitGeoSql(node.op, compiled.map((c) => c.sql));
+        const nullableArgs = compiled.map((c) => c.rt.nullable);
+        const anyNull = nullableArgs.some(Boolean);
+        const emitted = emitGeoSql(node.op, compiled.map((c) => c.sql), nullableArgs);
         const outRt = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip|h3)$/.test(spec.ret.kind)
           ? nullable(spec.ret, anyNull)
           : spec.ret;
@@ -3333,15 +3362,17 @@ class Printer {
         // use `accurateCast` so out-of-range values fail loudly rather than wrapping silently (A18).
         const arg = this.expr(node.arg, below(at, "arg"), stage);
         const target = nodeType.get(node);
+        const sqlTo = sqlTypeText(node.to);
         const resNull = arg.rt.nullable || (target?.nullable ?? false);
         const wrapNull = (sql: Frag): Frag => (resNull && !arg.rt.nullable ? ["toNullable(", sql, ")"] : sql);
-        if (arg.rt.kind === "enum" && node.to === "String") return { sql: wrapNull(["toString(", arg.sql, ")"]), rt: nullable(t.String.rt, resNull) };
-        if (arg.rt.kind === "decimal" && widenedType(arg.rt).text === node.to && !target?.nullable) {
+        if (arg.rt.kind === "enum" && sqlTo === "String") return { sql: wrapNull(["toString(", arg.sql, ")"]), rt: nullable(t.String.rt, resNull) };
+        if (arg.rt.kind === "decimal" && widenedType(arg.rt).text === sqlTo && !target?.nullable) {
           const rt = widenedType(arg.rt);
           return { sql: [`toDecimal${magnitude(rt) + 1}(`, arg.sql, `, ${u8(rt.scale ?? 0)})`], rt };
         }
-        if (/int|float/.test(arg.rt.kind) && widenedType(arg.rt).text === node.to && !target?.nullable) {
-          return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
+        if (/int|float/.test(arg.rt.kind) && widenedType(arg.rt).text === sqlTo && !target?.nullable) {
+          const outRt = target?.kind === "h3" ? nullable(target, arg.rt.nullable) : nullable((t as unknown as Record<string, { readonly rt: RType }>)[sqlTo]!.rt, arg.rt.nullable);
+          return { sql: [`to${sqlTo}(`, arg.sql, ")"], rt: outRt };
         }
         if (!target) return defect(`cast target ${node.to}`);
         if (arg.rt.kind === "geo" && target.kind === "geo") {

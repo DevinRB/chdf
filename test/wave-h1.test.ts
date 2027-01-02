@@ -490,7 +490,7 @@ describe("Wave H1 (#800): tenantRlsPlugin, camelCasePlugin, and unified executio
       await assert.rejects(
         () =>
           orders
-            .assign((r: any) => ({ bad_geo: geo.point(r.amount.add(badScalar), lit(0, t.Float64)) }))
+            .assign((r: any) => ({ bad_geo: geo.point(r.amount.add(badScalar).fillNull(0), lit(0, t.Float64)) }))
             .collect(),
         { code: "E-ROLE" },
       );
