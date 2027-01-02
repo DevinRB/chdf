@@ -3379,7 +3379,7 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
   return out;
 }
 
-const SCALAR_DICT_ATTR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip|any)$/;
+const SCALAR_DICT_ATTR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip|h3|any)$/;
 
 /** Validate one key expression against a dictionary's declared key type (O-20, decision 0111). */
 function checkDictKey(keyEx: Ex, spec: { readonly name: string; readonly typeText: string; readonly rt: RType }, fullName: string): void {

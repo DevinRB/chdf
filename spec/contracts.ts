@@ -7874,6 +7874,7 @@ export interface StaticSealBundle {
   readonly bundleHash: string;
   readonly signature?: ManifestSignature;
   readonly generatedAt?: string;
+  readonly receipt?: unknown;
 }
 
 /** Options for `createStaticSealedClient()` in `@chdf/chdf/sealed` (compiler-free, Arrow-free, Node-free; ADR 0249). */
@@ -9825,7 +9826,7 @@ export interface SummarizeSpec<
   readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
   readonly limit?: number;
   readonly offset?: number;
-  readonly cursor?: Readonly<Record<string, BindValue>>;
+  readonly cursor?: string | Readonly<Record<string, BindValue>>;
   readonly totals?: boolean;
   readonly compare?: CompareSpec;
 }
@@ -9851,7 +9852,7 @@ export interface RollupSpec<S extends Schema = Schema, D extends string = string
   readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
   readonly limit?: number;
   readonly offset?: number;
-  readonly cursor?: Readonly<Record<string, BindValue>>;
+  readonly cursor?: string | Readonly<Record<string, BindValue>>;
   readonly totals?: boolean;
   readonly compare?: CompareSpec;
 }
@@ -9879,7 +9880,7 @@ export interface AnalyticalRequest {
   )[];
   readonly limit?: number;
   readonly offset?: number;
-  readonly cursor?: Readonly<Record<string, BindValue>>;
+  readonly cursor?: string | Readonly<Record<string, BindValue>>;
   readonly totals?: boolean;
   readonly compare?: { readonly shift: string; readonly suffix?: string };
 }

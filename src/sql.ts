@@ -35,6 +35,9 @@ const INLINE_HEX_COLS = /* @__PURE__ */ new WeakMap<PlanNode, ReadonlySet<string
 export function registerInlineHexCols(node: PlanNode, cols: ReadonlySet<string>): void {
   if (cols.size > 0) INLINE_HEX_COLS.set(node, cols);
 }
+export function getInlineHexCols(node: PlanNode): ReadonlySet<string> | undefined {
+  return INLINE_HEX_COLS.get(node);
+}
 
 const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
 const sampleNum = (n: number): string => {
@@ -722,7 +725,7 @@ const SAFE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const LITERAL = /^(null|true|false|nan|inf)$/i;
 
 /** The kinds of a single value, which a comparison and a hash tell apart alike once a float is its S5 key. */
-const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
+const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip|h3)$/;
 
 /**
  * `x IN l` of a bound list, or of the empty list, which is sent as one (S27). Beside an argument that can be NULL the server's `IN`
@@ -3351,7 +3354,7 @@ class Printer {
         const nullableArgs = compiled.map((c) => c.rt.nullable);
         const anyNull = nullableArgs.some(Boolean);
         const emitted = emitGeoSql(node.op, compiled.map((c) => c.sql), nullableArgs);
-        const outRt = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip|h3)$/.test(spec.ret.kind)
+        const outRt = SCALAR.test(spec.ret.kind)
           ? nullable(spec.ret, anyNull)
           : spec.ret;
         return emitted.uint8Bool ? { sql: emitted.sql, rt: outRt, uint8Bool: true } : { sql: emitted.sql, rt: outRt };

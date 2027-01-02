@@ -14,7 +14,7 @@ import type {
 import { fail } from "./errors.ts";
 import type { ColumnDomainProof, Proof } from "./evidence.ts";
 import type { Node, Scope, SortKey } from "./expr.ts";
-import { getExternalTableNode } from "./sql.ts";
+import { getExternalTableNode, sourceKey } from "./sql.ts";
 import type { Named, PlanNode } from "./plan.ts";
 import { RENAME_COLUMNS, TableImpl, type ColumnInit } from "./result.ts";
 import { step, type Facts } from "./roles.ts";
@@ -23,10 +23,12 @@ import { registerTableSemantics, tableSemantics } from "./semantics.ts";
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RLS_PARAM_PREFIX = "_chdf_rls_";
 
-/** @internal Metadata attached to `tenantRlsPlugin()` instances for `connect.ts` insert ordering and `exec()` fail-closed guard. */
+/** @internal Metadata attached to `tenantRlsPlugin()` instances for `connect.ts` insert ordering and `exec()`/`loadTable()` guards. */
 export interface TenantRlsPluginConfig {
   readonly column: string;
+  readonly value: unknown;
   readonly allowRawQuery: boolean;
+  readonly isExempt: (database: string, table: string) => boolean;
 }
 
 const RLS_PLUGIN_CONFIGS = /* @__PURE__ */ new WeakMap<object, TenantRlsPluginConfig>();
@@ -197,7 +199,7 @@ export function camelCasePlugin(options?: CamelCasePluginOptions): ConnectionPlu
   });
 }
 
-function isSameTenantValue(a: unknown, b: unknown): boolean {
+export function isSameTenantValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if ((typeof a === "bigint" || typeof a === "number") && (typeof b === "bigint" || typeof b === "number")) {
     try {
@@ -215,8 +217,7 @@ function findTableCols(
   database: string,
   table: string,
 ): readonly string[] | undefined {
-  const key = `${database}\0${table}`;
-  const srcCols = sources?.get(key);
+  const srcCols = sources?.get(sourceKey(database, table)) ?? sources?.get(`${database}\0${table}`);
   if (srcCols && srcCols.length > 0) return srcCols.map((c) => c.name);
   const tb = snapshot.tables.find((t) => t.database === database && t.table === table);
   return tb ? tb.columns.map((c) => c.name) : undefined;
@@ -670,16 +671,19 @@ export function tenantRlsPlugin(options: TenantRlsPluginOptions): ConnectionPlug
     },
     transformInsert(target: string, rows: readonly Record<string, unknown>[], opts: InsertOptions, ctx: PluginContext) {
       const dot = target.indexOf(".");
-      const db = dot >= 0 ? target.slice(0, dot) : (ctx.snapshot.tables.find((t) => t.table === target)?.database ?? "");
+      const db = dot >= 0 ? target.slice(0, dot) : (ctx.snapshot.tables.find((t) => t.table === target)?.database ?? ctx.database ?? "");
       const tbl = dot >= 0 ? target.slice(dot + 1) : target;
       if (isExempt(db, tbl)) return { rows, options: opts };
-      const tbInfo = ctx.snapshot.tables.find((t) => t.database === db && t.table === tbl);
-      if (!tbInfo) {
+      const internals = ctx as PluginContext & {
+        readonly sources?: ReadonlyMap<string, readonly { readonly name: string }[]>;
+      };
+      const cols = findTableCols(ctx.snapshot, internals.sources, db, tbl);
+      if (!cols) {
         fail("E-ROLE", `tenantRlsPlugin: cannot insert into unknown table ${JSON.stringify(target)} (not present in catalog snapshot).`, {
           suggestion: `Refresh the catalog or explicitly list ${JSON.stringify(target)} in exemptTables.`,
         });
       }
-      if (!tbInfo.columns.some((c) => c.name === column)) {
+      if (!cols.includes(column)) {
         fail("E-ROLE", `tenantRlsPlugin: cannot insert into ${target} because it lacks tenant column ${JSON.stringify(column)}.`);
       }
 
@@ -721,6 +725,6 @@ export function tenantRlsPlugin(options: TenantRlsPluginOptions): ConnectionPlug
     },
   });
 
-  RLS_PLUGIN_CONFIGS.set(plugin, Object.freeze({ column, allowRawQuery }));
+  RLS_PLUGIN_CONFIGS.set(plugin, Object.freeze({ column, value: tenantValue, allowRawQuery, isExempt }));
   return plugin;
 }

@@ -36,7 +36,7 @@ import { catalog, versionOf } from "./catalog.ts";
 import { causalCheckOptions } from "./causal.ts";
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
-import { parseDtype } from "./dtype.ts";
+import { isValidUtf8, parseDtype } from "./dtype.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
 import { isFrame, sourceColsOf } from "./frame.ts";
@@ -755,13 +755,63 @@ function serializeStaticDatasets(
     }
     let rows: readonly Readonly<Record<string, unknown>>[];
     if (isTableLike) {
-      rows = (raw as Table).toSerializableRows({ bigintAsString: "always" }) as readonly Readonly<Record<string, unknown>>[];
+      const tbl = raw as Table;
+      const baseRows = tbl.toSerializableRows({ bigintAsString: "always" }) as readonly Readonly<Record<string, unknown>>[];
+      const overridesByRow = new Map<number, Record<string, unknown>>();
+      if (Array.isArray(tbl.columns) && typeof tbl.col === "function") {
+        for (const colInfo of tbl.columns) {
+          let curD: ChDtype = colInfo.dtype;
+          while (curD.kind === "nullable" || curD.kind === "lowCardinality" || curD.kind === "simpleAggregateFunction") {
+            curD = curD.inner;
+          }
+          if (curD.kind !== "string") continue;
+          const col = tbl.col(colInfo.name as never);
+          if (typeof col?.getBytes !== "function") continue;
+          for (let ri = 0; ri < baseRows.length; ri++) {
+            const b = col.getBytes(ri);
+            if (b !== null && b.byteLength > 0 && !isValidUtf8(b)) {
+              let patch = overridesByRow.get(ri);
+              if (!patch) {
+                patch = { ...baseRows[ri]! };
+                overridesByRow.set(ri, patch);
+              }
+              patch[colInfo.name] = Object.freeze({ $chdf: "bytes" as const, base64: encodeBase64(b) });
+            }
+          }
+        }
+      }
+      rows =
+        overridesByRow.size === 0
+          ? baseRows
+          : baseRows.map((baseRow, ri) => {
+              const patch = overridesByRow.get(ri);
+              return patch ? Object.freeze(patch) : baseRow;
+            });
     } else if (Array.isArray(raw)) {
+      const normalizeStaticVal = (val: unknown): unknown => {
+        if (typeof val === "bigint") return val.toString();
+        if (val instanceof Uint8Array) return Object.freeze({ $chdf: "bytes" as const, base64: encodeBase64(val) });
+        if (Array.isArray(val)) return Object.freeze(val.map(normalizeStaticVal));
+        if (val instanceof Map) {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of val.entries()) out[String(k)] = normalizeStaticVal(v);
+          return Object.freeze(out);
+        }
+        if (val !== null && typeof val === "object") {
+          if (typeof (val as { toJSON?: unknown }).toJSON === "function") {
+            return normalizeStaticVal((val as { toJSON(): unknown }).toJSON());
+          }
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+            if (v !== undefined) out[k] = normalizeStaticVal(v);
+          }
+          return Object.freeze(out);
+        }
+        return val;
+      };
       rows = raw.map((item) => {
         if (!isPlainRecord(item)) fail("E-TYPE", `staticData[${JSON.stringify(r.alias)}] rows must be plain objects.`);
-        return Object.freeze(
-          JSON.parse(JSON.stringify(item, (_k, v) => (typeof v === "bigint" ? v.toString() : v))) as Record<string, unknown>,
-        );
+        return normalizeStaticVal(item) as Readonly<Record<string, unknown>>;
       });
     } else {
       fail("E-TYPE", `staticData[${JSON.stringify(r.alias)}] must be a row array, Table, or Arrow Uint8Array.`);

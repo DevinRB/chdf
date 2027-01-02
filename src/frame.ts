@@ -419,6 +419,14 @@ export let proofOf: (frame: Fr) => Proof;
 export interface InsertTargetMeta {
   readonly database?: string;
   readonly table: string;
+  readonly targetCols?: readonly Col[];
+  readonly insertCols: readonly string[];
+  readonly sourceFrame: Fr;
+  readonly compileOptions: {
+    readonly codec?: unknown;
+    readonly now?: unknown;
+    readonly rewrites?: boolean;
+  };
 }
 
 const insertTargets = new WeakMap<object, InsertTargetMeta>();
@@ -3289,12 +3297,13 @@ export class Fr {
         }
       }
     }
-    const compiled = this.sql({
+    const boundSource = opts.params !== undefined ? this.bind(opts.params as Record<string, unknown>) : this;
+    const compileOptions = Object.freeze({
       ...(opts.codec === undefined ? {} : { codec: opts.codec }),
       ...(opts.now === undefined ? {} : { now: opts.now }),
       ...(opts.rewrites === undefined ? {} : { rewrites: opts.rewrites as boolean }),
-      ...(opts.params === undefined ? {} : { params: opts.params as Record<string, unknown> }),
     });
+    const compiled = boundSource.sql(compileOptions);
     const prefix = `INSERT INTO ${targetSql} (${insertCols.map(quote).join(", ")}) `;
     const insertSql = `${prefix}${compiled.sql}`;
     let shiftedMap: readonly SourceMapEntry[] | undefined;
@@ -3320,6 +3329,10 @@ export class Fr {
     const insertTargetMeta: InsertTargetMeta = Object.freeze({
       ...(targetDbName !== undefined ? { database: targetDbName } : {}),
       table: targetTblName,
+      ...(targetCols !== undefined ? { targetCols } : {}),
+      insertCols: Object.freeze([...insertCols]),
+      sourceFrame: boundSource,
+      compileOptions,
     });
     insertTargets.set(out, insertTargetMeta);
     attachCompiledDisplay(out);

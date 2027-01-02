@@ -27,7 +27,7 @@ import type {
 import { versionOf } from "./catalog.ts";
 import { userName } from "./classify.ts";
 import { connectionTransport } from "./connect.ts";
-import { parseDtype } from "./dtype.ts";
+import { formatDtype, parseDtype } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import { Fr, factsOf, tableRef } from "./frame.ts";
 import { randomQueryId } from "./http-wire.ts";
@@ -48,6 +48,7 @@ import { COMPILER_VERSION, quote, sourceKey, type Col } from "./sql.ts";
 import { attachTypeStandardSchema, tableStandardSchema } from "./standard-schema.ts";
 import { isPlainObject } from "./takes.ts";
 import { json, type JsonTypeOptions, type TypeSpecImpl } from "./types.ts";
+import { OPEN, closing, isPunct, isWord, parts, type Token } from "./viewmeta.ts";
 
 export {
   checkMvLatencyGuard,
@@ -423,27 +424,175 @@ function assertSafeSqlFragment(expr: unknown, label: string): string {
   return trimmed;
 }
 
+type KeyTokenRole = "normal" | "type" | "lambdaParam" | "lambdaRef" | "keyword";
+
+interface KeyTokenAnalysis {
+  readonly roles: readonly KeyTokenRole[];
+  readonly invalidLambdaError?: string;
+}
+
+function analyzeKeyExprTokens(tokList: readonly Token[]): KeyTokenAnalysis {
+  const roles = new Array<KeyTokenRole>(tokList.length).fill("normal");
+  const parenStack: {
+    readonly openIdx: number;
+    readonly closeIdx: number;
+    readonly openChar: string;
+    readonly callFn?: string;
+  }[] = [];
+  const lambdaScopes: { readonly params: ReadonlySet<string>; readonly depth: number }[] = [];
+  let invalidLambdaError: string | undefined;
+
+  for (let i = 0; i < tokList.length; i++) {
+    const tok = tokList[i]!;
+    if (isPunct(tok, "::") && tokList[i + 1]?.kind === "word") {
+      const typeEnd = isPunct(tokList[i + 2], "(") ? closing(tokList, i + 2) : i + 1;
+      for (let k = i + 1; k <= typeEnd; k++) roles[k] = "type";
+      i = typeEnd;
+      continue;
+    }
+    if (tok.kind === "punct") {
+      if (tok.text === "(") {
+        const closeIdx = closing(tokList, i);
+        if (isPunct(tokList[closeIdx + 1], "->")) {
+          const items = closeIdx === i + 1 ? [] : parts(tokList, i + 1, closeIdx);
+          const valid = items.every(
+            (p) => p.length === 1 && (p[0]!.kind === "word" || p[0]!.kind === "quoted"),
+          );
+          if (valid) {
+            for (let k = i + 1; k < closeIdx; k++) {
+              if (tokList[k]!.kind === "word" || tokList[k]!.kind === "quoted") {
+                roles[k] = "lambdaParam";
+              }
+            }
+            lambdaScopes.push({ params: new Set(items.map((p) => p[0]!.value)), depth: parenStack.length });
+          } else {
+            invalidLambdaError ??= "invalid tuple lambda parameter list before '->'.";
+            lambdaScopes.push({ params: new Set(), depth: parenStack.length });
+          }
+          i = closeIdx + 1;
+          continue;
+        }
+        const prev = tokList[i - 1];
+        const callFn = prev?.kind === "word" ? prev.text.toUpperCase() : undefined;
+        parenStack.push({ openIdx: i, closeIdx, openChar: "(", ...(callFn ? { callFn } : {}) });
+        if (callFn === "EXTRACT" && i + 2 < closeIdx && tokList[i + 1]?.kind === "word" && isWord(tokList[i + 2], "FROM")) {
+          roles[i + 1] = "keyword";
+          roles[i + 2] = "keyword";
+        } else if (callFn === "TRIM") {
+          let fromAt = -1;
+          for (let k = i + 1; k < closeIdx; k++) {
+            const sub = tokList[k]!;
+            if (sub.kind === "punct" && OPEN[sub.text]) {
+              k = closing(tokList, k);
+              continue;
+            }
+            if (isWord(sub, "FROM")) {
+              fromAt = k;
+              break;
+            }
+          }
+          if (fromAt > i + 1) {
+            roles[fromAt] = "keyword";
+            if (
+              isWord(tokList[i + 1], "BOTH") ||
+              isWord(tokList[i + 1], "LEADING") ||
+              isWord(tokList[i + 1], "TRAILING")
+            ) {
+              roles[i + 1] = "keyword";
+            }
+          }
+        } else if (callFn === "SUBSTRING" || callFn === "SUBSTR" || callFn === "OVERLAY") {
+          for (let k = i + 1; k < closeIdx; k++) {
+            const sub = tokList[k]!;
+            if (sub.kind === "punct" && OPEN[sub.text]) {
+              k = closing(tokList, k);
+              continue;
+            }
+            if (
+              isWord(sub, "FROM") ||
+              isWord(sub, "FOR") ||
+              (callFn === "OVERLAY" && isWord(sub, "PLACING"))
+            ) {
+              roles[k] = "keyword";
+            }
+          }
+        }
+        continue;
+      }
+      if (tok.text === "[" || tok.text === "{") {
+        parenStack.push({ openIdx: i, closeIdx: closing(tokList, i), openChar: tok.text });
+        continue;
+      }
+      if (tok.text === ")" || tok.text === "]" || tok.text === "}") {
+        parenStack.pop();
+        while (lambdaScopes.length > 0 && lambdaScopes[lambdaScopes.length - 1]!.depth > parenStack.length) {
+          lambdaScopes.pop();
+        }
+        continue;
+      }
+      if (tok.text === ",") {
+        while (lambdaScopes.length > 0 && lambdaScopes[lambdaScopes.length - 1]!.depth >= parenStack.length) {
+          lambdaScopes.pop();
+        }
+        continue;
+      }
+      continue;
+    }
+
+    if (roles[i] !== "normal") continue;
+    const isDottedMember = i > 0 && isPunct(tokList[i - 1], ".");
+    if (!isDottedMember && (tok.kind === "word" || tok.kind === "quoted") && isPunct(tokList[i + 1], "->")) {
+      roles[i] = "lambdaParam";
+      lambdaScopes.push({ params: new Set([tok.value]), depth: parenStack.length });
+      i += 1;
+      continue;
+    }
+    const top = parenStack[parenStack.length - 1];
+    if (tok.kind === "word" && tok.text.toUpperCase() === "AS" && top?.openChar === "(" && i + 1 < top.closeIdx) {
+      roles[i] = "keyword";
+      for (let k = i + 1; k < top.closeIdx; k++) roles[k] = "type";
+      i = top.closeIdx - 1;
+      continue;
+    }
+    const isFuncCall = tok.kind === "word" && isPunct(tokList[i + 1], "(");
+    if (
+      (tok.kind === "word" || tok.kind === "quoted") &&
+      !isFuncCall &&
+      !isDottedMember &&
+      lambdaScopes.some((s) => s.params.has(tok.value))
+    ) {
+      roles[i] = "lambdaRef";
+    }
+  }
+
+  return { roles, ...(invalidLambdaError ? { invalidLambdaError } : {}) };
+}
+
 function quoteIfColumn(expr: string, colSet: ReadonlySet<string>): string {
   if (colSet.has(expr)) return quote(expr);
   const trimmed = expr.trim();
   if (colSet.has(trimmed)) return quote(trimmed);
   const safe = assertSafeSqlFragment(trimmed, "Key expression");
-  let tokList;
+  let tokList: Token[];
   try {
     tokList = tokens(safe);
   } catch {
     return safe;
   }
+  const { roles } = analyzeKeyExprTokens(tokList);
   let out = "";
   let cursor = 0;
   for (let i = 0; i < tokList.length; i++) {
     const tok = tokList[i]!;
+    const role = roles[i]!;
     out += safe.slice(cursor, tok.from);
     const next = tokList[i + 1];
     const prev = tokList[i - 1];
     const isFuncCall = tok.kind === "word" && next?.kind === "punct" && next.text === "(";
     const isDottedMember = prev?.kind === "punct" && prev.text === ".";
-    if (tok.kind === "word" && !isFuncCall && !isDottedMember && colSet.has(tok.value)) {
+    if (role !== "normal") {
+      out += tok.text;
+    } else if (tok.kind === "word" && !isFuncCall && !isDottedMember && colSet.has(tok.value)) {
       out += quote(tok.value);
     } else if (tok.kind === "quoted") {
       out += quote(tok.value);
@@ -456,31 +605,351 @@ function quoteIfColumn(expr: string, colSet: ReadonlySet<string>): string {
   return out;
 }
 
+const EXTRACT_UNIT_TO_FN: Readonly<Record<string, string>> = {
+  YEAR: "toYear",
+  YEARS: "toYear",
+  YYYY: "toYear",
+  QUARTER: "toQuarter",
+  QUARTERS: "toQuarter",
+  MONTH: "toMonth",
+  MONTHS: "toMonth",
+  WEEK: "toISOWeek",
+  WEEKS: "toISOWeek",
+  DAY: "toDayOfMonth",
+  DAYS: "toDayOfMonth",
+  DAYOFMONTH: "toDayOfMonth",
+  DAYOFWEEK: "toDayOfWeek",
+  DOW: "toDayOfWeek",
+  DAYOFYEAR: "toDayOfYear",
+  DOY: "toDayOfYear",
+  HOUR: "toHour",
+  HOURS: "toHour",
+  MINUTE: "toMinute",
+  MINUTES: "toMinute",
+  SECOND: "toSecond",
+  SECONDS: "toSecond",
+};
+
+function stripParensTokens(list: readonly Token[]): readonly Token[] {
+  let cur = list;
+  while (cur.length >= 2 && isPunct(cur[0], "(") && closing(cur, 0) === cur.length - 1) {
+    cur = cur.slice(1, cur.length - 1);
+  }
+  return cur;
+}
+
+function renderRawTypeTokens(list: readonly Token[]): string {
+  let out = "";
+  for (let i = 0; i < list.length; i++) {
+    const prev = list[i - 1];
+    const tok = list[i]!;
+    if (prev) {
+      const noSpaceAfter = isPunct(prev, "(") || isPunct(prev, "[") || isPunct(prev, ".") || (isPunct(prev, "-") && tok.kind === "number");
+      const noSpaceBefore = isPunct(tok, "(") || isPunct(tok, ")") || isPunct(tok, "[") || isPunct(tok, "]") || isPunct(tok, ",") || isPunct(tok, ".");
+      if (!noSpaceAfter && !noSpaceBefore) out += " ";
+    }
+    out += tok.text;
+  }
+  return out;
+}
+
+function canonicalizeKeyTypeText(rawType: string): string {
+  const trimmed = rawType.trim();
+  if (!trimmed) return trimmed;
+  const parsed = parseDtype(trimmed);
+  return parsed.kind === "opaque" ? trimmed : formatDtype(parsed);
+}
+
+function escapeSqlSingleQuote(s: string): string {
+  return s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+function formatNormalizedIdent(tok: Token): string {
+  if (tok.kind === "quoted") {
+    return SIMPLE_IDENT_RE.test(tok.value) ? tok.value : quote(tok.value);
+  }
+  return tok.text;
+}
+
+function normalizeKeyTokens(rawList: readonly Token[]): string {
+  if (rawList.length === 0) return "";
+
+  // Check for top-level lambda `param -> body` or `(p1, p2) -> body`.
+  for (let k = 0; k < rawList.length; k++) {
+    const t = rawList[k]!;
+    if (t.kind === "punct" && OPEN[t.text]) {
+      k = closing(rawList, k);
+      continue;
+    }
+    if (isPunct(t, "->")) {
+      const lhsTokens = rawList.slice(0, k);
+      const rhsTokens = stripParensTokens(rawList.slice(k + 1));
+      let lhsSql: string;
+      if (lhsTokens.length >= 2 && isPunct(lhsTokens[0], "(") && closing(lhsTokens, 0) === lhsTokens.length - 1) {
+        const items = lhsTokens.length === 2 ? [] : parts(lhsTokens, 1, lhsTokens.length - 1);
+        if (items.length === 1 && items[0]!.length === 1 && (items[0]![0]!.kind === "word" || items[0]![0]!.kind === "quoted")) {
+          lhsSql = formatNormalizedIdent(items[0]![0]!);
+        } else {
+          lhsSql = `(${items.map((p) => normalizeKeyTokens(p)).join(", ")})`;
+        }
+      } else {
+        lhsSql = normalizeKeyTokens(lhsTokens);
+      }
+      return `${lhsSql} -> ${normalizeKeyTokens(rhsTokens)}`;
+    }
+  }
+
+  const NON_CALL_KEYWORDS = new Set([
+    "AND", "OR", "NOT", "IN", "CASE", "WHEN", "THEN", "ELSE", "AS", "FROM", "FOR",
+  ]);
+  const pieces: { text: string; kind: "atom" | "op" | "word" | "comma" | "unary" }[] = [];
+
+  for (let i = 0; i < rawList.length; i++) {
+    const tok = rawList[i]!;
+
+    if (
+      isPunct(tok, "::") &&
+      rawList[i + 1]?.kind === "word" &&
+      pieces.length > 0 &&
+      pieces[pieces.length - 1]!.kind === "atom"
+    ) {
+      const typeEnd = isPunct(rawList[i + 2], "(") ? closing(rawList, i + 2) : i + 1;
+      const canonType = canonicalizeKeyTypeText(renderRawTypeTokens(rawList.slice(i + 1, typeEnd + 1)));
+      const prevAtom = stripOuterParensIfBalanced(pieces.pop()!.text);
+      pieces.push({ text: `CAST(${prevAtom}, '${escapeSqlSingleQuote(canonType)}')`, kind: "atom" });
+      i = typeEnd;
+      continue;
+    }
+
+    if (
+      isPunct(tok, ".") &&
+      rawList[i + 1] &&
+      (rawList[i + 1]!.kind === "word" || rawList[i + 1]!.kind === "quoted" || rawList[i + 1]!.kind === "number") &&
+      pieces.length > 0 &&
+      pieces[pieces.length - 1]!.kind === "atom"
+    ) {
+      const memberText = formatNormalizedIdent(rawList[i + 1]!);
+      pieces[pieces.length - 1] = { text: `${pieces[pieces.length - 1]!.text}.${memberText}`, kind: "atom" };
+      i += 1;
+      continue;
+    }
+
+    if (tok.kind === "word" && isPunct(rawList[i + 1], "(") && !NON_CALL_KEYWORDS.has(tok.text.toUpperCase())) {
+      const openIdx = i + 1;
+      const closeIdx = closing(rawList, openIdx);
+      const upperFn = tok.text.toUpperCase();
+
+      if (upperFn === "CAST") {
+        let asIdx = -1;
+        for (let k = openIdx + 1; k < closeIdx; k++) {
+          const sub = rawList[k]!;
+          if (sub.kind === "punct" && OPEN[sub.text]) {
+            k = closing(rawList, k);
+            continue;
+          }
+          if (isWord(sub, "AS")) {
+            asIdx = k;
+            break;
+          }
+        }
+        if (asIdx > openIdx + 1 && asIdx + 1 < closeIdx) {
+          const argSql = normalizeKeyTokens(stripParensTokens(rawList.slice(openIdx + 1, asIdx)));
+          const canonType = canonicalizeKeyTypeText(renderRawTypeTokens(rawList.slice(asIdx + 1, closeIdx)));
+          pieces.push({ text: `CAST(${argSql}, '${escapeSqlSingleQuote(canonType)}')`, kind: "atom" });
+          i = closeIdx;
+          continue;
+        }
+        const args = closeIdx === openIdx + 1 ? [] : parts(rawList, openIdx + 1, closeIdx);
+        if (args.length === 2 && args[1]!.length === 1 && args[1]![0]!.kind === "string") {
+          const argSql = normalizeKeyTokens(stripParensTokens(args[0]!));
+          const canonType = canonicalizeKeyTypeText(args[1]![0]!.value);
+          pieces.push({ text: `CAST(${argSql}, '${escapeSqlSingleQuote(canonType)}')`, kind: "atom" });
+          i = closeIdx;
+          continue;
+        }
+      }
+
+      if (
+        upperFn === "EXTRACT" &&
+        openIdx + 3 < closeIdx &&
+        rawList[openIdx + 1]?.kind === "word" &&
+        isWord(rawList[openIdx + 2], "FROM")
+      ) {
+        const mappedFn = EXTRACT_UNIT_TO_FN[rawList[openIdx + 1]!.text.toUpperCase()];
+        if (mappedFn) {
+          const argSql = normalizeKeyTokens(stripParensTokens(rawList.slice(openIdx + 3, closeIdx)));
+          pieces.push({ text: `${mappedFn}(${argSql})`, kind: "atom" });
+          i = closeIdx;
+          continue;
+        }
+      }
+
+      if (upperFn === "TRIM") {
+        let fromIdx = -1;
+        for (let k = openIdx + 1; k < closeIdx; k++) {
+          const sub = rawList[k]!;
+          if (sub.kind === "punct" && OPEN[sub.text]) {
+            k = closing(rawList, k);
+            continue;
+          }
+          if (isWord(sub, "FROM")) {
+            fromIdx = k;
+            break;
+          }
+        }
+        if (fromIdx > openIdx + 1 && fromIdx + 1 < closeIdx) {
+          const head = rawList.slice(openIdx + 1, fromIdx);
+          const strTokens = stripParensTokens(rawList.slice(fromIdx + 1, closeIdx));
+          let trimFn = "trimBoth";
+          let charTokens = head;
+          if (head.length >= 1 && head[0]!.kind === "word") {
+            const mode = head[0]!.text.toUpperCase();
+            if (mode === "BOTH") {
+              trimFn = "trimBoth";
+              charTokens = head.slice(1);
+            } else if (mode === "LEADING") {
+              trimFn = "trimLeft";
+              charTokens = head.slice(1);
+            } else if (mode === "TRAILING") {
+              trimFn = "trimRight";
+              charTokens = head.slice(1);
+            }
+          }
+          const strSql = normalizeKeyTokens(strTokens);
+          const rendered =
+            charTokens.length > 0
+              ? `${trimFn}(${strSql}, ${normalizeKeyTokens(stripParensTokens(charTokens))})`
+              : `${trimFn}(${strSql})`;
+          pieces.push({ text: rendered, kind: "atom" });
+          i = closeIdx;
+          continue;
+        }
+        const args = closeIdx === openIdx + 1 ? [] : parts(rawList, openIdx + 1, closeIdx);
+        if (args.length === 1 && args[0]!.length > 0) {
+          pieces.push({ text: `trimBoth(${normalizeKeyTokens(stripParensTokens(args[0]!))})`, kind: "atom" });
+          i = closeIdx;
+          continue;
+        }
+      }
+
+      const args = closeIdx === openIdx + 1 ? [] : parts(rawList, openIdx + 1, closeIdx);
+      const argsSql = args.map((a) => normalizeKeyTokens(a)).join(", ");
+      pieces.push({ text: `${tok.text}(${argsSql})`, kind: "atom" });
+      i = closeIdx;
+      continue;
+    }
+
+    if (isPunct(tok, "(")) {
+      const closeIdx = closing(rawList, i);
+      const items = closeIdx === i + 1 ? [] : parts(rawList, i + 1, closeIdx);
+      pieces.push({ text: `(${items.map((a) => normalizeKeyTokens(a)).join(", ")})`, kind: "atom" });
+      i = closeIdx;
+      continue;
+    }
+
+    if (isPunct(tok, "[")) {
+      const closeIdx = closing(rawList, i);
+      const items = closeIdx === i + 1 ? [] : parts(rawList, i + 1, closeIdx);
+      const innerSql = items.map((a) => normalizeKeyTokens(a)).join(", ");
+      if (pieces.length > 0 && pieces[pieces.length - 1]!.kind === "atom") {
+        pieces[pieces.length - 1] = { text: `${pieces[pieces.length - 1]!.text}[${innerSql}]`, kind: "atom" };
+      } else {
+        pieces.push({ text: `[${innerSql}]`, kind: "atom" });
+      }
+      i = closeIdx;
+      continue;
+    }
+
+    if (tok.kind === "quoted") {
+      pieces.push({ text: formatNormalizedIdent(tok), kind: "atom" });
+      continue;
+    }
+
+    if (tok.kind === "word") {
+      const upper = tok.text.toUpperCase();
+      const isKw = KEY_EXPR_SQL_KEYWORDS.has(upper) && upper !== "TRUE" && upper !== "FALSE" && upper !== "NULL";
+      pieces.push({ text: tok.text, kind: isKw ? "word" : "atom" });
+      continue;
+    }
+
+    if (tok.kind === "number" || tok.kind === "string") {
+      pieces.push({ text: tok.text, kind: "atom" });
+      continue;
+    }
+
+    if (isPunct(tok, ",")) {
+      pieces.push({ text: ",", kind: "comma" });
+      continue;
+    }
+
+    const prevKind = pieces[pieces.length - 1]?.kind;
+    if (
+      (tok.text === "-" || tok.text === "+") &&
+      (prevKind === undefined || prevKind === "op" || prevKind === "word" || prevKind === "comma" || prevKind === "unary")
+    ) {
+      pieces.push({ text: tok.text, kind: "unary" });
+      continue;
+    }
+
+    pieces.push({ text: tok.text, kind: "op" });
+  }
+
+  let out = "";
+  for (let idx = 0; idx < pieces.length; idx++) {
+    const p = pieces[idx]!;
+    if (idx === 0) {
+      out += p.text;
+    } else if (p.kind === "comma" || pieces[idx - 1]!.kind === "unary") {
+      out += p.text;
+    } else {
+      out += ` ${p.text}`;
+    }
+  }
+  return out;
+}
+
 /**
- * Strip redundant backticks around plain identifiers (`[A-Za-z_][A-Za-z0-9_]*`) when comparing
- * ClickHouse `system.tables` expressions against `fromDdl()` output (keeping L8 quoting intact in SQL).
+ * Canonicalize ClickHouse key/constraint/index expressions for comparison against `system.tables`
+ * and `fromDdl()` (stripping redundant backticks on simple identifiers, unifying `CAST`/`::`,
+ * `EXTRACT`, `TRIM`, and lambda body outer parentheses while keeping L8 quoting intact in emitted DDL).
  */
 function normalizeExprForCompare(expr: string): string {
   const trimmed = expr.trim();
   if (!trimmed) return "";
   try {
     const tokList = tokens(trimmed);
-    let out = "";
-    let cursor = 0;
-    for (const tok of tokList) {
-      out += trimmed.slice(cursor, tok.from);
-      if (tok.kind === "quoted" && SIMPLE_IDENT_RE.test(tok.value)) {
-        out += tok.value;
-      } else {
-        out += tok.text;
-      }
-      cursor = tok.to;
-    }
-    out += trimmed.slice(cursor);
-    return out;
+    return normalizeKeyTokens(tokList);
   } catch {
     return trimmed;
   }
+}
+
+function normalizeKeyListForCompare(keys: readonly string[]): readonly string[] {
+  const out: string[] = [];
+  for (const raw of keys) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    try {
+      let cur: readonly Token[] = stripParensTokens(tokens(trimmed));
+      while (
+        cur.length >= 3 &&
+        isWord(cur[0], "TUPLE") &&
+        isPunct(cur[1], "(") &&
+        closing(cur, 1) === cur.length - 1
+      ) {
+        cur = stripParensTokens(cur.slice(2, cur.length - 1));
+      }
+      if (cur.length === 0) continue;
+      for (const part of parts(cur)) {
+        if (!part.length) continue;
+        const norm = normalizeKeyTokens(stripParensTokens(part));
+        if (norm) out.push(norm);
+      }
+    } catch {
+      out.push(trimmed);
+    }
+  }
+  return out;
 }
 
 function stripOuterParensIfBalanced(expr: string): string {
@@ -868,6 +1337,9 @@ const KEY_EXPR_SQL_KEYWORDS = /* @__PURE__ */ new Set([
   "FIRST",
   "LAST",
   "INTERVAL",
+  "NANOSECOND",
+  "MICROSECOND",
+  "MILLISECOND",
   "SECOND",
   "MINUTE",
   "HOUR",
@@ -876,6 +1348,9 @@ const KEY_EXPR_SQL_KEYWORDS = /* @__PURE__ */ new Set([
   "MONTH",
   "QUARTER",
   "YEAR",
+  "BOTH",
+  "LEADING",
+  "TRAILING",
   "DIV",
   "MOD",
   "GLOBAL",
@@ -900,7 +1375,7 @@ function validateKeyExpr(
       ...(hint ? { suggestion: `Did you mean ${JSON.stringify(hint)}?` } : {}),
     });
   }
-  let tokList;
+  let tokList: Token[];
   try {
     tokList = tokens(safe);
   } catch (err) {
@@ -909,23 +1384,27 @@ function validateKeyExpr(
   if (tokList.length === 0) {
     fail("E-TYPE", `${label} cannot be empty.`);
   }
+  const { roles, invalidLambdaError } = analyzeKeyExprTokens(tokList);
+  if (invalidLambdaError) {
+    fail("E-TYPE", `${label} expression ${JSON.stringify(safe)}: ${invalidLambdaError}`);
+  }
   let depth = 0;
-  let castTypeDepth: number | null = null;
   for (let i = 0; i < tokList.length; i++) {
     const tok = tokList[i]!;
     const prev = tokList[i - 1];
     const next = tokList[i + 1];
+    const role = roles[i]!;
     if (tok.kind === "punct") {
       if (tok.text === "(" || tok.text === "[" || tok.text === "{") {
         depth++;
       } else if (tok.text === ")" || tok.text === "]" || tok.text === "}") {
-        if (castTypeDepth !== null && depth === castTypeDepth) castTypeDepth = null;
         depth--;
       } else if (tok.text === "," && depth === 0) {
         fail("E-TYPE", `${label} entry ${JSON.stringify(safe)} contains a top-level comma; pass multiple key expressions as an array.`);
       }
       continue;
     }
+    if (role !== "normal") continue;
     const isDottedMember = prev?.kind === "punct" && prev.text === ".";
     if (tok.kind === "quoted") {
       if (!isDottedMember && !colSet.has(tok.value)) {
@@ -945,11 +1424,6 @@ function validateKeyExpr(
         fail("E-NAME", `${label} expression cannot contain SQL keyword ${JSON.stringify(tok.value)}.`);
       }
       if (isFuncCall) continue;
-      if (upper === "AS") {
-        if (depth > 0) castTypeDepth = depth;
-        continue;
-      }
-      if (castTypeDepth !== null || (prev?.kind === "punct" && prev.text === "::")) continue;
       if (KEY_EXPR_SQL_KEYWORDS.has(upper)) continue;
       const hint = nearest(tok.value, colNames);
       fail("E-NAME", `${label} references unknown column ${JSON.stringify(tok.value)}.`, {
@@ -1692,7 +2166,7 @@ export function planMigration(
         }),
       );
     }
-    if (stableValue(ta.sortingKey.map(normalizeExprForCompare)) !== stableValue(tb.sortingKey.map(normalizeExprForCompare))) {
+    if (stableValue(normalizeKeyListForCompare(ta.sortingKey)) !== stableValue(normalizeKeyListForCompare(tb.sortingKey))) {
       advisories.push(
         F({
           kind: "sorting_key_change",
@@ -1701,7 +2175,7 @@ export function planMigration(
         }),
       );
     }
-    if (stableValue(ta.primaryKey.map(normalizeExprForCompare)) !== stableValue(tb.primaryKey.map(normalizeExprForCompare))) {
+    if (stableValue(normalizeKeyListForCompare(ta.primaryKey)) !== stableValue(normalizeKeyListForCompare(tb.primaryKey))) {
       advisories.push(
         F({
           kind: "primary_key_change",
@@ -1710,7 +2184,10 @@ export function planMigration(
         }),
       );
     }
-    if (normalizeExprForCompare(ta.partitionKey ?? "") !== normalizeExprForCompare(tb.partitionKey ?? "")) {
+    if (
+      stableValue(normalizeKeyListForCompare(ta.partitionKey ? [ta.partitionKey] : [])) !==
+      stableValue(normalizeKeyListForCompare(tb.partitionKey ? [tb.partitionKey] : []))
+    ) {
       advisories.push(
         F({
           kind: "partition_key_change",

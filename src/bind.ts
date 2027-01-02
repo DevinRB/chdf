@@ -16,7 +16,7 @@ import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDur
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { advisoryFixFor } from "./advisory-fixes.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
-import { allowedCalls, catalogDictionaries, catalogServerVersion, checkFunction, ident, resolveDictionary, serverFunctions, versionAtLeast, type Functions, type ParsedServerVersion, type ResolvedDictionary } from "./classify.ts";
+import { allowedCalls, catalogDictionaries, catalogServerVersion, checkFunction, ident, resolveDictionary, serverFunctions, typeText, versionAtLeast, type Functions, type ParsedServerVersion, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
 import { GEO_OPS, checkGeoArgRt, geoRejectsNullable } from "./geo-ops.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
@@ -29,9 +29,9 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, isWithTotalsUnion, report, type Facts } from "./roles.ts";
-import { ROOT_PLACE, freezeParam, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, sourceMetaOf, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type PrintCapture, type ResolvedDict, type Seen, type SourceMeta, type UserParam } from "./sql.ts";
+import { ROOT_PLACE, freezeParam, getInlineHexCols, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, sourceMetaOf, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type PrintCapture, type ResolvedDict, type Seen, type SourceMeta, type UserParam } from "./sql.ts";
 import { ANY, BOOL, castOneSide, comparable, fullKeyType, irTypeText, isNumeric, joinKeys, nullable, sqlTypeText, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
-import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
+import { canonical, canonicalizeInlineRows, compareCanonical, compileSafeRegex, type Canonical, type InlineColSpec } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
 // ---- what is built and not compiled yet ------------------------------------------
@@ -505,10 +505,15 @@ const NONE: ReadonlyMap<string, unknown> = new Map();
 /** Maximum expression nesting depth accepted by compilation, safely below JS call-stack limits (L13, decision 0116). */
 export const MAX_EXPR_DEPTH = 512;
 
+export interface InlineParamInfo {
+  readonly type: string;
+  readonly columns: readonly InlineColSpec[];
+}
+
 class Binder {
   readonly user = new Map<string, UserParam>();
-  /** Parameters backing `inline` table nodes, mapped to their ClickHouse `Array(Tuple(...))` type text. */
-  readonly inlineParams = new Map<string, string>();
+  /** Parameters backing `inline` table nodes, mapped to their ClickHouse `Array(Tuple(...))` type text and column specs. */
+  readonly inlineParams = new Map<string, InlineParamInfo>();
   /** The parameters that stand as an operand of a comparison or in a list, where a NaN is refused (S27). */
   readonly compared = new Set<string>();
   /** Pending runtime law checks (`expect(..., { check: true })`) and join validations (`join({ validate: true })`). */
@@ -819,6 +824,9 @@ class Binder {
       }
     }
     // The type it is sent as: the column's, and for an instant its precision in UTC, whatever zone the column has (S15, S25).
+    if (this.inlineParams.has(node.name)) {
+      fail("E-TYPE", `${what} collides with inline table parameter ${JSON.stringify(node.name)} (S25).`);
+    }
     const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = this.user.get(node.name);
     if (!seen) {
@@ -1625,9 +1633,40 @@ class Binder {
           }
           cols = Object.freeze([]);
         } else if (node.kind === "inline") {
-          cols = Object.freeze(node.columns.map(([colName, typeStr]) => Object.freeze({ name: colName, rt: typeOf(typeStr) })));
-          const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeStr).join(", ")}))`;
-          this.inlineParams.set(node.param, tupleType);
+          const hexCols = getInlineHexCols(node);
+          const inlineCols: InlineColSpec[] = [];
+          const elemTypes: string[] = [];
+          cols = Object.freeze(
+            node.columns.map(([colName, typeStr]) => {
+              const rt = typeOf(typeStr);
+              const isHex = hexCols?.has(colName) === true;
+              inlineCols.push(Object.freeze(isHex ? { name: colName, rt, isHex: true } : { name: colName, rt }));
+              const sqlT = typeText(sqlTypeText(typeStr));
+              elemTypes.push(isHex ? (sqlT.startsWith("Nullable(") ? "Nullable(String)" : "String") : sqlT);
+              return Object.freeze({ name: colName, rt });
+            }),
+          );
+          const tupleType = `Array(Tuple(${elemTypes.join(", ")}))`;
+          if (this.user.has(node.param)) {
+            fail("E-TYPE", `Inline parameter ${JSON.stringify(node.param)} collides with expression parameter ${JSON.stringify(node.param)} (S25).`);
+          }
+          const existing = this.inlineParams.get(node.param);
+          if (existing) {
+            const same =
+              existing.type === tupleType &&
+              existing.columns.length === inlineCols.length &&
+              existing.columns.every(
+                (c, i) =>
+                  c.name === inlineCols[i]!.name &&
+                  irTypeText(c.rt) === irTypeText(inlineCols[i]!.rt) &&
+                  Boolean(c.isHex) === Boolean(inlineCols[i]!.isHex),
+              );
+            if (!same) {
+              fail("E-TYPE", `Inline parameter ${JSON.stringify(node.param)} is declared with conflicting column schemas: ${existing.type} and ${tupleType} (S25).`);
+            }
+          } else {
+            this.inlineParams.set(node.param, Object.freeze({ type: tupleType, columns: Object.freeze(inlineCols) }));
+          }
         } else if (node.kind === "rawQuery") {
           for (let i = 0; i < node.parts.length; i++) {
             const part = node.parts[i]!;
@@ -2209,7 +2248,7 @@ class Binder {
 /** Parameter schema and validation metadata extracted by Pass 1 for plan-template caching (#711). */
 export interface ParamSchema {
   readonly user: ReadonlyMap<string, UserParam>;
-  readonly inlineParams: ReadonlyMap<string, string>;
+  readonly inlineParams: ReadonlyMap<string, InlineParamInfo>;
   readonly compared: ReadonlySet<string>;
   readonly paramAt: ReadonlyMap<string, { readonly verb?: number; readonly place: Place; readonly advPlace: Place; readonly node?: PlanNode }>;
   readonly optionalNames: readonly string[];
@@ -2266,10 +2305,10 @@ function resolveBindings(
   const pushUnbound = (info: ParamInfo): void => {
     unbound.push(freeze ? Object.freeze(info) : info);
   };
-  for (const [name, type] of inlineParams) {
+  for (const [name, spec] of inlineParams) {
     const value = bindings.get(name);
-    if (value === undefined) pushUnbound({ name, type, required: true, many: false });
-    else pushParam(name, type, String(value));
+    if (value === undefined) pushUnbound({ name, type: spec.type, required: true, many: false });
+    else pushParam(name, spec.type, canonicalizeInlineRows(value, spec.columns, `Inline parameter ${JSON.stringify(name)}`));
   }
   const inlineCount = params.length;
   for (const [name, info] of user) {

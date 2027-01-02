@@ -12,7 +12,9 @@ import type {
   BindValue,
   BoundParam,
   Catalog,
+  ChDtype,
   ColumnInfo,
+  Connection,
   ExecStatement,
   FixedDuration,
   InsertIntoTarget,
@@ -24,8 +26,20 @@ import type {
 } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { ident, typeText } from "./classify.ts";
-import { connectionTransport } from "./connect.ts";
-import { civilDate, daysFromCivil, instantWire, parseDtype } from "./dtype.ts";
+import { connectionSnapshot, connectionTransport } from "./connect.ts";
+import {
+  civilDate,
+  daysFromCivil,
+  formatDecimal,
+  formatDtype,
+  geoWireDtype,
+  instantWire,
+  isDateValue,
+  isDecimalValue,
+  isInstantValue,
+  isValidUtf8,
+  parseDtype,
+} from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import {
   WINDOW_FUNNEL_MODES,
@@ -43,42 +57,169 @@ import { COMPILER_VERSION, decimalExactMulSql, decimalQuotientSql, quote, source
 import { given, takes } from "./takes.ts";
 import { FLOAT, UINT64, arrayOf, nullable, t, tzName, type RType } from "./types.ts";
 
+const MV_SOURCE_SCHEMA = new WeakMap<MvSynthesisResult, ReadonlyMap<string, string>>();
+
 const escapeSqlString = (s: string): string =>
   s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
 
 const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const INT_CANON_RE = /^-?\d+$/;
+const FLOAT_CANON_RE = /^(?:NaN|-?Infinity|-?inf|-?nan|-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)$/i;
+const DEC_CANON_RE = /^-?\d+(?:\.\d+)?$/;
+
+function unwrapMvDtype(d: ChDtype): ChDtype {
+  let cur = d;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+    cur = cur.inner;
+  }
+  return cur;
+}
+
+function isNullableMvDtype(d: ChDtype): boolean {
+  let cur = d;
+  while (cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+    cur = cur.inner;
+  }
+  return cur.kind === "nullable";
+}
+
+function bakedScalarSql(base: ChDtype, cleanType: string, value: unknown): string {
+  if (typeof value !== "string") {
+    fail("E-TYPE", `bakedLiteralSql() expected a canonical string literal for ${cleanType}, got ${typeof value}.`);
+  }
+  if (base.kind === "bool") {
+    if (value !== "true" && value !== "false") {
+      fail("E-TYPE", `bakedLiteralSql() invalid Bool literal ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    return `CAST(${value} AS ${cleanType})`;
+  }
+  if (base.kind === "datetime64") {
+    if (!INT_CANON_RE.test(value)) {
+      fail("E-TYPE", `bakedLiteralSql() invalid DateTime64 ticks ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    let formatted: string;
+    try {
+      formatted = instantWire(BigInt(value), base.precision);
+    } catch (err) {
+      return fail("E-TYPE", err instanceof Error ? err.message : String(err));
+    }
+    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
+  }
+  if (base.kind === "datetime") {
+    if (!INT_CANON_RE.test(value)) {
+      fail("E-TYPE", `bakedLiteralSql() invalid DateTime ticks ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    let formatted: string;
+    try {
+      formatted = instantWire(BigInt(value), 0);
+    } catch (err) {
+      return fail("E-TYPE", err instanceof Error ? err.message : String(err));
+    }
+    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
+  }
+  if (base.kind === "date") {
+    if (!INT_CANON_RE.test(value)) {
+      fail("E-TYPE", `bakedLiteralSql() invalid Date days ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    const days = BigInt(value);
+    const cd = civilDate(days);
+    if (daysFromCivil(cd.year, cd.month, cd.day) !== days) {
+      fail("E-TYPE", `bakedLiteralSql() Date value ${JSON.stringify(value)} failed calendar round-trip.`);
+    }
+    return `CAST('${escapeSqlString(cd.text)}' AS ${cleanType})`;
+  }
+  if (base.kind === "int") {
+    if (!INT_CANON_RE.test(value)) {
+      fail("E-TYPE", `bakedLiteralSql() invalid integer literal ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    const n = BigInt(value);
+    const bits = BigInt(base.bits);
+    const min = base.signed ? -(1n << (bits - 1n)) : 0n;
+    const max = base.signed ? (1n << (bits - 1n)) - 1n : (1n << bits) - 1n;
+    if (n < min || n > max) {
+      fail("E-TYPE", `bakedLiteralSql() integer ${value} is out of range for ${cleanType}.`);
+    }
+    return `CAST('${n.toString()}' AS ${cleanType})`;
+  }
+  if (base.kind === "float") {
+    if (!FLOAT_CANON_RE.test(value)) {
+      fail("E-TYPE", `bakedLiteralSql() invalid Float literal ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    return `CAST('${escapeSqlString(value)}' AS ${cleanType})`;
+  }
+  if (base.kind === "decimal") {
+    if (!DEC_CANON_RE.test(value)) {
+      fail("E-TYPE", `bakedLiteralSql() invalid Decimal literal ${JSON.stringify(value)} for ${cleanType}.`);
+    }
+    return `CAST('${escapeSqlString(value)}' AS ${cleanType})`;
+  }
+  return `CAST('${escapeSqlString(value)}' AS ${cleanType})`;
+}
+
+function bakedCompositeExpr(d: ChDtype, value: unknown): string {
+  const cleanChildType = typeText(formatDtype(d));
+  if (value === null) {
+    if (!isNullableMvDtype(d)) {
+      fail("E-TYPE", `bakedLiteralSql() cannot bind NULL to non-nullable ${cleanChildType}.`);
+    }
+    return `CAST(NULL AS ${cleanChildType})`;
+  }
+  const base = unwrapMvDtype(d);
+  if (base.kind === "geo") {
+    if (base.geo === "Geometry") {
+      fail("E-TYPE", "bakedLiteralSql() does not support bare Geometry parameters; cast to a concrete geo type.");
+    }
+    return `CAST(${bakedCompositeExpr(geoWireDtype(base.geo), value)} AS ${cleanChildType})`;
+  }
+  if (base.kind === "array") {
+    if (!Array.isArray(value)) {
+      fail("E-TYPE", `bakedLiteralSql() expected an array value for ${cleanChildType}, got ${typeof value}.`);
+    }
+    return `[${value.map((el) => bakedCompositeExpr(base.item, el)).join(", ")}]`;
+  }
+  if (base.kind === "tuple") {
+    if (!Array.isArray(value) || value.length !== base.elements.length) {
+      fail(
+        "E-TYPE",
+        `bakedLiteralSql() expected a ${base.elements.length}-element tuple array for ${cleanChildType}.`,
+      );
+    }
+    return `tuple(${base.elements.map((el, idx) => bakedCompositeExpr(el.dtype, value[idx])).join(", ")})`;
+  }
+  if (base.kind === "map") {
+    if (!Array.isArray(value)) {
+      fail("E-TYPE", `bakedLiteralSql() expected an array of [key, value] pairs for ${cleanChildType}.`);
+    }
+    const flatArgs: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const pair = value[i];
+      if (!Array.isArray(pair) || pair.length !== 2 || pair[0] === null || pair[0] === undefined) {
+        fail("E-TYPE", `bakedLiteralSql() Map entry[${i}] for ${cleanChildType} must be a [key, value] pair.`);
+      }
+      flatArgs.push(bakedCompositeExpr(base.key, pair[0]), bakedCompositeExpr(base.value, pair[1]));
+    }
+    return `map(${flatArgs.join(", ")})`;
+  }
+  return bakedScalarSql(base, cleanChildType, value);
+}
+
 /** Convert an author-baked canonical `BoundParam` into a strict ClickHouse typed SQL literal (L5, L8). */
 export function bakedLiteralSql(type: string, value: BoundParam["value"]): string {
   const cleanType = typeText(type);
   if (value === null) return `CAST(NULL AS ${cleanType})`;
-  if (/^Array\(Tuple\(/.test(cleanType) && typeof value === "string") {
-    return `CAST(${value} AS ${cleanType})`;
+  const parsed = parseDtype(cleanType);
+  const base = unwrapMvDtype(parsed);
+  if (base.kind === "geo") {
+    if (base.geo === "Geometry") {
+      fail("E-TYPE", "bakedLiteralSql() does not support bare Geometry parameters; cast to a concrete geo type.");
+    }
+    return `CAST(${bakedCompositeExpr(geoWireDtype(base.geo), value)} AS ${cleanType})`;
   }
-  const arrayMatch = /^Array\((.*)\)$/.exec(cleanType);
-  if (Array.isArray(value)) {
-    const itemType = arrayMatch ? arrayMatch[1]! : cleanType;
-    const items = value.map((el) => bakedLiteralSql(itemType, el as BoundParam["value"]));
-    return `CAST([${items.join(", ")}] AS ${cleanType})`;
+  if (base.kind === "array" || base.kind === "tuple" || base.kind === "map") {
+    return `CAST(${bakedCompositeExpr(parsed, value)} AS ${cleanType})`;
   }
-  const s = String(value);
-  if (cleanType === "Bool" || cleanType === "Nullable(Bool)") {
-    return `CAST(${s === "true" ? "true" : "false"} AS ${cleanType})`;
-  }
-  const dt64 = /^(?:Nullable\()?DateTime64\((\d)/.exec(cleanType);
-  if (dt64) {
-    const formatted = instantWire(BigInt(s), Number(dt64[1]));
-    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
-  }
-  if (/^(?:Nullable\()?DateTime\b/.test(cleanType)) {
-    const formatted = instantWire(BigInt(s), 0);
-    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
-  }
-  if (/^(?:Nullable\()?(?:Date|Date32)\)?$/.test(cleanType)) {
-    const formatted = civilDate(BigInt(s)).text;
-    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
-  }
-  return `CAST('${escapeSqlString(s)}' AS ${cleanType})`;
+  return bakedScalarSql(base, cleanType, value);
 }
 
 /**
@@ -2052,7 +2193,12 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
       }),
     });
 
-    return Object.freeze({
+    const srcColTypes = new Map<string, string>();
+    for (const c of scanCols) {
+      if (c.rt.text) srcColTypes.set(c.name, rtSqlType(c.rt));
+    }
+
+    const result: MvSynthesisResult = Object.freeze({
       mode: "incremental" as const,
       planHash: pHash,
       source: Object.freeze({ database: scan.database, table: scan.table }),
@@ -2065,6 +2211,8 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
       columns,
       tableSpec,
     });
+    if (srcColTypes.size > 0) MV_SOURCE_SCHEMA.set(result, srcColTypes);
+    return result;
   },
 );
 
@@ -2447,7 +2595,17 @@ function synthesizeRefreshableMv(frame: Fr, options: MvSynthesisOptions): MvSynt
     new Map(),
   ) as unknown as AnyFrame;
 
-  return Object.freeze({
+  const primaryScanFrame = frameFromNode(primaryScan, frame);
+  const primaryScanCols =
+    primaryScanFrame.cols.length > 0
+      ? primaryScanFrame.cols
+      : resolveCatalogScanCols(options.catalog, primaryScan.database, primaryScan.table) ?? [];
+  const srcColTypes = new Map<string, string>();
+  for (const c of primaryScanCols) {
+    if (c.rt.text) srcColTypes.set(c.name, rtSqlType(c.rt));
+  }
+
+  const result: MvSynthesisResult = Object.freeze({
     mode: "refreshable" as const,
     planHash: pHash,
     source: Object.freeze({ database: primaryScan.database, table: primaryScan.table }),
@@ -2461,6 +2619,8 @@ function synthesizeRefreshableMv(frame: Fr, options: MvSynthesisOptions): MvSynt
     tableSpec,
     readFrame,
   });
+  if (srcColTypes.size > 0) MV_SOURCE_SCHEMA.set(result, srcColTypes);
+  return result;
 }
 
 function partitionExprOutputType(fn: string | undefined, baseRt: RType): string {
@@ -3071,110 +3231,801 @@ function readSqlIdentToken(
   return undefined;
 }
 
-/**
- * Quote- and comment-aware rewriter that replaces the target source table reference in a `SELECT`
- * query's `FROM` clause with a CTE identifier (`_chdf_mv_sample`) so `checkMvLatencyGuard()`
- * evaluates the MV's actual `selectSql` strictly over `sampleRows` without hitting production tables.
- */
-function rewriteSourceTableInSelect(
-  selectSql: string,
-  source: { readonly database: string; readonly table: string } | undefined,
-  cteName: string,
-): { readonly sql: string; readonly rewritten: boolean; readonly matchedTableSql?: string } {
-  const n = selectSql.length;
-  const what = "checkMvLatencyGuard() view SELECT";
-  const qCte = quote(cteName);
-  let out = "";
-  let chunkStart = 0;
-  let rewritten = false;
-  let matchedTableSql: string | undefined;
-  let i = 0;
-
-  while (i < n) {
-    const ch = selectSql[i]!;
+function findMatchingCloseParen(sql: string, openPos: number, limit: number, what: string): number {
+  let depth = 1;
+  let i = openPos + 1;
+  while (i < limit) {
+    const ch = sql[i]!;
     if (ch === "'" || ch === "`" || ch === '"') {
-      i = skipSqlQuoted(selectSql, i, what);
+      i = skipSqlQuoted(sql, i, what);
       continue;
     }
-    if ((ch === "-" && i + 1 < n && selectSql[i + 1] === "-") || (ch === "/" && i + 1 < n && selectSql[i + 1] === "*")) {
-      i = skipSqlTrivia(selectSql, i, what);
+    if ((ch === "-" && i + 1 < limit && sql[i + 1] === "-") || (ch === "/" && i + 1 < limit && sql[i + 1] === "*")) {
+      i = skipSqlTrivia(sql, i, what);
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return fail("E-IR", `${what} contains unbalanced parentheses.`);
+}
+
+function isSubqueryOpenParen(sql: string, openPos: number, limit: number, what: string): boolean {
+  let p = skipSqlTrivia(sql, openPos + 1, what);
+  while (p < limit && sql[p] === "(") {
+    p = skipSqlTrivia(sql, p + 1, what);
+  }
+  return /^(?:SELECT|WITH)\b/i.test(sql.slice(p, limit));
+}
+
+interface CteBodySpan {
+  readonly name: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function parseLeadingCtes(
+  sql: string,
+  rangeStart: number,
+  rangeEnd: number,
+  what: string,
+): { readonly ctes: readonly CteBodySpan[]; readonly cteMap: ReadonlyMap<string, CteBodySpan>; readonly selectPos: number } {
+  let i = skipSqlTrivia(sql, rangeStart, what);
+  if (!/^WITH\b/i.test(sql.slice(i, rangeEnd))) {
+    return { ctes: [], cteMap: new Map(), selectPos: i };
+  }
+  i = skipSqlTrivia(sql, i + 4, what);
+  if (/^RECURSIVE\b/i.test(sql.slice(i, rangeEnd))) {
+    i = skipSqlTrivia(sql, i + 9, what);
+  }
+
+  const ctes: CteBodySpan[] = [];
+  const cteMap = new Map<string, CteBodySpan>();
+
+  while (i < rangeEnd) {
+    const itemStart = i;
+    let scan = i;
+    let itemEnd = rangeEnd;
+    let hitSelect = false;
+    while (scan < rangeEnd) {
+      const ch = sql[scan]!;
+      if (ch === "'" || ch === "`" || ch === '"') {
+        scan = skipSqlQuoted(sql, scan, what);
+        continue;
+      }
+      if ((ch === "-" && scan + 1 < rangeEnd && sql[scan + 1] === "-") || (ch === "/" && scan + 1 < rangeEnd && sql[scan + 1] === "*")) {
+        scan = skipSqlTrivia(sql, scan, what);
+        continue;
+      }
+      if (ch === "(") {
+        scan = findMatchingCloseParen(sql, scan, rangeEnd, what) + 1;
+        continue;
+      }
+      if (ch === ",") {
+        itemEnd = scan;
+        break;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        const wStart = scan;
+        scan++;
+        while (scan < rangeEnd && /[A-Za-z0-9_$]/.test(sql[scan]!)) scan++;
+        if (sql.slice(wStart, scan).toUpperCase() === "SELECT") {
+          itemEnd = wStart;
+          hitSelect = true;
+          break;
+        }
+        continue;
+      }
+      scan++;
+    }
+
+    const idTok = readSqlIdentToken(sql, itemStart, what);
+    if (idTok && idTok.end <= itemEnd && idTok.name.toUpperCase() !== "SELECT") {
+      let cur = skipSqlTrivia(sql, idTok.end, what);
+      if (cur < itemEnd && sql[cur] === "(") {
+        const afterCols = skipSqlTrivia(sql, findMatchingCloseParen(sql, cur, itemEnd, what) + 1, what);
+        if (/^AS\b/i.test(sql.slice(afterCols, itemEnd))) cur = afterCols;
+      }
+      if (/^AS\b/i.test(sql.slice(cur, itemEnd))) {
+        cur = skipSqlTrivia(sql, cur + 2, what);
+        if (/^NOT\b/i.test(sql.slice(cur, itemEnd))) cur = skipSqlTrivia(sql, cur + 3, what);
+        if (/^MATERIALIZED\b/i.test(sql.slice(cur, itemEnd))) cur = skipSqlTrivia(sql, cur + 12, what);
+        if (cur < itemEnd && sql[cur] === "(" && isSubqueryOpenParen(sql, cur, itemEnd, what)) {
+          const subClose = findMatchingCloseParen(sql, cur, itemEnd, what);
+          const span: CteBodySpan = { name: idTok.name, start: cur + 1, end: subClose };
+          ctes.push(span);
+          cteMap.set(idTok.name, span);
+        }
+      }
+    }
+
+    if (hitSelect) {
+      return { ctes, cteMap, selectPos: itemEnd };
+    }
+    if (itemEnd < rangeEnd && sql[itemEnd] === ",") {
+      i = skipSqlTrivia(sql, itemEnd + 1, what);
+      continue;
+    }
+    return { ctes, cteMap, selectPos: itemEnd };
+  }
+
+  return { ctes, cteMap, selectPos: rangeEnd };
+}
+
+function readFromTableReference(
+  sql: string,
+  afterFromPos: number,
+  limit: number,
+  what: string,
+): { readonly database?: string; readonly table: string; readonly start: number; readonly end: number } | "subquery" | "table_function" | undefined {
+  const refStart = skipSqlTrivia(sql, afterFromPos, what);
+  if (refStart >= limit) return undefined;
+  if (sql[refStart] === "(") return "subquery";
+  const firstTok = readSqlIdentToken(sql, refStart, what);
+  if (!firstTok || firstTok.end > limit) return undefined;
+  const afterFirst = skipSqlTrivia(sql, firstTok.end, what);
+  if (afterFirst < limit && sql[afterFirst] === ".") {
+    const secondStart = skipSqlTrivia(sql, afterFirst + 1, what);
+    const secondTok = readSqlIdentToken(sql, secondStart, what);
+    if (!secondTok || secondTok.end > limit) return undefined;
+    return { database: firstTok.name, table: secondTok.name, start: refStart, end: secondTok.end };
+  }
+  if (afterFirst < limit && sql[afterFirst] === "(") {
+    return "table_function";
+  }
+  return { table: firstTok.name, start: refStart, end: firstTok.end };
+}
+
+function resolvePrimaryFromTarget(
+  sql: string,
+  rangeStart: number,
+  rangeEnd: number,
+  inheritedCtes: ReadonlyMap<string, CteBodySpan>,
+  visitedCtes: Set<string>,
+  what: string,
+): { readonly database?: string; readonly table: string; readonly rawSql: string } | undefined {
+  const { cteMap, selectPos } = parseLeadingCtes(sql, rangeStart, rangeEnd, what);
+  const mergedCtes = new Map(inheritedCtes);
+  for (const [k, v] of cteMap) mergedCtes.set(k, v);
+
+  let i = selectPos;
+  while (i < rangeEnd) {
+    const ch = sql[i]!;
+    if (ch === "'" || ch === "`" || ch === '"') {
+      i = skipSqlQuoted(sql, i, what);
+      continue;
+    }
+    if ((ch === "-" && i + 1 < rangeEnd && sql[i + 1] === "-") || (ch === "/" && i + 1 < rangeEnd && sql[i + 1] === "*")) {
+      i = skipSqlTrivia(sql, i, what);
+      continue;
+    }
+    if (ch === "(") {
+      i = findMatchingCloseParen(sql, i, rangeEnd, what) + 1;
       continue;
     }
     if (/[A-Za-z_]/.test(ch)) {
       const start = i;
       i++;
-      while (i < n && /[A-Za-z0-9_$]/.test(selectSql[i]!)) i++;
-      const word = selectSql.slice(start, i);
-      if (word.toUpperCase() === "FROM") {
-        const refStart = skipSqlTrivia(selectSql, i, what);
-        if (refStart < n && selectSql[refStart] !== "(") {
-          const firstTok = readSqlIdentToken(selectSql, refStart, what);
-          if (firstTok) {
-            const afterFirst = skipSqlTrivia(selectSql, firstTok.end, what);
-            let db: string | undefined;
-            let tbl: string;
-            let refEnd: number;
-            if (afterFirst < n && selectSql[afterFirst] === ".") {
-              const secondStart = skipSqlTrivia(selectSql, afterFirst + 1, what);
-              const secondTok = readSqlIdentToken(selectSql, secondStart, what);
-              if (!secondTok) continue;
-              db = firstTok.name;
-              tbl = secondTok.name;
-              refEnd = secondTok.end;
-            } else {
-              if (afterFirst < n && selectSql[afterFirst] === "(") {
-                // Table function such as `numbers(10)` or `format(...)` — do not rewrite.
-                continue;
-              }
-              tbl = firstTok.name;
-              refEnd = firstTok.end;
-            }
-            const isMatch =
-              source !== undefined
-                ? (db === source.database && tbl === source.table) || (db === undefined && tbl === source.table)
-                : true;
-            if (isMatch) {
-              matchedTableSql ??= selectSql.slice(refStart, refEnd);
-              out += selectSql.slice(chunkStart, refStart) + qCte;
-              chunkStart = refEnd;
-              rewritten = true;
-              i = refEnd;
-              continue;
-            }
+      while (i < rangeEnd && /[A-Za-z0-9_$]/.test(sql[i]!)) i++;
+      if (sql.slice(start, i).toUpperCase() === "FROM") {
+        const ref = readFromTableReference(sql, i, rangeEnd, what);
+        if (ref === "subquery") {
+          const openAt = skipSqlTrivia(sql, i, what);
+          const closeAt = findMatchingCloseParen(sql, openAt, rangeEnd, what);
+          return resolvePrimaryFromTarget(sql, openAt + 1, closeAt, mergedCtes, visitedCtes, what);
+        }
+        if (ref === "table_function" || ref === undefined) return undefined;
+        if (ref.database === undefined) {
+          const cteSpan = mergedCtes.get(ref.table);
+          if (cteSpan) {
+            if (visitedCtes.has(ref.table)) return undefined;
+            visitedCtes.add(ref.table);
+            return resolvePrimaryFromTarget(sql, cteSpan.start, cteSpan.end, mergedCtes, visitedCtes, what);
           }
         }
+        return {
+          ...(ref.database !== undefined ? { database: ref.database } : {}),
+          table: ref.table,
+          rawSql: sql.slice(ref.start, ref.end),
+        };
       }
       continue;
     }
     i++;
   }
+  return undefined;
+}
+
+/**
+ * Quote-, comment-, subquery-, and CTE-aware rewriter that replaces the target source table reference
+ * in a `SELECT` query's `FROM` clause with a CTE identifier (`_chdf_mv_sample`) so `checkMvLatencyGuard()`
+ * evaluates the MV's actual `selectSql` strictly over `sampleRows` without hitting production tables
+ * or rewriting `EXTRACT(... FROM ...)` / `TRIM(... FROM ...)` / secondary lookup subqueries.
+ */
+function rewriteSourceTableInSelect(
+  selectSql: string,
+  source: { readonly database: string; readonly table: string } | undefined,
+  cteName: string,
+): {
+  readonly sql: string;
+  readonly rewritten: boolean;
+  readonly matchedTableSql?: string;
+  readonly resolvedSource?: { readonly database?: string; readonly table: string };
+} {
+  const what = "checkMvLatencyGuard() view SELECT";
+  const qCte = quote(cteName);
+
+  let targetDb: string | undefined;
+  let targetTable: string;
+  let allowUnqualifiedWhenDbSet: boolean;
+  if (source !== undefined) {
+    targetDb = source.database;
+    targetTable = source.table;
+    allowUnqualifiedWhenDbSet = true;
+  } else {
+    const primary = resolvePrimaryFromTarget(selectSql, 0, selectSql.length, new Map(), new Set(), what);
+    if (!primary) return { sql: selectSql, rewritten: false };
+    targetDb = primary.database;
+    targetTable = primary.table;
+    allowUnqualifiedWhenDbSet = false;
+  }
+
+  const replacements: { readonly start: number; readonly end: number; readonly rawSql: string }[] = [];
+
+  const scanExprParens = (exprStart: number, exprEnd: number, activeCtes: ReadonlySet<string>): void => {
+    let i = exprStart;
+    while (i < exprEnd) {
+      const ch = selectSql[i]!;
+      if (ch === "'" || ch === "`" || ch === '"') {
+        i = skipSqlQuoted(selectSql, i, what);
+        continue;
+      }
+      if ((ch === "-" && i + 1 < exprEnd && selectSql[i + 1] === "-") || (ch === "/" && i + 1 < exprEnd && selectSql[i + 1] === "*")) {
+        i = skipSqlTrivia(selectSql, i, what);
+        continue;
+      }
+      if (ch === "(") {
+        const closeAt = findMatchingCloseParen(selectSql, i, exprEnd, what);
+        if (isSubqueryOpenParen(selectSql, i, closeAt, what)) {
+          scanQueryScope(i + 1, closeAt, activeCtes);
+        } else {
+          scanExprParens(i + 1, closeAt, activeCtes);
+        }
+        i = closeAt + 1;
+        continue;
+      }
+      i++;
+    }
+  };
+
+  const scanQueryScope = (rangeStart: number, rangeEnd: number, inheritedCtes: ReadonlySet<string>): void => {
+    const { ctes, selectPos } = parseLeadingCtes(selectSql, rangeStart, rangeEnd, what);
+    const activeCtes = new Set(inheritedCtes);
+    for (const cte of ctes) {
+      scanQueryScope(cte.start, cte.end, activeCtes);
+      activeCtes.add(cte.name);
+    }
+
+    let i = selectPos;
+    while (i < rangeEnd) {
+      const ch = selectSql[i]!;
+      if (ch === "'" || ch === "`" || ch === '"') {
+        i = skipSqlQuoted(selectSql, i, what);
+        continue;
+      }
+      if ((ch === "-" && i + 1 < rangeEnd && selectSql[i + 1] === "-") || (ch === "/" && i + 1 < rangeEnd && selectSql[i + 1] === "*")) {
+        i = skipSqlTrivia(selectSql, i, what);
+        continue;
+      }
+      if (ch === "(") {
+        const closeAt = findMatchingCloseParen(selectSql, i, rangeEnd, what);
+        if (isSubqueryOpenParen(selectSql, i, closeAt, what)) {
+          scanQueryScope(i + 1, closeAt, activeCtes);
+        } else {
+          scanExprParens(i + 1, closeAt, activeCtes);
+        }
+        i = closeAt + 1;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        const start = i;
+        i++;
+        while (i < rangeEnd && /[A-Za-z0-9_$]/.test(selectSql[i]!)) i++;
+        if (selectSql.slice(start, i).toUpperCase() === "FROM") {
+          const ref = readFromTableReference(selectSql, i, rangeEnd, what);
+          if (ref && ref !== "subquery" && ref !== "table_function") {
+            const isCteRef = ref.database === undefined && activeCtes.has(ref.table);
+            if (!isCteRef) {
+              const isMatch =
+                targetDb !== undefined
+                  ? (ref.database === targetDb && ref.table === targetTable) ||
+                    (allowUnqualifiedWhenDbSet && ref.database === undefined && ref.table === targetTable)
+                  : ref.database === undefined && ref.table === targetTable;
+              if (isMatch) {
+                replacements.push({
+                  start: ref.start,
+                  end: ref.end,
+                  rawSql: selectSql.slice(ref.start, ref.end),
+                });
+                i = ref.end;
+                continue;
+              }
+            }
+          }
+        }
+        continue;
+      }
+      i++;
+    }
+  };
+
+  scanQueryScope(0, selectSql.length, new Set());
+  if (replacements.length === 0) {
+    return { sql: selectSql, rewritten: false };
+  }
+
+  replacements.sort((a, b) => a.start - b.start);
+  let out = "";
+  let cursor = 0;
+  for (const rep of replacements) {
+    out += selectSql.slice(cursor, rep.start) + qCte;
+    cursor = rep.end;
+  }
+  out += selectSql.slice(cursor);
 
   return {
-    sql: rewritten ? out + selectSql.slice(chunkStart) : selectSql,
-    rewritten,
-    ...(matchedTableSql !== undefined ? { matchedTableSql } : {}),
+    sql: out,
+    rewritten: true,
+    matchedTableSql: replacements[0]!.rawSql,
+    resolvedSource: {
+      ...(targetDb !== undefined ? { database: targetDb } : {}),
+      table: targetTable,
+    },
   };
 }
 
-function serializeSampleRowsToJsonEachRow(rows: readonly Readonly<Record<string, unknown>>[]): string {
-  const lines: string[] = [];
+let guardUtf8Enc: TextEncoder | undefined;
+let guardStrictUtf8Dec: TextDecoder | undefined;
+const getGuardUtf8Enc = (): TextEncoder => (guardUtf8Enc ??= new TextEncoder());
+const getGuardStrictUtf8Dec = (): TextDecoder =>
+  (guardStrictUtf8Dec ??= new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }));
+
+function guardBytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function canWrapInClickHouseNullable(d: ChDtype): boolean {
+  return (
+    d.kind !== "nullable" &&
+    d.kind !== "lowCardinality" &&
+    d.kind !== "array" &&
+    d.kind !== "map" &&
+    d.kind !== "tuple" &&
+    d.kind !== "geo" &&
+    d.kind !== "json"
+  );
+}
+
+function isNullableClickHouseType(typeStr: string): boolean {
+  let cur = parseDtype(typeStr);
+  while (cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+    cur = cur.inner;
+  }
+  return cur.kind === "nullable";
+}
+
+function sanitizeJsonEachRowColType(rawType: string): string {
+  const clean = typeText(rawType);
+  const parsed = parseDtype(clean);
+  if (parsed.kind === "simpleAggregateFunction") {
+    return typeText(formatDtype(parsed.inner));
+  }
+  return clean;
+}
+
+function inferSampleColumnType(values: readonly unknown[], allowNullable = true): string {
+  const nonNull: unknown[] = [];
+  let hasNull = false;
+  for (const v of values) {
+    if (v === null || v === undefined) {
+      hasNull = true;
+    } else {
+      nonNull.push(v);
+    }
+  }
+  if (nonNull.length === 0) {
+    return allowNullable ? "Nullable(String)" : "String";
+  }
+
+  let baseType = "String";
+
+  if (nonNull.every((v) => typeof v === "boolean")) {
+    baseType = "Bool";
+  } else if (nonNull.every(isDecimalValue)) {
+    let maxScale = 0;
+    let maxDigits = 1;
+    for (const d of nonNull as readonly { readonly unscaled: bigint; readonly scale: number }[]) {
+      if (d.scale > maxScale) maxScale = d.scale;
+      const absStr = (d.unscaled < 0n ? -d.unscaled : d.unscaled).toString();
+      const digits = Math.max(absStr.length, d.scale + 1);
+      if (digits > maxDigits) maxDigits = digits;
+    }
+    baseType = maxDigits > 38 ? `Decimal(76, ${maxScale})` : `Decimal(38, ${maxScale})`;
+  } else if (nonNull.every(isInstantValue)) {
+    let maxPrec = 0;
+    let tz: string | undefined;
+    for (const inst of nonNull as readonly { readonly precision: number; readonly tz?: string }[]) {
+      if (inst.precision > maxPrec) maxPrec = inst.precision;
+      if (tz === undefined && typeof inst.tz === "string" && inst.tz.length > 0) tz = inst.tz;
+    }
+    baseType = tz ? `DateTime64(${maxPrec}, '${escapeSqlString(tz)}')` : `DateTime64(${maxPrec})`;
+  } else if (nonNull.every((v) => v instanceof Date)) {
+    baseType = "DateTime64(3, 'UTC')";
+  } else if (nonNull.every(isDateValue)) {
+    const needsWide = (nonNull as readonly { readonly days: number }[]).some((d) => d.days < 0 || d.days > 65535);
+    baseType = needsWide ? "Date32" : "Date";
+  } else if (nonNull.every((v) => typeof v === "bigint")) {
+    const bigs = nonNull as readonly bigint[];
+    const hasNeg = bigs.some((b) => b < 0n);
+    const maxI64 = (1n << 63n) - 1n;
+    const minI64 = -(1n << 63n);
+    const maxU64 = (1n << 64n) - 1n;
+    const maxI128 = (1n << 127n) - 1n;
+    const minI128 = -(1n << 127n);
+    const maxU128 = (1n << 128n) - 1n;
+    if (hasNeg) {
+      if (bigs.some((b) => b < minI128 || b > maxI128)) baseType = "Int256";
+      else if (bigs.some((b) => b < minI64 || b > maxI64)) baseType = "Int128";
+      else baseType = "Int64";
+    } else {
+      if (bigs.some((b) => b > maxU128)) baseType = "UInt256";
+      else if (bigs.some((b) => b > maxU64)) baseType = "UInt128";
+      else if (bigs.some((b) => b > maxI64)) baseType = "UInt64";
+      else baseType = "Int64";
+    }
+  } else if (nonNull.every((v) => typeof v === "number" || typeof v === "bigint")) {
+    const allSafeInts = nonNull.every(
+      (v) => typeof v === "bigint" || (typeof v === "number" && Number.isSafeInteger(v) && !Object.is(v, -0)),
+    );
+    baseType = allSafeInts && nonNull.every((v) => typeof v === "number") ? "Int64" : "Float64";
+  } else if (nonNull.every((v) => v instanceof Uint8Array)) {
+    baseType = "String";
+  } else if (nonNull.every((v) => Array.isArray(v))) {
+    const allElements: unknown[] = [];
+    for (const arr of nonNull as readonly (readonly unknown[])[]) {
+      for (const el of arr) allElements.push(el);
+    }
+    // Empty arrays `[]` default to `Array(String)` so ClickHouse never infers `Array(Nullable(Nothing))`.
+    const itemType = allElements.length === 0 ? "String" : inferSampleColumnType(allElements, true);
+    return `Array(${itemType})`;
+  } else if (nonNull.every((v) => v instanceof Map)) {
+    const allKeys: unknown[] = [];
+    const allVals: unknown[] = [];
+    for (const m of nonNull as readonly ReadonlyMap<unknown, unknown>[]) {
+      for (const [mk, mv] of m.entries()) {
+        allKeys.push(mk);
+        allVals.push(mv);
+      }
+    }
+    if (allKeys.length === 0) return "Map(String, String)";
+    return `Map(${inferSampleColumnType(allKeys, false)}, ${inferSampleColumnType(allVals, true)})`;
+  }
+
+  const cleanBase = typeText(baseType);
+  if (allowNullable && hasNull && canWrapInClickHouseNullable(parseDtype(cleanBase))) {
+    return `Nullable(${cleanBase})`;
+  }
+  return cleanBase;
+}
+
+function unwrapSampleCellValue(value: unknown, rowIndex: number): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return "NaN";
+    if (value === Infinity) return "Infinity";
+    if (value === -Infinity) return "-Infinity";
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (isDecimalValue(value)) {
+    return formatDecimal(value.unscaled, value.scale);
+  }
+  if (isDateValue(value)) {
+    return civilDate(BigInt(value.days)).text;
+  }
+  if (isInstantValue(value)) {
+    return `${instantWire(value.ticks, value.precision).replace(" ", "T")}Z`;
+  }
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) {
+      fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${rowIndex}] contains an invalid Date.`);
+    }
+    return value.toISOString();
+  }
+  if (value instanceof Uint8Array) {
+    return isValidUtf8(value) ? getGuardStrictUtf8Dec().decode(value) : guardBytesToHex(value);
+  }
+  if (value instanceof Map) {
+    const out: Record<string, unknown> = {};
+    for (const [mk, mv] of value.entries()) {
+      const k = String(unwrapSampleCellValue(mk, rowIndex));
+      Object.defineProperty(out, k, {
+        value: unwrapSampleCellValue(mv, rowIndex),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  if (Array.isArray(value)) {
+    return value.map((el) => unwrapSampleCellValue(el, rowIndex));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      Object.defineProperty(out, k, {
+        value: unwrapSampleCellValue(v, rowIndex),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${rowIndex}] could not be serialized as JSON.`);
+}
+
+function validateSampleRowObjects(rows: readonly Readonly<Record<string, unknown>>[]): readonly string[] {
+  const keys: string[] = [];
+  const seenKeys = new Set<string>();
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     if (row === null || typeof row !== "object" || Array.isArray(row)) {
       fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${i}] must be a plain object.`);
     }
-    const json = JSON.stringify(row, (_k, v: unknown) => {
-      if (typeof v === "bigint") {
-        return v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString();
+    for (const k of Object.keys(row)) {
+      if (FORBIDDEN_SETTING_KEYS.has(k)) {
+        fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${i}] contains forbidden key ${JSON.stringify(k)}.`);
       }
-      return v;
-    });
-    if (json === undefined) {
+      if (!seenKeys.has(k)) {
+        ident(k);
+        seenKeys.add(k);
+        keys.push(k);
+      }
+      unwrapSampleCellValue(row[k], i);
+    }
+  }
+  return keys;
+}
+
+async function describeGuardSourceColumns(
+  transport: Transport,
+  matchedTableSql: string,
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, string>> {
+  const sql = `DESCRIBE TABLE ${matchedTableSql}`;
+  const wireSql = `${sql}\nFORMAT RowBinaryWithNamesAndTypes`;
+  const resp = await transport.execute({
+    queryId: randomQueryId("chdf-mv-desc"),
+    small: true,
+    ...(signal ? { signal } : {}),
+    query: {
+      sql,
+      wireSql,
+      params: [],
+      unbound: [],
+      schema: [],
+      codec: "row_binary",
+      settings: [],
+      planHash: "mvGuardDescribe",
+      compilerVersion: COMPILER_VERSION,
+      irVersion: IR_VERSION,
+      opaque: [],
+      map: [],
+      relative: [],
+      checks: [],
+      ledger: { laws: [], entries: [] },
+      format: () => sql,
+    } as never,
+  });
+  const decoded = decodeRowBinaryRaw(await readStreamBytes(resp.batches));
+  const nameCol = decoded.columns.find((c) => c.info.name === "name");
+  const typeCol = decoded.columns.find((c) => c.info.name === "type");
+  const out = new Map<string, string>();
+  if (nameCol && typeCol) {
+    for (let r = 0; r < decoded.rows; r++) {
+      const n = nameCol.readValue(r);
+      const ty = typeCol.readValue(r);
+      if (typeof n === "string" && typeof ty === "string" && n.length > 0 && ty.length > 0) {
+        out.set(n, ty);
+      }
+    }
+  }
+  return out;
+}
+
+async function buildTypedSampleCteSql(
+  conn: unknown,
+  mvSpec: MvLatencyGuardSpec,
+  mvSource: { readonly database: string; readonly table: string } | undefined,
+  rewrittenSelect: {
+    readonly matchedTableSql?: string;
+    readonly resolvedSource?: { readonly database?: string; readonly table: string };
+  },
+  rows: readonly Readonly<Record<string, unknown>>[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const sampleKeys = validateSampleRowObjects(rows);
+  const knownColTypes = new Map<string, string>();
+
+  const fromWeakMap = MV_SOURCE_SCHEMA.get(mvSpec as MvSynthesisResult);
+  if (fromWeakMap) {
+    for (const [cn, ct] of fromWeakMap) knownColTypes.set(cn, ct);
+  }
+
+  const targetRef = mvSource ?? rewrittenSelect.resolvedSource;
+  if (targetRef && conn !== null && typeof conn === "object") {
+    const snap = connectionSnapshot(conn as Connection);
+    if (snap) {
+      const candidates = snap.tables.filter((tb) =>
+        targetRef.database !== undefined
+          ? tb.database === targetRef.database && tb.table === targetRef.table
+          : tb.table === targetRef.table,
+      );
+      const matchedTbl =
+        candidates.find((tb) => tb.database === (targetRef.database ?? "default")) ?? candidates[0];
+      if (matchedTbl) {
+        for (const col of matchedTbl.columns) {
+          if (!knownColTypes.has(col.name)) knownColTypes.set(col.name, col.typeText);
+        }
+      }
+    }
+  }
+
+  if (
+    rewrittenSelect.matchedTableSql &&
+    (knownColTypes.size === 0 || sampleKeys.some((k) => !knownColTypes.has(k))) &&
+    conn !== null &&
+    typeof conn === "object"
+  ) {
+    const transport = isTransportLike(conn) ? conn : connectionTransport(conn);
+    if (transport && transport.kind !== "mock") {
+      try {
+        const described = await describeGuardSourceColumns(transport, rewrittenSelect.matchedTableSql, signal);
+        for (const [cn, ct] of described) {
+          if (!knownColTypes.has(cn)) knownColTypes.set(cn, ct);
+        }
+      } catch {
+        // Non-existent or inaccessible table: fall back cleanly to inferred sample column types.
+      }
+    }
+  }
+
+  const allCols: string[] = [];
+  const seenCols = new Set<string>();
+  for (const cn of knownColTypes.keys()) {
+    ident(cn);
+    seenCols.add(cn);
+    allCols.push(cn);
+  }
+  for (const cn of sampleKeys) {
+    if (!seenCols.has(cn)) {
+      seenCols.add(cn);
+      allCols.push(cn);
+    }
+  }
+  if (allCols.length === 0) {
+    allCols.push("_chdf_empty_col");
+    knownColTypes.set("_chdf_empty_col", "Nullable(UInt8)");
+  }
+
+  const resolvedTypes = new Map<string, string>();
+  const hexCols = new Map<string, "scalar" | "array">();
+  for (const col of allCols) {
+    const colValues = rows.map((r) => r[col]);
+    const targetType = knownColTypes.has(col)
+      ? sanitizeJsonEachRowColType(knownColTypes.get(col)!)
+      : inferSampleColumnType(colValues, true);
+    resolvedTypes.set(col, targetType);
+
+    if (colValues.some((v) => v instanceof Uint8Array && !isValidUtf8(v))) {
+      hexCols.set(col, "scalar");
+    } else if (
+      colValues.some(
+        (v) => Array.isArray(v) && v.some((el) => el instanceof Uint8Array && !isValidUtf8(el)),
+      )
+    ) {
+      hexCols.set(col, "array");
+    }
+  }
+
+  const structureSql = allCols
+    .map((col) => {
+      const targetType = resolvedTypes.get(col)!;
+      const hexKind = hexCols.get(col);
+      if (hexKind === "scalar") {
+        return `${quote(col)} ${isNullableClickHouseType(targetType) ? "Nullable(String)" : "String"}`;
+      }
+      if (hexKind === "array") {
+        return `${quote(col)} Array(String)`;
+      }
+      return `${quote(col)} ${targetType}`;
+    })
+    .join(", ");
+
+  const lines: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    const serialized: Record<string, unknown> = {};
+    for (const k of Object.keys(row)) {
+      const v = row[k];
+      if (v === undefined) continue;
+      const hexKind = hexCols.get(k);
+      let cell: unknown;
+      if (hexKind === "scalar") {
+        if (v === null) cell = null;
+        else if (v instanceof Uint8Array) cell = guardBytesToHex(v);
+        else if (typeof v === "string") cell = guardBytesToHex(getGuardUtf8Enc().encode(v));
+        else fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${i}].${k} expected Uint8Array, string, or null.`);
+      } else if (hexKind === "array") {
+        if (!Array.isArray(v)) fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${i}].${k} expected an array.`);
+        cell = v.map((el) => {
+          if (el instanceof Uint8Array) return guardBytesToHex(el);
+          if (typeof el === "string") return guardBytesToHex(getGuardUtf8Enc().encode(el));
+          return fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${i}].${k} element expected Uint8Array or string.`);
+        });
+      } else {
+        cell = unwrapSampleCellValue(v, i);
+      }
+      Object.defineProperty(serialized, k, {
+        value: cell,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    const line = JSON.stringify(serialized);
+    if (line === undefined) {
       fail("E-TYPE", `checkMvLatencyGuard() sampleRows[${i}] could not be serialized as JSON.`);
     }
-    lines.push(json);
+    lines.push(line);
   }
-  return lines.join("\n");
+  const ndjson = lines.join("\n");
+
+  const selectProjection =
+    hexCols.size === 0
+      ? "*"
+      : allCols
+          .map((col) => {
+            const targetType = resolvedTypes.get(col)!;
+            const hexKind = hexCols.get(col);
+            if (hexKind === "scalar") {
+              return `CAST(unhex(${quote(col)}) AS ${targetType}) AS ${quote(col)}`;
+            }
+            if (hexKind === "array") {
+              const parsed = parseDtype(targetType);
+              const itemType = parsed.kind === "array" ? typeText(formatDtype(parsed.item)) : "String";
+              return `arrayMap(_chdf_b -> CAST(unhex(_chdf_b) AS ${itemType}), ${quote(col)}) AS ${quote(col)}`;
+            }
+            return quote(col);
+          })
+          .join(", ");
+
+  return `SELECT ${selectProjection} FROM format(JSONEachRow, '${escapeSqlString(structureSql)}', '${escapeSqlString(ndjson)}')`;
 }
 
 function validateQualifiedName(raw: string, what: string): string {
@@ -3336,12 +4187,11 @@ export async function checkMvLatencyGuard(
       }
     } else if (rewrittenSelect.rewritten) {
       const boundedSample = sampleRows.slice(0, maxRows + 1);
-      const ndjson = serializeSampleRowsToJsonEachRow(boundedSample);
-      const sampleCteSql = `SELECT * FROM format(JSONEachRow, '${escapeSqlString(ndjson)}')`;
+      const sampleCteSql = await buildTypedSampleCteSql(conn, mvSpec, mvSource, rewrittenSelect, boundedSample, lim.signal);
       probeSql = `WITH ${quote(sampleCteName)} AS (${sampleCteSql})\nSELECT toUInt8(1) AS \`_chdf_ok\` FROM (${rewrittenSelect.sql}) AS \`_chdf_mv_guard\` LIMIT ${maxRows + 1}\nSETTINGS ${settingsClause}`;
     } else {
       // Validate row objects even when viewSelectSql has no FROM table (e.g. `SELECT 1 AS a`).
-      serializeSampleRowsToJsonEachRow(sampleRows.slice(0, maxRows + 1));
+      validateSampleRowObjects(sampleRows.slice(0, maxRows + 1));
       probeSql = `SELECT toUInt8(1) AS \`_chdf_ok\` FROM (${selectSql}) AS \`_chdf_mv_guard\` LIMIT ${probeLimit}\nSETTINGS ${settingsClause}`;
     }
   } else if (typeof sampleRows === "string") {

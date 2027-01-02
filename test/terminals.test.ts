@@ -1650,7 +1650,8 @@ test("L5, L8/wire [fixture]: M-03 conn.inline() formats unnamed, named, nested, 
 
   // Hostile strings inside Tuple format with ClickHouse tuple parentheses and SQL escapes (never array brackets).
   const hostileTup = conn.inline([{ u: [10, "a'b\\c\nd\te\0f"] as const }], { u: t.Tuple(t.Int32, t.String) });
-  assert.equal(hostileTup.sql().params[0]!.value, "[((10,'a\\'b\\\\c\\nd\\te\\0f'))]");
+  assert.deepEqual(hostileTup.sql().params[0]!.value, [[["10", "a'b\\c\nd\te\0f"]]]);
+  assert.equal(paramText(wireParams(hostileTup.sql())[hostileTup.sql().params[0]!.name]), "[((10,'a''b\\\\c\\nd\\te\\0f'))]");
   const liveUrl = LIVE_URL ?? "http://127.0.0.1:28123";
   let liveOk = false;
   try {

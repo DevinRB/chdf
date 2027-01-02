@@ -1,7 +1,7 @@
 // Cryptographic analytical receipts & hash-chained audit ledger (`@chdf/chdf/receipt`, ADR 0256).
 // Pure TypeScript, zero `node:*` imports, zero compiler, zero Arrow/Flechette, zero runtime dependencies (L10).
 
-import type { ResultMeta, Schema, Table } from "../spec/contracts.ts";
+import type { ChDtype, ResultMeta, Schema, Table } from "../spec/contracts.ts";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -11,7 +11,7 @@ import {
   resolveEd25519CryptoKey,
   sha256Hex,
 } from "./crypto-shared.ts";
-import { civilDate, daysFromCivil, formatDecimal, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
+import { civilDate, daysFromCivil, formatDecimal, isDateValue, isDecimalValue, isInstantValue, isValidUtf8, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 
 /** Public Ed25519 JSON Web Key (RFC 8037) accepted by async receipt verification APIs. */
@@ -1353,6 +1353,77 @@ function assertTableForReceipt(table: unknown, caller: string): Table<Schema> {
   return table as Table<Schema>;
 }
 
+let strictReceiptUtf8Dec: TextDecoder | undefined;
+const getStrictReceiptUtf8Dec = (): TextDecoder =>
+  (strictReceiptUtf8Dec ??= new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }));
+
+function unwrapReceiptDtype(d: ChDtype): ChDtype {
+  let cur = d;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+    cur = cur.inner;
+  }
+  return cur;
+}
+
+function isByteCapableReceiptCol(
+  info: { readonly dtype?: ChDtype; readonly typeText?: string },
+  col: { readonly get?: unknown; readonly getBytes?: unknown } | undefined,
+): boolean {
+  if (!col || typeof col.getBytes !== "function") return false;
+  const dt =
+    info.dtype ??
+    (typeof info.typeText === "string" && info.typeText.length > 0 ? parseDtype(info.typeText) : undefined);
+  if (!dt) return false;
+  return unwrapReceiptDtype(dt).kind === "string";
+}
+
+function extractLosslessTableRows(table: Table<Schema>): readonly Record<string, unknown>[] {
+  if (table.columns.length === 0 || typeof (table as { readonly col?: unknown }).col !== "function") {
+    return table.toObjects() as readonly Record<string, unknown>[];
+  }
+  const colAccessors = table.columns.map((info) => {
+    const name = String(info.name);
+    const col = table.col(name as never) as unknown as {
+      get(r: number): unknown;
+      getBytes?(r: number): Uint8Array | null;
+    };
+    return {
+      name,
+      col,
+      byteCapable: isByteCapableReceiptCol(info, col),
+    };
+  });
+  const n = table.numRows;
+  const rows = new Array<Record<string, unknown>>(n);
+  for (let r = 0; r < n; r++) {
+    const rowObj: Record<string, unknown> = {};
+    for (let c = 0; c < colAccessors.length; c++) {
+      const acc = colAccessors[c]!;
+      let val: unknown;
+      if (acc.byteCapable) {
+        const raw = acc.col.getBytes!(r);
+        if (raw === null || raw === undefined) {
+          val = null;
+        } else if (isValidUtf8(raw)) {
+          val = getStrictReceiptUtf8Dec().decode(raw);
+        } else {
+          val = raw.constructor === Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+        }
+      } else {
+        val = acc.col.get(r);
+      }
+      Object.defineProperty(rowObj, acc.name, {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    rows[r] = rowObj;
+  }
+  return rows;
+}
+
 function buildTableReceiptPayload(
   table: Table<Schema>,
   metadata: Readonly<Record<string, unknown>> | undefined,
@@ -1366,7 +1437,7 @@ function buildTableReceiptPayload(
     name: String(c.name),
     type: String(c.typeText ?? ""),
   }));
-  const rowsHash = hashPayload(table.toObjects());
+  const rowsHash = hashPayload(extractLosslessTableRows(table));
   const approximate =
     Array.isArray(meta.approximate) && meta.approximate.length > 0 ? [...meta.approximate] : undefined;
   return {

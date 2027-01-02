@@ -42,6 +42,7 @@ import type {
   WhereOp,
 } from "../spec/contracts.ts";
 import { ident } from "./classify.ts";
+import { decodeCursor } from "./cursor.ts";
 import { isDateValue, isInstantValue, parseDtype } from "./dtype.ts";
 import { ChdfError, errorDetail, fail, hasExplicitSuggestion, nearest } from "./errors.ts";
 import {
@@ -1311,7 +1312,11 @@ function expandRelations(
   startFrame: Fr,
   dottedPaths: readonly string[],
   recordedAtOverrides?: unknown,
+  policy?: RequestPolicy,
+  visited?: ReadonlySet<string>,
 ): JoinedContext {
+  const activeVisited: ReadonlySet<string> =
+    visited ?? (base ? new Set([tableKey(base.database, base.table)]) : new Set());
   const modelFrames = internals ? [startFrame, ...internals.ordered.map((e) => e.frame)] : [startFrame];
   // Pre-collect referenced leaves and child-relation left keys per hop prefix so each target
   // frame is projected down to only the columns needed before joining (keeps SQL lean and avoids
@@ -1417,12 +1422,13 @@ function expandRelations(
         }
       }
     }
-    const available = new Set(target.frame.cols.map((c) => c.name));
-    const keep = target.frame.cols.map((c) => c.name).filter((name) => needed.has(name));
+    const targetBaseFrame = applyTargetRequiredFilters(internals, target, policy, recordedAtOverrides, activeVisited);
+    const available = new Set(targetBaseFrame.cols.map((c) => c.name));
+    const keep = targetBaseFrame.cols.map((c) => c.name).filter((name) => needed.has(name));
     const rightFrame =
-      target.frame.cols.length > 0 && keep.length > 0 && keep.length < target.frame.cols.length && rel.on.every(([, rk]) => available.has(rk)) && (rel.kind !== "asof" || available.has(rel.time[1]))
-        ? target.frame.select(...keep)
-        : target.frame;
+      targetBaseFrame.cols.length > 0 && keep.length > 0 && keep.length < targetBaseFrame.cols.length && rel.on.every(([, rk]) => available.has(rk)) && (rel.kind !== "asof" || available.has(rel.time[1]))
+        ? targetBaseFrame.select(...keep)
+        : targetBaseFrame;
 
     // Build mapped-key join on current frame's column names.
     const onMap: Record<string, string> = Object.create(null);
@@ -1847,6 +1853,7 @@ function summarizeImpl(
   entry?: ModelTableEntry,
   rollupTargets?: readonly (readonly [string, Measure])[],
   preExpanded?: JoinedContext,
+  policy?: RequestPolicy,
 ): Fr {
   given(spec, "summarize", "by", "measures", "where", "having", "last", "timeRange", "every", "on", "tz", "recordedAt", "orderBy", "limit", "offset", "cursor", "totals", "compare");
 
@@ -1990,7 +1997,7 @@ function summarizeImpl(
         collectDottedFromNode(entry.measures.get(baseName)!.node, entry.frame.c, dotted);
       }
     }
-    ctx = expandRelations(internals, entry, frame, [...dotted], spec.recordedAt);
+    ctx = expandRelations(internals, entry, frame, [...dotted], spec.recordedAt, policy);
   }
   let current = preExpanded ? frame : ctx.frame;
 
@@ -2203,6 +2210,23 @@ function summarizeImpl(
     return rec;
   };
 
+  const filteredFanoutTargets = new Map<string, Fr>();
+  const getTargetFrame = (target: ModelTableEntry): Fr => {
+    const k = tableKey(target.database, target.table);
+    let f = filteredFanoutTargets.get(k);
+    if (!f) {
+      f = applyTargetRequiredFilters(
+        internals,
+        target,
+        policy,
+        spec.recordedAt,
+        new Set(entry ? [tableKey(entry.database, entry.table)] : []),
+      );
+      filteredFanoutTargets.set(k, f);
+    }
+    return f;
+  };
+
   const runAgg = (
     src: Fr,
     wholeFrame: boolean,
@@ -2212,6 +2236,16 @@ function summarizeImpl(
     let work = src;
     if (!wholeFrame && overrideBucket && timeCol && work.col(timeCol).rt.nullable) {
       work = work.filter(work.col(timeCol).notNull());
+    }
+    if (usedFanoutRels.size > 0) {
+      for (const rn of usedFanoutRels) {
+        const { rel, target } = fanoutRels.get(rn)!;
+        if (rel.how === "inner") {
+          const lToRMap: Record<string, string> = Object.create(null);
+          for (const [lk, rk] of rel.on) lToRMap[lk] = rk;
+          work = work.semiJoin(getTargetFrame(target), { on: lToRMap });
+        }
+      }
     }
     const rCols = ctx.replayCols(work);
     const { byExprs, hasComputedBy } = wholeFrame ? { byExprs: Object.create(null) as Record<string, Ex>, hasComputedBy: false } : resolveByExprs(work, rCols);
@@ -2301,7 +2335,7 @@ function summarizeImpl(
           for (const [lk, rk] of rel.on) rToL[rk] = lk;
           const factRec: Record<string, Ex> = Object.create(null);
           for (const fm of mList) factRec[fm.name] = fm.ex;
-          const factAgg = target.frame.semiJoin(work, { on: rToL }).agg(factRec);
+          const factAgg = getTargetFrame(target).semiJoin(work, { on: rToL }).agg(factRec);
           joined = joined ? joined.crossJoin(factAgg) : factAgg;
         }
         aggOut = joined!;
@@ -2336,15 +2370,15 @@ function summarizeImpl(
               rToL[rk] = lk;
               lToR.set(lk, rk);
             }
-            const scoped = target.frame.semiJoin(work, { on: rToL });
+            const scoped = getTargetFrame(target).semiJoin(work, { on: rToL });
             const childGroupRec: Record<string, Ex> = Object.create(null);
             for (const k of outputKeys) childGroupRec[k] = scoped.col(lToR.get(k)!);
             const factRec: Record<string, Ex> = Object.create(null);
             for (const fm of mList) factRec[fm.name] = fm.ex;
             const factAgg = scoped.groupBy(childGroupRec).agg(factRec);
             const hasNullableKey = outputKeys.some((k) => joined.col(k).rt.nullable || factAgg.col(k).rt.nullable);
-            joined = joined.leftJoin(factAgg, { on: outputKeys, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
-            joined = zeroFillS4(joined, mList);
+            joined = joined.join(factAgg, { on: outputKeys, how: rel.how, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
+            if (rel.how === "left") joined = zeroFillS4(joined, mList);
           }
           aggOut = joined;
         } else if (allTargetsHaveOutputKeys) {
@@ -2365,6 +2399,7 @@ function summarizeImpl(
           const bByExprs = resolveByExprs(bridgeWork, bCols).byExprs;
           for (const rn of usedFanoutRels) {
             const { rel, target } = fanoutRels.get(rn)!;
+            const targetFrame = getTargetFrame(target);
             const mList = factMeasures.get(rn)!;
             const rToL: Record<string, string> = Object.create(null);
             const bridgeSel: Record<string, Ex> = Object.create(null);
@@ -2376,7 +2411,7 @@ function summarizeImpl(
             for (let i = 0; i < outputKeys.length; i++) {
               const k = outputKeys[i]!;
               let pbName = `__chdf_pb${i}`;
-              while (pbName in bridgeSel || pbName in target.frame.c) pbName += "_";
+              while (pbName in bridgeSel || pbName in targetFrame.c) pbName += "_";
               pbAliases.push(pbName);
               if (spec.every !== undefined && i === 0) {
                 bridgeSel[pbName] = overrideBucket
@@ -2390,21 +2425,21 @@ function summarizeImpl(
               }
             }
             const parentBridge = bridgeWork.select(bridgeSel);
-            const probeJoin = target.frame.join(parentBridge, { on: rToL, how: "inner", suffix: "__chdf_pb" });
+            const probeJoin = targetFrame.join(parentBridge, { on: rToL, how: "inner", suffix: "__chdf_pb" });
             assertParentUnique(probeJoin, rn, rel);
-            const joinedTarget = target.frame.join(parentBridge, { on: rToL, how: "inner", expect: "m:1", suffix: "__chdf_pb" });
+            const joinedTarget = targetFrame.join(parentBridge, { on: rToL, how: "inner", expect: "m:1", suffix: "__chdf_pb" });
             const childGroupRec: Record<string, Ex> = Object.create(null);
             for (let i = 0; i < outputKeys.length; i++) childGroupRec[outputKeys[i]!] = joinedTarget.col(pbAliases[i]!);
             const factRec: Record<string, Ex> = Object.create(null);
             for (const fm of mList) factRec[fm.name] = fm.ex;
             const factAgg = joinedTarget.groupBy(childGroupRec).agg(factRec);
             const hasNullableKey = outputKeys.some((k) => joined.col(k).rt.nullable || factAgg.col(k).rt.nullable);
-            joined = joined.leftJoin(factAgg, { on: outputKeys, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
-            joined = zeroFillS4(joined, mList);
+            joined = joined.join(factAgg, { on: outputKeys, how: rel.how, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
+            if (rel.how === "left") joined = zeroFillS4(joined, mList);
           }
           aggOut = joined;
         } else {
-          // Path 2: Key-aligned 1:m pre-aggregated subquery join (decomposable aggs only; strictly LEFT JOIN 1:1 to preserve base rows).
+          // Path 2: Key-aligned 1:m pre-aggregated subquery join (decomposable aggs only; 1:1 join onto unique parent keys).
           let baseWithFacts = work;
           const tempColsToUse: { readonly outName: string; readonly kind: "sum" | "sumOrNull" | "count" | "min" | "max" | "mean"; readonly colA: string; readonly colB?: string }[] = [];
           let seq = 0;
@@ -2419,6 +2454,7 @@ function summarizeImpl(
             if (rel.cardinality === "m:n") {
               fail("E-ROLE", `m:n relation ${JSON.stringify(rn)} cannot be pre-aggregated onto parent grain [${outputKeys.join(", ")}]: parent multiplicity would fan out child measures.`);
             }
+            const targetFrame = getTargetFrame(target);
             const mList = factMeasures.get(rn)!;
             const rKeys = rel.on.map(([, rk]) => rk);
             const childAggRec: Record<string, Ex> = Object.create(null);
@@ -2446,7 +2482,7 @@ function summarizeImpl(
                 childAggRec[tmp] = fm.ex;
                 tempColsToUse.push({ outName: fm.name, kind: node.kernel, colA: tmp });
               } else if (node.kernel === "mean") {
-                const argEx = replayNode(node.args[0]!, target.frame.c, modelFrames);
+                const argEx = replayNode(node.args[0]!, targetFrame.c, modelFrames);
                 const tmpS = nextTmp(target);
                 const tmpC = nextTmp(target);
                 childAggRec[tmpS] = argEx.sum();
@@ -2458,12 +2494,12 @@ function summarizeImpl(
                 });
               }
             }
-            const childAgg = target.frame.groupBy(rKeys).agg(childAggRec);
+            const childAgg = targetFrame.groupBy(rKeys).agg(childAggRec);
             const onMap: Record<string, string> = Object.create(null);
             for (const [lk, rk] of rel.on) onMap[lk] = rk;
-            const probeJoin = baseWithFacts.join(childAgg, { on: onMap, how: "left", expect: "1:m", suffix: `__chdf_r${seq}` });
+            const probeJoin = baseWithFacts.join(childAgg, { on: onMap, how: rel.how, expect: "1:m", suffix: `__chdf_r${seq}` });
             assertParentUnique(probeJoin, rn, rel);
-            baseWithFacts = baseWithFacts.join(childAgg, { on: onMap, how: "left", expect: "1:1", suffix: `__chdf_r${seq}` });
+            baseWithFacts = baseWithFacts.join(childAgg, { on: onMap, how: rel.how, expect: "1:1", suffix: `__chdf_r${seq}` });
           }
 
           const bwfCols = ctx.replayCols(baseWithFacts);
@@ -2790,7 +2826,14 @@ function summarizeImpl(
 
 // ---- role-driven rollup() (§8.1, #168 Part 3) ----------------------------------------------
 
-function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInternals, entry?: ModelTableEntry, preExpanded?: JoinedContext): Fr {
+function rollupImpl(
+  frame: Fr,
+  spec: RollupSpec<any> = {},
+  internals?: ModelInternals,
+  entry?: ModelTableEntry,
+  preExpanded?: JoinedContext,
+  policy?: RequestPolicy,
+): Fr {
   given(spec, "rollup", "by", "every", "on", "tz", "where", "having", "last", "timeRange", "recordedAt", "columns", "orderBy", "limit", "offset", "cursor", "totals", "compare");
 
   const { roles } = frame.roles();
@@ -3017,6 +3060,7 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
     entry,
     targets,
     preExpanded,
+    policy,
   );
   if (omitted.length > 0) registerRollupOmitted(out.node, Object.freeze(omitted));
   return out;
@@ -3213,39 +3257,102 @@ function validateWhereExpr(
   return normalized;
 }
 
-/** Resolve policy.requiredFilters (flat list or per-table map with optional `"*"` global key) for a target table and validate them (L11). */
+/** True when every column or dotted path referenced by `raw` resolves on `target` (L11, ADR 0265). */
+function whereExprRefsExistOnTable(
+  raw: unknown,
+  internals: ModelInternals,
+  target: ModelTableEntry,
+  depth = 0,
+): boolean {
+  if (depth > MAX_DEPTH || !isPlainRecord(raw)) return false;
+  if ("and" in raw) {
+    return Array.isArray(raw["and"]) && raw["and"].length > 0 && raw["and"].every((c) => whereExprRefsExistOnTable(c, internals, target, depth + 1));
+  }
+  if ("or" in raw) {
+    return Array.isArray(raw["or"]) && raw["or"].length > 0 && raw["or"].every((c) => whereExprRefsExistOnTable(c, internals, target, depth + 1));
+  }
+  if ("not" in raw) {
+    return whereExprRefsExistOnTable(raw["not"], internals, target, depth + 1);
+  }
+  const col = raw["col"];
+  if (typeof col !== "string" || !col) return false;
+  if (!col.includes(".")) return col in target.frame.c || target.dimensions.has(col);
+  try {
+    validateColumnOrPath(internals, target, col, undefined, "RequestPolicy.requiredFilters", "none");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve policy.requiredFilters (flat list or per-table map with optional `"*"` global key) for a target table and validate them (L11, ADR 0265). */
 function resolveRequiredFilters(
   internals: ModelInternals,
   entry: ModelTableEntry,
   policy: RequestPolicy | undefined,
+  isRoot = true,
 ): readonly WhereExpr[] {
   const rf = policy?.requiredFilters;
   if (rf === undefined) return [];
   const fullName = tableKey(entry.database, entry.table);
   let rawList: unknown[];
   if (Array.isArray(rf)) {
-    rawList = rf;
+    rawList = isRoot ? rf : rf.filter((c) => whereExprRefsExistOnTable(c, internals, entry));
   } else {
     const map = Object.fromEntries(plainEntries(rf, "RequestPolicy.requiredFilters", "E-IR"));
     const combined: unknown[] = [];
-    const appendKey = (key: string): void => {
+    const appendKey = (key: string, isGlobal: boolean): void => {
       const val = map[key];
       if (val === undefined) return;
       if (!Array.isArray(val)) fail("E-IR", `RequestPolicy.requiredFilters for ${JSON.stringify(key)} must be a list.`);
-      combined.push(...val);
+      if (isGlobal && !isRoot) {
+        for (const c of val) {
+          if (whereExprRefsExistOnTable(c, internals, entry)) combined.push(c);
+        }
+      } else {
+        combined.push(...val);
+      }
     };
-    appendKey("*");
-    if (map[fullName] !== undefined) appendKey(fullName);
-    else if (map[entry.table] !== undefined) appendKey(entry.table);
+    appendKey("*", true);
+    if (map[fullName] !== undefined) appendKey(fullName, false);
+    else if (map[entry.table] !== undefined) appendKey(entry.table, false);
     if (combined.length === 0) return [];
     rawList = combined;
   }
+  if (rawList.length === 0) return [];
   const counter = { count: 0 };
   return Object.freeze(
     rawList.map((c, i) =>
       validateWhereExpr(c, `RequestPolicy.requiredFilters[${i}]`, (col, at) => validateColumnOrPath(internals, entry, col, undefined, at, "none"), counter),
     ),
   );
+}
+
+/** Apply applicable `policy.requiredFilters` directly to a related target table before projection or pre-aggregation (L11, ADR 0265). */
+function applyTargetRequiredFilters(
+  internals: ModelInternals | undefined,
+  target: ModelTableEntry,
+  policy: RequestPolicy | undefined,
+  recordedAtOverrides: unknown,
+  visited: ReadonlySet<string>,
+): Fr {
+  if (!internals || !policy?.requiredFilters) return target.frame;
+  const tKey = tableKey(target.database, target.table);
+  if (visited.has(tKey)) return target.frame;
+  const rfs = resolveRequiredFilters(internals, target, policy, false);
+  if (rfs.length === 0) return target.frame;
+  const nextVisited = new Set(visited);
+  nextVisited.add(tKey);
+  const dotted = new Set<string>();
+  for (const rf of rfs) collectDottedFromWhereExpr(rf, target, dotted);
+  const subCtx = expandRelations(internals, target, target.frame, [...dotted], recordedAtOverrides, policy, nextVisited);
+  let filtered = subCtx.frame;
+  const preds = rfs.map((expr) => buildWhereExpr(expr, (col) => subCtx.resolvePath(col, filtered)));
+  filtered = filtered.filter(...preds);
+  if (dotted.size > 0 && filtered.cols.length > target.frame.cols.length) {
+    filtered = filtered.select(...target.frame.cols.map((c) => c.name));
+  }
+  return filtered;
 }
 
 /** Extract top-level AND time bounds on `timeCol` from `where` clauses (ignoring `or`/`not`). */
@@ -3481,7 +3588,7 @@ function validateRequestCore(
   let compare: { readonly shift: string; readonly suffix?: string } | undefined;
   let having: readonly WhereExpr[] | undefined;
   let orderBy: AnalyticalRequest["orderBy"];
-  let cursor: Readonly<Record<string, any>> | undefined;
+  let cursor: string | Readonly<Record<string, any>> | undefined;
   let orderByHadError = false;
   const orderColNames: string[] = [];
 
@@ -3957,7 +4064,7 @@ function validateRequestCore(
       }
     }
 
-    if (recordedAt !== undefined) {
+    if (recordedAt !== undefined || policy?.requiredFilters !== undefined) {
       const refDotted = new Set<string>();
       for (const col of select ?? []) {
         if (col.includes(".")) refDotted.add(col);
@@ -3969,12 +4076,42 @@ function validateRequestCore(
       }
       for (const rf of requiredFilters) collectDottedFromWhereExpr(rf, tbl, refDotted);
       for (const w of where ?? []) collectDottedFromWhereExpr(w, tbl, refDotted);
-      if (validMeasures.length) {
-        const graph = resolveMeasureGraph(tbl, validMeasures);
+      for (const m of measures ?? []) {
+        if (m.includes(".")) refDotted.add(m);
+      }
+      const localMeasures = validMeasures.filter((m) => !m.includes("."));
+      if (localMeasures.length) {
+        const graph = resolveMeasureGraph(tbl, localMeasures);
         for (const bn of graph.neededBase) collectDottedFromNode(tbl.measures.get(bn)!.node, tbl.frame.c, refDotted);
       }
       const checkedPrefixes = new Set<string>();
-      for (const path of refDotted) {
+      const checkedTargetRls = new Set<string>([tableKey(tbl.database, tbl.table)]);
+      const validateRelatedRls = (targetEntry: ModelTableEntry): void => {
+        if (!policy?.requiredFilters) return;
+        const tk = tableKey(targetEntry.database, targetEntry.table);
+        if (checkedTargetRls.has(tk)) return;
+        checkedTargetRls.add(tk);
+        const targetRfs = resolveRequiredFilters(internals, targetEntry, policy, false);
+        const subDotted = new Set<string>();
+        for (const rf of targetRfs) collectDottedFromWhereExpr(rf, targetEntry, subDotted);
+        for (const sp of subDotted) {
+          const sParts = sp.split(".");
+          if (sParts.length < 2 || sParts.some((p) => !p)) continue;
+          let sCur: ModelTableEntry | undefined = targetEntry;
+          for (let j = 0; j < sParts.length - 1 && sCur; j++) {
+            const sRel = sCur.relations.get(sParts[j]!);
+            if (!sRel) break;
+            const sTarget = internals.byKey.get(tableKey(sRel.targetDb, sRel.targetTable));
+            if (!sTarget) break;
+            validateRelatedRls(sTarget);
+            sCur = sTarget;
+          }
+        }
+      };
+      const pathQueue = [...refDotted];
+      const seenRef = new Set<string>(pathQueue);
+      while (pathQueue.length) {
+        const path = pathQueue.shift()!;
         const parts = path.split(".");
         if (parts.length < 2 || parts.some((p) => !p)) continue;
         let cur: ModelTableEntry | undefined = tbl;
@@ -3985,7 +4122,8 @@ function validateRequestCore(
           if (!rel) break;
           const target = internals.byKey.get(tableKey(rel.targetDb, rel.targetTable));
           if (!target) break;
-          if (!checkedPrefixes.has(prefix)) {
+          validateRelatedRls(target);
+          if (recordedAt !== undefined && !checkedPrefixes.has(prefix)) {
             checkedPrefixes.add(prefix);
             if (rel.kind === "asof") {
               const recOverride = resolveRecordedAtOverride(prefix, rel.name, recordedAt);
@@ -4002,6 +4140,20 @@ function validateRequestCore(
             }
           }
           cur = target;
+        }
+        const leaf = parts[parts.length - 1]!;
+        const leafDim = cur?.dimensions.get(leaf);
+        if (leafDim && cur && seenRef.size < MAX_DEPTH * 8) {
+          const nested = new Set<string>();
+          collectDottedFromNode(leafDim.node, cur.frame.c, nested);
+          const leafPrefix = parts.slice(0, -1).join(".");
+          for (const sub of nested) {
+            const full = `${leafPrefix}.${sub}`;
+            if (!seenRef.has(full)) {
+              seenRef.add(full);
+              pathQueue.push(full);
+            }
+          }
         }
       }
     }
@@ -4237,7 +4389,14 @@ function validateRequestCore(
           check("cursor", () => fail("E-TYPE", "AnalyticalRequest.cursor requires a non-empty orderBy."));
         }
       } else {
-        const entries = check("cursor", () => plainEntries(obj["cursor"], "AnalyticalRequest.cursor", "E-TYPE"));
+        const rawCursor = obj["cursor"];
+        const isStringToken = typeof rawCursor === "string";
+        const entries = check("cursor", () => {
+          if (isStringToken) {
+            return Object.entries(decodeCursor(rawCursor));
+          }
+          return plainEntries(rawCursor, "AnalyticalRequest.cursor", "E-TYPE");
+        });
         if (entries) {
           const curObj: Record<string, unknown> = Object.create(null);
           const expected = new Set(orderColNames);
@@ -4266,7 +4425,7 @@ function validateRequestCore(
               }
             });
           }
-          cursor = Object.freeze({ ...curObj });
+          cursor = isStringToken ? rawCursor : Object.freeze({ ...curObj });
         }
       }
     }
@@ -4375,7 +4534,7 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     }
   }
 
-  const ctx = expandRelations(internals, entry, entry.frame, [...dotted], req.recordedAt);
+  const ctx = expandRelations(internals, entry, entry.frame, [...dotted], req.recordedAt, policy);
   let filtered = ctx.frame;
   // Server-injected RLS predicates are ALWAYS applied first as top-level AND before user `where` (L11).
   if (requiredFilters.length) {
@@ -4451,6 +4610,7 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
       internals,
       entry,
       ctx,
+      policy,
     );
   }
 
@@ -4464,6 +4624,7 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     entry,
     undefined,
     ctx,
+    policy,
   );
 }
 

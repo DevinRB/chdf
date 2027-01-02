@@ -25,7 +25,7 @@ export function validateParamType(type: string): void {
   typeText(type);
 }
 
-export const RAW_WIRE = Symbol("rawWire");
+export type WireParamValue = string | null | readonly WireParamValue[];
 
 function unwrapDtype(d: ChDtype): ChDtype {
   let cur = d;
@@ -59,43 +59,76 @@ function compositeWire(d: ChDtype, value: Canonical): string {
     return compositeWire(geoWireDtype(base.geo), value);
   }
   if (base.kind === "array") {
+    if (!Array.isArray(value)) fail("E-TYPE", "Bound Array parameter value must be a canonical array.");
     const items = value as readonly Canonical[];
     return `[${items.map((el) => compositeWire(base.item, el)).join(",")}]`;
   }
   if (base.kind === "tuple") {
+    if (!Array.isArray(value) || value.length !== base.elements.length) {
+      fail("E-TYPE", `Bound Tuple parameter value expected an array of length ${base.elements.length}.`);
+    }
     const items = value as readonly Canonical[];
     return `(${items.map((el, i) => compositeWire(base.elements[i]!.dtype, el)).join(",")})`;
   }
   if (base.kind === "map") {
-    const entries = value as readonly (readonly [Canonical, Canonical])[];
-    return `{${entries.map(([k, v]) => `${compositeWire(base.key, k)}:${compositeWire(base.value, v)}`).join(",")}}`;
+    if (!Array.isArray(value)) fail("E-TYPE", "Bound Map parameter value must be a canonical array of [key, value] pairs.");
+    const entries = value as readonly unknown[];
+    return `{${entries
+      .map((entry) => {
+        if (!Array.isArray(entry) || entry.length !== 2) {
+          fail("E-TYPE", "Bound Map parameter entry must be a [key, value] tuple.");
+        }
+        const [k, v] = entry as unknown as readonly [Canonical, Canonical];
+        return `${compositeWire(base.key, k)}:${compositeWire(base.value, v)}`;
+      })
+      .join(",")}}`;
   }
-  const text = scalarWire(base, value as string);
-  if (base.kind === "int" || base.kind === "float" || base.kind === "decimal" || base.kind === "bool") return text;
-  return `'${escapeWire(text, true)}'`;
+  if (typeof value !== "string") {
+    fail("E-TYPE", `Bound scalar wire value for ${base.kind} must be a canonical string.`);
+  }
+  const text = scalarWire(base, value);
+  if (base.kind === "int" || base.kind === "decimal" || base.kind === "bool") return text;
+  if (base.kind === "float") {
+    return text === "NaN" ? "nan" : text === "Infinity" ? "inf" : text === "-Infinity" ? "-inf" : text;
+  }
+  // Use doubled single quotes (`''`) and leave `\`, `\n`, `\t`, `\0` raw so `paramText()` and
+  // `chdb.queryBind()` each escape backslashes/control characters once without double-escaping (ADR 0265).
+  return `'${text.replaceAll("'", "''")}'`;
 }
 
-function one(type: string, value: Canonical): unknown {
+function one(type: string, value: Canonical): WireParamValue {
   validateParamType(type);
   if (value === null) return null;
-  if (typeof value === "object" && RAW_WIRE in value) return value;
-  if (/^Array\(Tuple\(/.test(type) && typeof value === "string") return { [RAW_WIRE]: value };
+  if (typeof value !== "string" && !Array.isArray(value)) {
+    fail("E-TYPE", `Bound parameter value for ${type} must be a canonical string, array, or null.`);
+  }
   const d = unwrapDtype(parseDtype(type));
-  if (d.kind === "tuple" || d.kind === "map" || (d.kind === "geo" && d.geo !== "Geometry")) return { [RAW_WIRE]: compositeWire(d, value) };
+  if (d.kind === "tuple" || d.kind === "map" || (d.kind === "geo" && d.geo !== "Geometry")) {
+    return compositeWire(d, value);
+  }
   const array = /^Array\((.*)\)$/.exec(type);
   if (typeof value !== "string") {
-    const item = array ? array[1]! : type;
+    if (!array) fail("E-TYPE", `Scalar parameter of type ${type} cannot take an array value.`);
+    const item = array[1]!;
     if (hasNullInFloat(value, item)) notYet(`NULL in a list bound as ${type}`);
     const itemD = unwrapDtype(parseDtype(item));
     let leafD = itemD;
     while (leafD.kind === "array") leafD = unwrapDtype(leafD.item);
-    if (leafD.kind === "int" || leafD.kind === "float" || leafD.kind === "decimal" || leafD.kind === "bool") {
+    if (
+      leafD.kind === "int" ||
+      leafD.kind === "float" ||
+      leafD.kind === "decimal" ||
+      leafD.kind === "bool" ||
+      leafD.kind === "tuple" ||
+      leafD.kind === "map" ||
+      (leafD.kind === "geo" && leafD.geo !== "Geometry")
+    ) {
       return compositeWire(d, value);
     }
-    if (leafD.kind === "tuple" || leafD.kind === "map" || (leafD.kind === "geo" && leafD.geo !== "Geometry")) {
-      return { [RAW_WIRE]: compositeWire(d, value) };
-    }
-    return value.map((v) => one(item, v));
+    return Object.freeze(value.map((v) => one(item, v)));
+  }
+  if (d.kind === "array") {
+    fail("E-TYPE", `Array parameter of type ${type} requires a canonical array value, not a raw string.`);
   }
   return scalarWire(d, value);
 }
@@ -121,15 +154,15 @@ export function zeroWireValue(type: string): Canonical {
  * The parameters of a compiled query, by name, in the text form the server reads. An optional parameter the
  * query leaves unbound is omitted (S26): its presence flag is sent as 0, and with it a value of its type.
  */
-export function wireParams(query: { readonly params: readonly BoundParam[]; readonly unbound?: readonly ParamInfo[] }): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+export function wireParams(query: { readonly params: readonly BoundParam[]; readonly unbound?: readonly ParamInfo[] }): Readonly<Record<string, WireParamValue>> {
+  const out: Record<string, WireParamValue> = {};
   for (const p of query.params) out[p.name] = one(p.type, p.value);
   for (const p of query.unbound ?? []) {
     if (p.required) continue;
     out[`_chdf_set_${p.name}`] = "0";
     out[p.name] = one(p.type, zeroWireValue(p.type));
   }
-  return out;
+  return Object.freeze(out);
 }
 
 const WIRE_ESCAPES: Readonly<Record<string, string>> = {
@@ -147,7 +180,6 @@ const escapeWire = (text: string, quote: boolean): string =>
 
 const nestedWire = (value: unknown): string => {
   if (value === null || value === undefined) return "NULL";
-  if (typeof value === "object" && RAW_WIRE in (value as Record<symbol, unknown>)) return (value as Record<symbol, string>)[RAW_WIRE]!;
   if (Array.isArray(value)) return `[${value.map(nestedWire).join(",")}]`;
   if (value instanceof Map) {
     const entries = [...value.entries()].map(([k, v]) => `${nestedWire(k)}:${nestedWire(v)}`);
@@ -165,7 +197,6 @@ const nestedWire = (value: unknown): string => {
  */
 export function paramText(value: unknown): string {
   if (value === null || value === undefined) return "\\N";
-  if (typeof value === "object" && RAW_WIRE in (value as Record<symbol, unknown>)) return (value as Record<symbol, string>)[RAW_WIRE]!;
   if (Array.isArray(value) || value instanceof Map) return nestedWire(value);
   return escapeWire(String(value), false);
 }
