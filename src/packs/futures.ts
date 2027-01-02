@@ -54,6 +54,7 @@ import {
   frameColsOf,
   nonAdditiveRole,
   resolveByRole,
+  resolvePackOrder,
   resolveTimeAlias,
   safeRoles,
   withOptionalRoles,
@@ -765,7 +766,7 @@ export const continuousReturns: {
     if (opts.on !== undefined && opts.orderBy !== undefined) {
       fail("E-TYPE", "futures.continuousReturns() cannot specify both `on` and `orderBy`; pass one or the other.");
     }
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const prefix = requirePrefix(opts.prefix, "futures.continuousReturns");
     const rollFlagCol = ident(`${prefix}roll_flag`);
     const returnCol = ident(`${prefix}return`);
@@ -785,7 +786,8 @@ export const continuousReturns: {
       requireCol(frame, contractCol, { caller: "futures.continuousReturns", label: "contract" });
       if (prevContractCloseCol !== undefined) requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.continuousReturns", label: "prevContractClose" });
       for (const c of byList) requireCol(frame, c, { caller: "futures.continuousReturns", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.continuousReturns", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "futures.continuousReturns", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const scope = {
         ...byScopeOf(opts.by),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -823,7 +825,7 @@ export const continuousReturns: {
           const prevClose = r[sPrevClose]!.cast(t.Float64);
           const curContract = r[contractCol]!;
           const prevContract = r[sPrevContract]!;
-          const isRoll = when([[prevContract.notNull(), curContract.ne(prevContract)]], lit(false, t.Bool));
+          const isRoll = when([[prevContract.notNull(), curContract.ne(prevContract)]], lit(false, t.Bool)).fillNull(false);
           const hasPrior = prevContract.notNull().and(prevClose.gt(0));
           const safePrevClose = when([[prevClose.gt(0), prevClose]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
 
@@ -959,7 +961,7 @@ export const panamaAdjust: {
     if (opts.on !== undefined && opts.orderBy !== undefined) {
       fail("E-TYPE", "futures.panamaAdjust() cannot specify both `on` and `orderBy`; pass one or the other.");
     }
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const outCol = ident(opts.as ?? "panama_close");
 
     const sPrevContract = "__fut_pa_prev_contract";
@@ -976,7 +978,8 @@ export const panamaAdjust: {
       requireCol(frame, contractCol, { caller: "futures.panamaAdjust", label: "contract" });
       requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.panamaAdjust", label: "prevContractClose" });
       for (const c of byList) requireCol(frame, c, { caller: "futures.panamaAdjust", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.panamaAdjust", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "futures.panamaAdjust", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const scope = {
         ...byScopeOf(opts.by),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -1667,7 +1670,7 @@ export const seasonalZScore: {
     if (opts.on !== undefined && opts.orderBy !== undefined) {
       fail("E-TYPE", "futures.seasonalZScore() cannot specify both `on` and `orderBy`; pass one or the other.");
     }
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const prefix = requirePrefix(opts.prefix, "futures.seasonalZScore");
     const meanCol = ident(`${prefix}seasonal_mean`);
     const stdCol = ident(`${prefix}seasonal_std`);
@@ -1682,7 +1685,8 @@ export const seasonalZScore: {
       const byList = resolveByRole(frame, explicitBy, []).filter((c) => c !== seasonKeyCol);
       const partKeys = [...byList, seasonKeyCol];
       for (const c of byList) requireCol(frame, c, { caller: "futures.seasonalZScore", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.seasonalZScore", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "futures.seasonalZScore", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const scope = {
         by: partKeys,
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -1772,7 +1776,7 @@ export const cotIndex: {
     if (opts.on !== undefined && opts.orderBy !== undefined) {
       fail("E-TYPE", "futures.cotIndex() cannot specify both `on` and `orderBy`; pass one or the other.");
     }
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const prefix = requirePrefix(opts.prefix, "futures.cotIndex");
     const netCol = ident(`${prefix}net_position`);
     const netPctCol = ident(`${prefix}net_pct_oi`);
@@ -1786,7 +1790,8 @@ export const cotIndex: {
       requireCol(frame, shortCol, { numeric: true, caller: "futures.cotIndex", label: "short" });
       requireCol(frame, oiCol, { numeric: true, caller: "futures.cotIndex", label: "openInterest" });
       for (const c of byList) requireCol(frame, c, { caller: "futures.cotIndex", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.cotIndex", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "futures.cotIndex", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const scope = {
         ...byScopeOf(opts.by),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),

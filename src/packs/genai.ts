@@ -62,6 +62,7 @@ import {
   requireErrorCode,
   requireTemporalCol,
   requireTz,
+  resolveOrderSpec,
   resolveQuantileSpecs,
   resolveTimeAlias,
   resolveTimeCol,
@@ -956,7 +957,20 @@ export const withGenAiAttrs: {
         }
         const alreadyFlattened = allAttrs.some((a) => colNames.has(a.outCol));
         if (alreadyFlattened) {
-          return (frame as Frame<S>).untyped();
+          const missing = allAttrs.filter((a) => !colNames.has(a.outCol));
+          if (missing.length === 0) return (frame as Frame<S>).untyped();
+          return (frame as Frame<S>).untyped().assign(() => {
+            const rec: Record<string, C.RowValue> = {};
+            for (const spec of missing) {
+              rec[spec.outCol] =
+                spec.type === "string"
+                  ? lit(null, t.Nullable(t.String))
+                  : spec.type === "int"
+                    ? lit(null, t.Nullable(t.Int64))
+                    : lit(null, t.Nullable(t.Float64));
+            }
+            return rec;
+          });
         }
         requireCol(frame, attrsCol, { caller: "genai.withGenAiAttrs", label: "attrs" });
       }
@@ -1523,7 +1537,7 @@ function buildCostAttribution(spans: AnyFrame, pricing: AnyFrame, parsed: Parsed
       Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
       Object.freeze(["total_cost", additiveRole(costExtra)] as const),
       Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
-      Object.freeze(["cost_per_call", ratioRole("total_cost", "calls")] as const),
+      Object.freeze(["cost_per_call", nonAdditiveRole("Average cost per call is a ratio and cannot be summed or re-averaged.")] as const),
     ]),
   });
 
@@ -1920,16 +1934,20 @@ export const agentTraceTree: {
       const isNonRootTmp = "__genai_non_root";
       const depthTmp = "__genai_depth";
       const pNorm = "__genai_p0";
+      const sSpanNorm = "__genai_s0";
 
       const base = (frame as Frame<S>).untyped().assign((r) => {
         const p = r[parentCol]!;
-        const pStr = p.cast(t.String).fillNull("");
+        const pClean = p.cast(t.String).fillNull("").str.replace("\0", "");
+        const pStr = when([[pClean.eq("0000000000000000"), lit("", t.String)]], pClean);
+        const sStr = r[spanIdCol]!.cast(t.String).fillNull("").str.replace("\0", "");
         const inT = inTokCol ? r[inTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
         const outT = outTokCol ? r[outTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
         return {
           [durTmp]: scaledMsExpr(r[durationCol]!, durationUnit, "ns", "genai.agentTraceTree"),
           [tokTmp]: inT.add(outT),
           [pNorm]: pStr,
+          [sSpanNorm]: sStr,
           [isNonRootTmp]: when([[pStr.eq(""), lit(0, t.UInt8)]], lit(1, t.UInt8)),
         };
       });
@@ -1941,9 +1959,9 @@ export const agentTraceTree: {
         // Compute exact parent-chain depth (0 for root, up to 4+ hops) via uniquely keyed span->parent lookup.
         const parentMap = (outName: string, keyName: string) =>
           base
-            .groupBy([traceIdCol, spanIdCol])
+            .groupBy([traceIdCol, sSpanNorm])
             .agg((r) => ({ [outName]: r[pNorm]!.min() }))
-            .rename({ [spanIdCol]: keyName });
+            .rename({ [sSpanNorm]: keyName });
 
         const hop1 = parentMap("__genai_p1", "__genai_k1");
         const hop2 = parentMap("__genai_p2", "__genai_k2");
@@ -2054,6 +2072,9 @@ export const retrievalMetrics: {
     const explicitTime = resolveTimeAlias(opts.on, opts.time, "genai.retrievalMetrics", "time");
     const tz = requireTz(opts.tz, "genai.retrievalMetrics");
     const dur = opts.every !== undefined ? fixedDuration(opts.every) : undefined;
+    if (dur !== undefined && BigInt(dur.ns) <= 0n) {
+      fail("E-TYPE", `genai.retrievalMetrics({ every }) must be a positive duration, got ${JSON.stringify(opts.every)}.`);
+    }
     const latencyCol = ident(opts.latencyMs ?? "retrieval_latency_ms");
     const chunksCol = ident(opts.chunks ?? "chunks_retrieved");
     const ctxTokCol = ident(opts.contextTokens ?? "context_tokens");
@@ -2075,8 +2096,10 @@ export const retrievalMetrics: {
         const durNs = BigInt(dur.ns);
         const timeCol = resolveTimeCol(staged, explicitTime, "Timestamp");
         const timeRt = requireTemporalCol(staged, timeCol, "genai.retrievalMetrics", "time");
-        const effTz = tz ?? (timeRt?.kind === "time" && durNs >= DAY_NS ? "UTC" : undefined);
-        staged = staged.assign((r) => ({ bucket: floorExpr(r[timeCol]!, opts.every!, durNs, timeRt, effTz) }));
+        if (timeRt?.kind === "date" && durNs < DAY_NS) {
+          fail("E-TYPE", `genai.retrievalMetrics({ every: ${JSON.stringify(opts.every)} }) cannot bucket a Date column at sub-day granularity.`);
+        }
+        staged = staged.assign((r) => ({ bucket: floorExpr(r[timeCol]!, opts.every!, durNs, timeRt, tz) }));
         groupKeys.unshift("bucket");
       }
 
@@ -2106,7 +2129,13 @@ export const retrievalMetrics: {
           const hitExpr = r[hitCol]!;
           const hitRt = frameColsOf(staged).find((c) => c.name === hitCol)?.rt;
           const isHit = hitRt?.kind === "bool" ? hitExpr : hitExpr.cast(t.Float64).gt(0);
-          rec["hit_rate"] = when([[isHit, lit(1, t.Float64)]], lit(0, t.Float64)).mean();
+          rec["hit_rate"] = when(
+            [
+              [hitExpr.isNull(), lit(null, t.Nullable(t.Float64))],
+              [isHit, lit(1, t.Float64)],
+            ],
+            lit(0, t.Float64),
+          ).mean();
         }
         return rec;
       };
@@ -2199,8 +2228,10 @@ export const conversationSummary: {
         });
       }
 
+      const argOrderCols = resolveOrderSpec(frame, timeCol);
       const grouped = staged.groupBy(byCols).agg((r) => {
         const ts = r[timeCol]!;
+        const argKey = argOrderCols.length > 1 ? argOrderCols.map((c) => r[c]!) : r[argOrderCols[0]!]!;
         const rec: Record<string, C.AggValue> = {
           turn_count: count(),
           first_ts: ts.min(),
@@ -2209,15 +2240,18 @@ export const conversationSummary: {
         if (hasTokens) {
           const tok = r[tokTmp]!.cast(t.Float64);
           rec["total_tokens"] = tok.sum();
-          rec["first_turn_tokens"] = tok.argMin(ts);
-          rec["last_turn_tokens"] = tok.argMax(ts);
+          rec["first_turn_tokens"] = tok.argMin(argKey as never);
+          rec["last_turn_tokens"] = tok.argMax(argKey as never);
         }
         if (costCol !== undefined) {
           rec["total_cost"] = r[costCol]!.cast(t.Float64).sum();
         }
         if (statusCol !== undefined) {
-          const errs = count().where(errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errCodes));
-          rec["__genai_cs_errs"] = errs;
+          const isErrFlag = when(
+            [[errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errCodes).fillNull(false), lit(1, t.UInt8)]],
+            lit(0, t.UInt8),
+          );
+          rec["__genai_cs_errs"] = isErrFlag.argMax(argKey as never);
         }
         return rec;
       });
@@ -2243,7 +2277,7 @@ export const conversationSummary: {
           rec["token_growth_ratio"] = when([[ft.notNull().and(ft.gt(0)), lt.div(ft)]], nullF64);
         }
         if (statusCol !== undefined) {
-          rec["ended_with_error"] = r["__genai_cs_errs"]!.gt(0);
+          rec["ended_with_error"] = r["__genai_cs_errs"]!.gt(0).fillNull(false);
         }
         return rec;
       });

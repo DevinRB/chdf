@@ -36,10 +36,11 @@ import {
   isPlainRecord,
   nonAdditiveRole,
   nonInferredEntityKeys,
+  resolvePackOrder,
   resolveTimeCol,
   withOptionalRoles,
 } from "../_shared.ts";
-import { aggGuard, asc, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
+import { aggGuard, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
 
 // Microstructure & portfolio return transforms.
 
@@ -326,18 +327,19 @@ export const drawdown: {
     const ddName = ident(`${prefix}drawdown`);
     const ddPctName = ident(`${prefix}drawdown_pct`);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.drawdown");
       const valMeta = requireCol(frame, valCol, { numeric: true, caller: "qf.drawdown", label: "value" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.drawdown", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.drawdown", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.drawdown", label: "on" });
       const keepDecimal = isDecimalCol(valMeta);
       const u = frame.untyped();
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const cumOpts = {
         ...(byList ? { by: byList } : {}),
-        ...(orderSpec ? { orderBy: orderSpec } : {}),
+        ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
       const out = u
         .assign((r) => ({
@@ -414,7 +416,7 @@ export const realizedVol: {
     }
     const scale = Math.sqrt(annualize);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const scratchRet = "__qf_log_ret";
     const scratchRetSq = "__qf_log_ret_sq";
     const scratchMeanSq = "__qf_mean_ret_sq";
@@ -423,11 +425,12 @@ export const realizedVol: {
       requireFrame(frame, "qf.realizedVol");
       requireCol(frame, priceCol, { numeric: true, caller: "qf.realizedVol", label: "price" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.realizedVol", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.realizedVol", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.realizedVol", label: "on" });
       const u = frame.untyped();
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const shiftOpts = {
         ...(byList ? { by: byList } : {}),
-        ...(orderSpec ? { orderBy: orderSpec } : {}),
+        ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
       const rows = opts.window === undefined ? (opts.rows ?? 20) : undefined;
       const minPeriods = opts.minPeriods ?? (rows !== undefined && rows < 2 ? 1 : 2);
@@ -435,14 +438,14 @@ export const realizedVol: {
         opts.window !== undefined
           ? {
               window: opts.window,
-              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(onCol !== undefined ? { on: onCol } : {}),
               ...(byList ? { by: byList } : {}),
               minPeriods,
             }
           : {
               rows: rows!,
               ...(byList ? { by: byList } : {}),
-              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
               minPeriods,
             };
       const withRet = u.assign((r) => {

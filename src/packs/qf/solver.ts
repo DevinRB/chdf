@@ -189,6 +189,7 @@ export const impliedVol: {
       return when([[isCall, callEx]], putEx) as unknown as QfFloatExpr;
     };
 
+    const sValid = "__qf_iv_ok";
     const sX = "__qf_iv_x";
     const sSDq = "__qf_iv_sdq";
     const sKDr = "__qf_iv_kdr";
@@ -213,7 +214,7 @@ export const impliedVol: {
       if (kindSpec !== "call" && kindSpec !== "put") requireCol(frame, kindSpec, { caller: "qf.impliedVol", label: "kind" });
       let cur: Frame<DynamicSchema> = frame.untyped();
 
-      // Precompute loop-invariant Black-Scholes terms once per row.
+      // Precompute loop-invariant Black-Scholes terms once per row with compact per-operand domain guards.
       cur = cur.assign((r) => {
         const rec = r as unknown as Readonly<Record<string, unknown>>;
         const S = colOf(rec, opts.spot, "spot");
@@ -222,15 +223,34 @@ export const impliedVol: {
         const div = opts.dividend !== undefined ? colOf(rec, opts.dividend, "dividend") : (lit(0, t.Float64) as unknown as QfFloatExpr);
         const T = colOf(rec, opts.time, "time");
         const mkt = colOf(rec, opts.price, "price");
-        const discR = rate.mul(T).neg().exp() as unknown as QfFloatExpr;
-        const discQ = opts.dividend !== undefined ? (div.mul(T).neg().exp() as unknown as QfFloatExpr) : (lit(1, t.Float64) as unknown as QfFloatExpr);
+        let validPred = S.gt(0)
+          .and(S.isFinite())
+          .and(K.gt(0))
+          .and(K.isFinite())
+          .and(T.gt(0))
+          .and(T.isFinite())
+          .and(mkt.gt(0))
+          .and(mkt.isFinite())
+          .and(rate.isFinite());
+        if (opts.dividend !== undefined) validPred = validPred.and(div.isFinite());
+        const safeS = when([[S.gt(0), S]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+        const safeK = when([[K.gt(0), K]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+        const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+        const safeR = when([[rate.isFinite(), rate]], lit(0, t.Float64)) as unknown as QfFloatExpr;
+        const safeDiv = opts.dividend !== undefined
+          ? (when([[div.isFinite(), div]], lit(0, t.Float64)) as unknown as QfFloatExpr)
+          : (lit(0, t.Float64) as unknown as QfFloatExpr);
+        const safeMkt = when([[mkt.gt(0), mkt]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+        const discR = safeR.mul(safeT).neg().exp() as unknown as QfFloatExpr;
+        const discQ = opts.dividend !== undefined ? (safeDiv.mul(safeT).neg().exp() as unknown as QfFloatExpr) : (lit(1, t.Float64) as unknown as QfFloatExpr);
         return {
-          [sSDq]: S.mul(discQ),
-          [sKDr]: K.mul(discR),
-          [sSqrtT]: T.sqrt(),
-          [sLogDrift]: S.div(K).ln().add(rate.sub(div).mul(T)),
-          [sHalfT]: T.mul(0.5),
-          [sMkt]: mkt,
+          [sValid]: when([[validPred.fillNull(false), lit(1, t.Float64)]], lit(0, t.Float64)),
+          [sSDq]: safeS.mul(discQ),
+          [sKDr]: safeK.mul(discR),
+          [sSqrtT]: safeT.sqrt(),
+          [sLogDrift]: safeS.div(safeK).ln().add(safeR.sub(safeDiv).mul(safeT)),
+          [sHalfT]: safeT.mul(0.5),
+          [sMkt]: safeMkt,
           [sX]: clampExpr(asFloatExpr(initVol, "initial"), minVol, maxVol),
         };
       });
@@ -295,16 +315,20 @@ export const impliedVol: {
           return { [sFx]: pickPrice(rec, callPx, putPx).sub(mkt) };
         })
         .assign((r) => {
+          const ok = r[sValid]!.cast(t.Float64).gt(0.5).fillNull(false);
           const x = r[sX]!.cast(t.Float64) as unknown as QfFloatExpr;
           const residual = r[sFx]!.cast(t.Float64) as unknown as QfFloatExpr;
-          const conv = residual.abs().le(tolerance);
+          const conv = ok.and(residual.isFinite()).and(residual.abs().le(tolerance)).fillNull(false);
+          const nullF64 = lit(null, t.Nullable(t.Float64));
+          const maskOk = when([[ok, lit(0, t.Float64)]], nullF64);
+          const maskConv = when([[conv, lit(0, t.Float64)]], nullF64);
           return {
-            [outName]: nullOnNonConverged ? when([[conv, x]], null) : x,
-            [residualName]: residual,
+            [outName]: nullOnNonConverged ? x.add(maskConv) : x.add(maskOk),
+            [residualName]: residual.add(maskOk),
             [convergedName]: conv,
           };
         })
-        .drop(sX, sSDq, sKDr, sSqrtT, sLogDrift, sHalfT, sMkt, sD1, sD2, sFx, sVega, sStep);
+        .drop(sValid, sX, sSDq, sKDr, sSqrtT, sLogDrift, sHalfT, sMkt, sD1, sD2, sFx, sVega, sStep);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([

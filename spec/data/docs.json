@@ -2096,6 +2096,11 @@
       "signature": "renderAudienceHtml(view, outputs, options?)",
       "example": "const html = renderAudienceHtml(v, bundle)"
     },
+    "renderAudienceHtmlAsync": {
+      "summary": "Asynchronously verify Ed25519/HMAC bundles and receipts and render a CSP-strict HTML report (`@chdf/chdf/audience`).",
+      "signature": "renderAudienceHtmlAsync(view, outputs, options?)",
+      "example": "const html = await renderAudienceHtmlAsync(v, bundle, { publicKey })"
+    },
     "defineChdfExploreElement": {
       "summary": "Register the SSR-safe `<chdf-explore>` Shadow-DOM element (`@chdf/chdf/audience`).",
       "signature": "defineChdfExploreElement(tagName?)",

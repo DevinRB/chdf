@@ -183,31 +183,46 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
       const F = cfg.face !== undefined ? colOrConst(rec, cfg.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
       const m = cfg.frequency !== undefined ? colOrConst(rec, cfg.frequency, "frequency") : (lit(2, t.Float64) as unknown as QfFloatExpr);
       const z0 = hasZ0 ? colOrConst(rec, cfg.zeroRate!, "zeroRate") : (lit(0, t.Float64) as unknown as QfFloatExpr);
-      const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
-      const safeF = faceConst !== undefined ? (lit(faceConst > 0 ? faceConst : 100, t.Float64) as unknown as QfFloatExpr) : (when([[F.gt(0), F]], lit(100, t.Float64)) as unknown as QfFloatExpr);
-      const safeM = freqConst !== undefined ? (lit(freqConst > 0 ? freqConst : 2, t.Float64) as unknown as QfFloatExpr) : (when([[m.gt(0), m]], lit(2, t.Float64)) as unknown as QfFloatExpr);
+      const z0Clean = hasZ0 ? (z0.finiteOrNull() as unknown as QfFloatExpr) : z0;
+      const safeZ0 = hasZ0 ? (when([[z0Clean.notNull(), z0Clean]], lit(0, t.Float64)) as unknown as QfFloatExpr) : z0;
+      const safeT = when([[T.gt(0).and(T.isFinite()), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+      const safeF = faceConst !== undefined ? (lit(faceConst > 0 ? faceConst : 100, t.Float64) as unknown as QfFloatExpr) : (when([[F.gt(0).and(F.isFinite()), F]], lit(100, t.Float64)) as unknown as QfFloatExpr);
+      const safeM = freqConst !== undefined ? (lit(freqConst > 0 ? freqConst : 2, t.Float64) as unknown as QfFloatExpr) : (when([[m.gt(0).and(m.isFinite()), m]], lit(2, t.Float64)) as unknown as QfFloatExpr);
+      const safeP = when([[P.notNull().and(P.isFinite()), P]], lit(100, t.Float64)) as unknown as QfFloatExpr;
+      const safeC = when([[c.notNull().and(c.isFinite()), c]], lit(0, t.Float64)) as unknown as QfFloatExpr;
       const N = safeM.mul(safeT) as unknown as QfFloatExpr;
-      const C = c.mul(safeF).div(safeM) as unknown as QfFloatExpr;
-      const avgPx = safeF.add(P).mul(0.5) as unknown as QfFloatExpr;
-      const ytmApprox = c.mul(safeF).add(safeF.sub(P).div(safeT)).div(avgPx) as unknown as QfFloatExpr;
+      const C = safeC.mul(safeF).div(safeM) as unknown as QfFloatExpr;
+      const avgPx = safeF.add(safeP).mul(0.5) as unknown as QfFloatExpr;
+      const ytmApprox = safeC.mul(safeF).add(safeF.sub(safeP).div(safeT)).div(avgPx) as unknown as QfFloatExpr;
       const rawInitR =
         initRConst !== undefined
           ? (lit(initRConst, t.Float64) as unknown as QfFloatExpr)
           : cfg.initial !== undefined
-            ? (hasZ0 ? z0.add(asFloatExpr(cfg.initial, "initial")).div(safeM) : asFloatExpr(cfg.initial, "initial").div(safeM)) as unknown as QfFloatExpr
-            : (when([[T.gt(0).and(avgPx.gt(0)), ytmApprox]], hasZ0 ? z0.add(0.01) : c).div(safeM) as unknown as QfFloatExpr);
-      const okNum = when([[T.gt(0).and(F.gt(0)).and(m.gt(0)), lit(1, t.Float64)]], lit(0, t.Float64));
+            ? (hasZ0 ? safeZ0.add(asFloatExpr(cfg.initial, "initial")).div(safeM) : asFloatExpr(cfg.initial, "initial").div(safeM)) as unknown as QfFloatExpr
+            : (when([[T.gt(0).and(avgPx.gt(0)), ytmApprox]], hasZ0 ? safeZ0.add(0.01) : safeC).div(safeM) as unknown as QfFloatExpr);
+      let okPred = T.gt(0)
+        .and(T.isFinite())
+        .and(F.gt(0))
+        .and(F.isFinite())
+        .and(m.gt(0))
+        .and(m.isFinite())
+        .and(P.notNull())
+        .and(P.isFinite())
+        .and(c.notNull())
+        .and(c.isFinite());
+      if (hasZ0) okPred = okPred.and(z0Clean.notNull());
+      const okNum = when([[okPred.fillNull(false), lit(1, t.Float64)]], lit(0, t.Float64));
       return {
         ...(faceConst === undefined ? { [sF]: safeF } : {}),
         ...(freqConst === undefined ? { [sM]: safeM } : {}),
         [sN]: N,
         [sC]: C,
         [sOk]: okNum,
-        [sZeroP]: safeF.mul(c.mul(safeT).add(1)).sub(P),
+        [sZeroP]: safeF.mul(safeC.mul(safeT).add(1)).sub(safeP),
         [sZeroDp]: N.mul(C.mul(N.add(1).mul(0.5)).add(safeF)).neg(),
-        ...(priceColName === undefined ? { [sMkt]: P } : {}),
-        ...(hasZ0 && z0Const === undefined ? { [sZ0]: z0 } : {}),
-        ...(!constBounds ? { [sLo]: (hasZ0 ? z0.add(cfg.min) : lit(cfg.min, t.Float64)).div(safeM), [sHi]: (hasZ0 ? z0.add(cfg.max) : lit(cfg.max, t.Float64)).div(safeM) } : {}),
+        ...(priceColName === undefined ? { [sMkt]: safeP } : {}),
+        ...(hasZ0 && z0Const === undefined ? { [sZ0]: safeZ0 } : {}),
+        ...(!constBounds ? { [sLo]: (hasZ0 ? safeZ0.add(cfg.min) : lit(cfg.min, t.Float64)).div(safeM), [sHi]: (hasZ0 ? safeZ0.add(cfg.max) : lit(cfg.max, t.Float64)).div(safeM) } : {}),
         [sX]: rawInitR,
       };
     });
@@ -313,8 +328,8 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
           ? (z0Const !== undefined ? y.sub(z0Const) : y.sub(fCol(rec, sZ0))) as unknown as QfFloatExpr
           : y;
         const residual = fCol(rec, sFx);
-        const ok = fCol(rec, sOk).gt(0.5);
-        const conv = ok.and(residual.abs().le(cfg.tolerance));
+        const ok = fCol(rec, sOk).gt(0.5).fillNull(false);
+        const conv = ok.and(residual.isFinite()).and(residual.abs().le(cfg.tolerance)).fillNull(false);
         return {
           [outName]: cfg.nullOnNonConverged ? when([[conv, outVal]], null) : when([[ok, outVal]], null),
           [residualName]: when([[ok, residual]], null),

@@ -34,8 +34,8 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { dualFrame, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
-import { asc, clampExpr, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
+import { asFloatExpr, nonAdditiveRole, resolvePackOrder, withOptionalRoles } from "../_shared.ts";
+import { clampExpr, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
 
 // Volatility surface, term-structure, regime & sizing analytics (decision 0115).
 
@@ -370,7 +370,7 @@ export const volRegime: {
     const vcrName = ident(`${prefix}vcr`);
 
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
 
     const sR1 = "__qf_vr_r1";
     const sRk = "__qf_vr_rk";
@@ -385,16 +385,17 @@ export const volRegime: {
       requireFrame(frame, "qf.volRegime");
       requireCol(frame, priceCol, { numeric: true, caller: "qf.volRegime", label: "price" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.volRegime", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.volRegime", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.volRegime", label: "on" });
       const u = frame.untyped();
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const shiftOpts = {
         ...(byList ? { by: byList } : {}),
-        ...(orderSpec ? { orderBy: orderSpec } : {}),
+        ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
       const rollOpts = {
         rows,
         ...(byList ? { by: byList } : {}),
-        ...(orderSpec ? { orderBy: orderSpec } : {}),
+        ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
         ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
       };
 
@@ -499,7 +500,7 @@ export const parkinsonVol: {
       fail("E-TYPE", `qf.parkinsonVol({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
     }
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
 
     const sHl = "__qf_pk_hl";
     const sHlSq = "__qf_pk_hlsq";
@@ -510,20 +511,21 @@ export const parkinsonVol: {
       requireCol(frame, highCol, { numeric: true, caller: "qf.parkinsonVol", label: "high" });
       requireCol(frame, lowCol, { numeric: true, caller: "qf.parkinsonVol", label: "low" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.parkinsonVol", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.parkinsonVol", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.parkinsonVol", label: "on" });
       const u = frame.untyped();
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const rollOpts =
         opts.window !== undefined
           ? {
               window: opts.window,
-              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(onCol !== undefined ? { on: onCol } : {}),
               ...(byList ? { by: byList } : {}),
               ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
             }
           : {
               rows: opts.rows ?? 20,
               ...(byList ? { by: byList } : {}),
-              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
               ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
             };
 

@@ -2,6 +2,7 @@
 // (L8, L10, L11, L12, L13; ADR 0254, issue #757).
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import vm from "node:vm";
 import { connectLocal } from "../src/chdb.ts";
@@ -230,12 +231,26 @@ test("L10, L11 [fixture]: resources/list + resources/read serve zero-network CSP
   assert.deepEqual(content._meta?.ui?.csp, { connectDomains: [], resourceDomains: [] });
 
   const html = content.text;
-  // Exact strict zero-network meta CSP directive.
-  assert.ok(html.includes(`<meta http-equiv="Content-Security-Policy" content="${MCP_APP_CSP_POLICY.replace(/'/g, "&#39;")}">`));
-  assert.equal(
+  // Exact strict zero-network hash-based meta CSP directive (no 'unsafe-inline').
+  assert.doesNotMatch(MCP_APP_CSP_POLICY, /unsafe-inline|unsafe-eval/);
+  assert.match(
     MCP_APP_CSP_POLICY,
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none';",
+    /^default-src 'none'; script-src 'sha256-[A-Za-z0-9+/=]+'; style-src 'sha256-[A-Za-z0-9+/=]+'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none';$/,
   );
+  const cspMetaMatch = /<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(html);
+  assert.ok(cspMetaMatch, "expected CSP meta tag");
+  const decodedCsp = cspMetaMatch[1]!.replace(/&#39;/g, "'");
+  assert.doesNotMatch(decodedCsp, /unsafe-inline|unsafe-eval/);
+  const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(html);
+  const scriptForHash = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(styleMatch && scriptForHash);
+  const expectedStyleHash = createHash("sha256").update(styleMatch[1]!, "utf8").digest("base64");
+  const expectedScriptHash = createHash("sha256").update(scriptForHash[1]!, "utf8").digest("base64");
+  assert.equal(
+    decodedCsp,
+    `default-src 'none'; script-src 'sha256-${expectedScriptHash}'; style-src 'sha256-${expectedStyleHash}'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none';`,
+  );
+  assert.ok(buildMcpAppExplorerHtml().includes(`<meta http-equiv="Content-Security-Policy" content="${MCP_APP_CSP_POLICY.replace(/'/g, "&#39;")}">`));
 
   // Zero external CDNs, remote scripts/fonts/fetch/XHR/WebSocket, or innerHTML sinks.
   assert.doesNotMatch(html, /<(?:script|link|img|iframe|object|embed)\b[^>]+(?:src|href|data)\s*=/i);

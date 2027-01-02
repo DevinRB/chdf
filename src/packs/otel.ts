@@ -49,7 +49,9 @@ import {
   byListOf,
   errorStatusPred,
   floorExpr,
+  formatPctLabel,
   frameColsOf,
+  hasColNamed,
   isFrameLike,
   isPlainRecord,
   nonAdditiveRole,
@@ -497,6 +499,23 @@ export interface BurnRateAlertOptions<
   readonly spanKindCol?: string;
 }
 
+type BurnRateGroupKeys<
+  S extends Schema,
+  By extends string | readonly string[] | undefined,
+  Service extends string | undefined,
+  SingleEK extends string = never,
+> = [By] extends [undefined]
+  ? [Service] extends [undefined]
+    ? "ServiceName" extends keyof S
+      ? "ServiceName"
+      : [keyof S & SingleEK] extends [never]
+        ? string
+        : keyof S & SingleEK
+    : [Service] extends [string]
+      ? Service
+      : string
+  : KeysOf<By>;
+
 export type BurnRateAlertSchema<
   S extends Schema = DynamicSchema,
   By extends string | readonly string[] | undefined = undefined,
@@ -504,12 +523,12 @@ export type BurnRateAlertSchema<
   SingleEK extends string = never,
 > = PackAggSchema<
   S,
-  OtelServiceGroupKeys<S, By, Service, SingleEK>,
+  BurnRateGroupKeys<S, By, Service, SingleEK>,
   {
     readonly long_total: CountCol;
-    readonly long_bad: ColType<TInt<64, true>, false>;
+    readonly long_bad: CountCol;
     readonly short_total: CountCol;
-    readonly short_bad: ColType<TInt<64, true>, false>;
+    readonly short_bad: CountCol;
     readonly long_burn_rate: ColType<TFloat, false>;
     readonly short_burn_rate: ColType<TFloat, false>;
     readonly is_burning: ColType<TBool, false>;
@@ -1211,30 +1230,37 @@ export const burnRateAlert: {
       if (opts.maxLatencyMs !== undefined) {
         requireCol(raw, durationCol, { numeric: true, caller: "otel.burnRateAlert", label: "duration" });
       }
-      const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
+      const serviceCol =
+        opts.service !== undefined
+          ? ident(opts.service)
+          : hasColNamed(raw, "ServiceName")
+            ? "ServiceName"
+            : resolveServiceCol(raw, undefined, "ServiceName");
       const byCols = byListOf(opts.by, [serviceCol]);
+      for (const c of byCols) requireCol(raw, c, { caller: "otel.burnRateAlert", label: opts.by !== undefined ? "by" : "service" });
       const u = filterSpanKindsIfPresent(raw, spanKinds, explicitKindCol, opts.spanKind, "otel.burnRateAlert")
         .filter((r) => r[timeCol]!.ge(ago(longWindow) as never));
 
       const grouped = u.groupBy(byCols).agg((r) => {
-        const notErr = notErrorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
-        const goodPred =
+        const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes).fillNull(false);
+        const badPred =
           opts.maxLatencyMs !== undefined
-            ? notErr.and(
+            ? isErr.or(
                 durationMsExpr(r[durationCol] as unknown as { cast(type: unknown): Expr<TFloat, boolean> }, unit, "otel.burnRateAlert")
-                  .le(opts.maxLatencyMs),
+                  .gt(opts.maxLatencyMs)
+                  .fillNull(false),
               )
-            : notErr;
-        const inShort = r[timeCol]!.ge(ago(shortWindow) as never);
+            : isErr;
+        const inShort = r[timeCol]!.ge(ago(shortWindow) as never).fillNull(false);
         const longTotal = count();
-        const longGood = count().where(goodPred);
+        const longBad = count().where(badPred);
         const shortTotal = count().where(inShort);
-        const shortGood = count().where(inShort.and(goodPred));
+        const shortBad = count().where(inShort.and(badPred));
         return {
           long_total: longTotal,
-          long_bad: longTotal.sub(longGood),
+          long_bad: longBad,
           short_total: shortTotal,
-          short_bad: shortTotal.sub(shortGood),
+          short_bad: shortBad,
         };
       });
 
@@ -1348,16 +1374,24 @@ export const traceSummary: {
             : t.DateTime64(9, "UTC")
       ) as unknown as C.TypeSpec<TTime, false>;
 
+      const durIsInt = frameColsOf(raw).find((c) => c.name === durationCol)?.rt.kind === "int";
       const staged = raw.untyped().assign((r) => {
         const dRaw = r[durationCol]!;
-        const durNs =
-          unit === "ns"
+        const durNs = durIsInt
+          ? unit === "ns"
             ? dRaw.cast(t.Int64).fillNull(0n)
             : unit === "us"
               ? dRaw.cast(t.Int64).fillNull(0n).mul(1_000n)
               : unit === "ms"
                 ? dRaw.cast(t.Int64).fillNull(0n).mul(1_000_000n)
-                : dRaw.cast(t.Float64).fillNull(0).mul(1e9).round(0).cast(t.Int64);
+                : dRaw.cast(t.Int64).fillNull(0n).mul(1_000_000_000n)
+          : dRaw
+              .cast(t.Float64)
+              .finiteOrNull()
+              .fillNull(0)
+              .mul(unit === "ns" ? 1 : unit === "us" ? 1e3 : unit === "ms" ? 1e6 : 1e9)
+              .round(0)
+              .cast(t.Int64);
         const rec: Record<string, C.RowValue> = {
           [durCol]: durationMsExpr(dRaw, unit, "otel.traceSummary"),
           [durNsCol]: durNs,
@@ -1402,7 +1436,7 @@ export const traceSummary: {
           const endNs = r[endNsCol]!.cast(t.Int64);
           const days = endNs.floordiv(DAY_NS);
           const rem = endNs.mod(DAY_NS);
-          const dateStr = lit(new Date(0), t.DateTime("UTC"))
+          const dateStr = lit(new Date(0), t.DateTime64(0, "UTC"))
             .addDays(days as never, { tz: "UTC" })
             .dt.format("%Y-%m-%d", { tz: "UTC" });
           const p2 = (x: Expr<TInt, boolean>) => x.add(100n).cast(t.String).str.slice(2);
@@ -1814,7 +1848,8 @@ export const counterRate: {
       const byCols = explicitBy ?? nonInferredEntityKeys(frame) ?? [];
       for (const c of byCols) requireCol(frame, c, { caller: "otel.counterRate", label: "by" });
       const timeRt = frameColsOf(frame).find((c) => c.name === timeCol)?.rt;
-      const isTime = timeRt?.kind === "time" || timeRt?.kind === "date";
+      const isDate = timeRt?.kind === "date";
+      const isTime = timeRt?.kind === "time";
       const win = { ...(byCols.length ? { by: byCols } : {}), orderBy: resolveOrderSpec(frame, timeCol).map((c) => asc(c)) };
 
       const prevValTmp = "__otel_cr_prev_v";
@@ -1847,23 +1882,31 @@ export const counterRate: {
             const prevS = r[prevStartTmp]!;
             resetCond = resetCond.or(prevS.notNull().and(curS.ne(prevS)));
           }
-          const isReset = prev.notNull().and(resetCond).fillNull(false);
+          const isReset = cur.notNull().and(prev.notNull()).and(resetCond).fillNull(false);
           const increase = when(
             [
-              [prev.isNull(), nullF64],
+              [cur.isNull().or(prev.isNull()), nullF64],
               [isReset, cur],
             ],
             cur.sub(prev),
           );
-          const dtS = isTime
+          const dtS = isDate
             ? when(
-                [[prevT.isNull(), nullF64]],
+                [[curT.isNull().or(prevT.isNull()), nullF64]],
                 (curT as unknown as { dt: { diff(o: unknown, u: string): Expr<TFloat, boolean> } }).dt
-                  .diff(prevT, "ns")
+                  .diff(prevT, "d")
                   .cast(t.Float64)
-                  .div(1e9),
+                  .mul(86400),
               )
-            : when([[prevT.isNull(), nullF64]], curT.cast(t.Float64).sub(prevT.cast(t.Float64)));
+            : isTime
+              ? when(
+                  [[curT.isNull().or(prevT.isNull()), nullF64]],
+                  (curT as unknown as { dt: { diff(o: unknown, u: string): Expr<TFloat, boolean> } }).dt
+                    .diff(prevT, "ns")
+                    .cast(t.Float64)
+                    .div(1e9),
+                )
+              : when([[curT.isNull().or(prevT.isNull()), nullF64]], curT.cast(t.Float64).sub(prevT.cast(t.Float64)));
           return {
             is_reset: isReset,
             increase,
@@ -1904,8 +1947,7 @@ function parseHistogramQuantiles(raw: readonly number[] | undefined): readonly P
     if (typeof q !== "number" || !Number.isFinite(q) || q <= 0 || q > 1) {
       fail("E-TYPE", `otel.histogramQuantiles() quantile must be in (0, 1], got ${String(q)}.`);
     }
-    const pct = String(Math.round(q * 10000) / 100).replace(".", "_");
-    const label = `p${pct}`;
+    const label = formatPctLabel(q);
     if (seen.has(label)) fail("E-TYPE", `Duplicate quantile ${String(q)} in otel.histogramQuantiles().`);
     seen.add(label);
     out.push({ q, label });

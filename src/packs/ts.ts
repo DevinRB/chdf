@@ -108,11 +108,28 @@ function resolveOrderAlias(
   return orderBy !== undefined ? orderBy : on !== undefined ? requireKey(on, `${what}({ on })`) : undefined;
 }
 
+function sortItemCol(item: unknown): string | undefined {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && "by" in item && typeof (item as { readonly by: unknown }).by === "string") {
+    return (item as { readonly by: string }).by;
+  }
+  return undefined;
+}
+
 function withTieBreak(frame: Frame<any>, orderBy: unknown): unknown {
-  if (typeof orderBy !== "string") return orderBy;
+  if (orderBy === undefined) return undefined;
   const roles = typeof frame.roles === "function" ? frame.roles().roles : undefined;
   const tb = roles?.tieBreakSeq;
-  return tb !== undefined && tb !== orderBy ? [orderBy, tb] : orderBy;
+  if (tb === undefined) return orderBy;
+  if (Array.isArray(orderBy)) {
+    if (orderBy.length === 1) {
+      const c = sortItemCol(orderBy[0]);
+      if (c !== undefined && c !== tb) return [...orderBy, tb];
+    }
+    return orderBy;
+  }
+  const c = sortItemCol(orderBy);
+  return c !== undefined && c !== tb ? [orderBy, tb] : orderBy;
 }
 
 function attachTsRoles<Out extends Schema>(
@@ -322,7 +339,10 @@ function returnsImpl<
         const cur = col.cast(t.Float64);
         const prev = col.shift(periods, shiftOpts as never).cast(t.Float64);
         return {
-          [as]: when([[cur.gt(0).and(prev.gt(0)), cur.div(prev).ln()]], lit(null, t.Nullable(t.Float64))),
+          [as]: when(
+            [[cur.gt(0).and(cur.isFinite()).and(prev.gt(0)).and(prev.isFinite()), cur.div(prev).ln()]],
+            lit(null, t.Nullable(t.Float64)),
+          ).finiteOrNull(),
         };
       }
       return { [as]: col.pctChange(periods, shiftOpts as never) };
@@ -385,7 +405,7 @@ function ewmaImpl<
       [as]: (r[value]! as unknown as {
         ewm(o: unknown): { cum(s?: unknown): C.RowValue };
       })
-        .ewm({ halflife })
+        .ewm({ halflife, ...(effectiveOrder !== undefined ? { orderBy: effectiveOrder } : {}) })
         .cum(cumOpts),
     }));
     return attachTsRoles<EwmaSchema<S, As>>(out, [

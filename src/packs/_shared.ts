@@ -5,7 +5,7 @@ import type * as C from "../../spec/contracts.ts";
 import type { AnyFrame, Expr, FixedDurationInput, Frame, FrameRoles, Measure, Roles, Schema, TBool, TFloat, TStr, TypeSpecs, ValidType } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { literal } from "../expr.ts";
+import { ascSpec, literal } from "../expr.ts";
 import type { Col } from "../sql.ts";
 import { t as tImpl, tzName, zoneOf, type RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
@@ -520,4 +520,40 @@ export function resolveOrderSpec(
   if (explicitOrderBy && explicitOrderBy.length > 0) return [];
   const tieBreak = safeRoles(frame)?.roles.tieBreakSeq;
   return tieBreak !== undefined && tieBreak !== primary ? [primary, tieBreak] : [primary];
+}
+
+function sortItemCol(item: unknown): string | undefined {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && "by" in item && typeof (item as { readonly by: unknown }).by === "string") {
+    return (item as { readonly by: string }).by;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve pack `orderBy` / `on` ordering while honoring `roles.tieBreakSeq` with zero top-level side effects.
+ * Appends `asc(tieBreakSeq)` to single-key explicit `orderBy` or `on`/`fallbackPrimary` when distinct; leaves multi-key arrays untouched.
+ */
+export function resolvePackOrder(
+  frame: AnyFrame,
+  explicitOrderBy: unknown,
+  explicitOn?: string,
+  fallbackPrimary?: string,
+): C.OrderSpec | undefined {
+  const tieBreak = safeRoles(frame)?.roles.tieBreakSeq;
+  if (explicitOrderBy !== undefined) {
+    if (tieBreak === undefined) return explicitOrderBy as C.OrderSpec;
+    if (Array.isArray(explicitOrderBy)) {
+      if (explicitOrderBy.length === 1) {
+        const c = sortItemCol(explicitOrderBy[0]);
+        if (c !== undefined && c !== tieBreak) return [...explicitOrderBy, ascSpec(tieBreak)] as C.OrderSpec;
+      }
+      return explicitOrderBy as C.OrderSpec;
+    }
+    const c = sortItemCol(explicitOrderBy);
+    return (c !== undefined && c !== tieBreak ? [explicitOrderBy, ascSpec(tieBreak)] : explicitOrderBy) as C.OrderSpec;
+  }
+  const primary = explicitOn !== undefined ? ident(explicitOn) : fallbackPrimary;
+  if (primary === undefined) return undefined;
+  return (tieBreak !== undefined && tieBreak !== primary ? [ascSpec(primary), ascSpec(tieBreak)] : [ascSpec(primary)]) as C.OrderSpec;
 }

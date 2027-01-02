@@ -2024,10 +2024,16 @@ export const abTest: {
           .groupBy(groupKeys)
           .agg((r) => {
             const col = r[outcomeCol]!;
-            const isConv = isBoolOutcome ? (col as unknown as Expr<TBool, boolean>) : col.cast(t.Float64).gt(0);
+            if (isBoolOutcome) {
+              return {
+                n: col.count(),
+                conversions: count().where(col as unknown as Expr<TBool, boolean>),
+              };
+            }
+            const clean = col.cast(t.Float64).finiteOrNull();
             return {
-              n: col.count(),
-              conversions: count().where(isConv),
+              n: clean.count(),
+              conversions: count().where(clean.gt(0)),
             };
           })
           .assign((r) => {
@@ -2151,9 +2157,9 @@ export const abTest: {
       const obsInput = retractNonAdditiveMeasure((frame as Frame<S>).untyped(), outcomeCol);
 
       const perVariant = obsInput.groupBy(groupKeys).agg((r) => {
-        const x = r[outcomeCol]!.cast(t.Float64);
+        const x = r[outcomeCol]!.cast(t.Float64).finiteOrNull();
         return {
-          n: r[outcomeCol]!.count(),
+          n: x.count(),
           mean: x.mean(),
           variance: x.var({ ddof: 1 }),
         };
@@ -2338,18 +2344,43 @@ export const userPaths: {
       const effectiveTieBreak = tieBreakCol ?? curRoles?.roles.tieBreakSeq;
       if (effectiveTieBreak !== undefined) requireCol(frame, effectiveTieBreak, { caller: "analytics.userPaths", label: "tieBreak" });
 
-      const orderBy =
-        effectiveTieBreak !== undefined && effectiveTieBreak !== timeCol
-          ? [asc(timeCol), asc(effectiveTieBreak)]
-          : [asc(timeCol)];
+      const alreadyUniqueOrdered =
+        curRoles?.roles.uniqueOrder === true &&
+        curRoles.roles.eventTime === timeCol &&
+        curRoles.roles.entityKeys !== undefined &&
+        curRoles.roles.entityKeys.length === 1 &&
+        curRoles.roles.entityKeys[0] === entityCol;
+
+      let base = (frame as Frame<S>).untyped().filter((r) => r[timeCol]!.notNull());
+      let orderBy: ReturnType<typeof asc>[];
+      if (alreadyUniqueOrdered) {
+        orderBy =
+          effectiveTieBreak !== undefined && effectiveTieBreak !== timeCol
+            ? [asc(timeCol), asc(effectiveTieBreak)]
+            : [asc(timeCol)];
+      } else {
+        const distinctCols = dedupe([
+          entityCol,
+          timeCol,
+          ...(effectiveTieBreak !== undefined ? [effectiveTieBreak] : []),
+          eventCol,
+        ]);
+        base = base.select(...distinctCols).distinct();
+        const orderCols = dedupe([
+          timeCol,
+          ...(effectiveTieBreak !== undefined ? [effectiveTieBreak] : []),
+          eventCol,
+        ]);
+        orderBy = orderCols.map((c) => asc(c));
+      }
       const win = { by: [entityCol], orderBy };
-      const staged = (frame as Frame<S>).untyped()
+      const staged = base
         .assign((r) => {
           const ev = r[eventCol]!.cast(t.String);
           const present = lit(1, t.UInt8);
           const rec: Record<string, C.RowValue> = {
             __up_rn: rowNumber(win),
-            __up_s0: ev.fillNull("null"),
+            __up_s0: ev.fillNull("<null>"),
           };
           for (let k = 1; k < maxSteps; k++) {
             rec[`__up_s${k}`] = ev.shift(-k, win);
@@ -2361,7 +2392,7 @@ export const userPaths: {
         .assign((r) => {
           let pathExpr = r["__up_s0"]!.cast(t.String);
           for (let k = 1; k < maxSteps; k++) {
-            const sk = r[`__up_s${k}`]!.cast(t.String).fillNull("null");
+            const sk = r[`__up_s${k}`]!.cast(t.String).fillNull("<null>");
             const hk = r[`__up_h${k}`]!;
             pathExpr = when(
               [[hk.notNull(), pathExpr.str.concat(sep, sk)]],
@@ -2372,12 +2403,12 @@ export const userPaths: {
         })
         .groupBy("path")
         .agg(() => ({ entity_count: count() }))
-        .filter((r) => r["entity_count"]!.ge(minCount))
         .assign((r) => {
           const cnt = r["entity_count"]!.cast(t.Float64);
           const total = cnt.sum().over();
           return { share: when([[total.gt(0), cnt.div(total)]], lit(0, t.Float64)) };
-        });
+        })
+        .filter((r) => r["entity_count"]!.ge(minCount));
 
       const roled = withOptionalRoles(staged, {
         measures: Object.freeze([
@@ -2442,26 +2473,27 @@ export const cohortLtv: {
         [bucketKey]: retentionBucketExpr(r[timeCol]!, cfg.every, dur, timeRt, tz, "monday"),
       }));
 
+      const entityByKeys = dedupe([entityCol, ...byCols]);
       const cohortSource = explicitCohortTime !== undefined
         ? base
             .select((r) => {
-              const rec: Record<string, C.RowValue> = { [entityCol]: r[entityCol]! };
-              for (const k of byCols) rec[k] = r[k]!;
+              const rec: Record<string, C.RowValue> = {};
+              for (const k of entityByKeys) rec[k] = r[k]!;
               rec["cohort"] = retentionBucketExpr(r[explicitCohortTime]!, cfg.every, dur, cohortTimeRt, tz, "monday");
               return rec;
             })
-            .groupBy([entityCol, ...byCols])
+            .groupBy(entityByKeys)
             .agg((r) => ({ cohort: r["cohort"]!.min() }))
         : staged
-            .groupBy([entityCol, ...byCols])
+            .groupBy(entityByKeys)
             .agg((r) => ({ cohort: r[bucketKey]!.min() }));
 
-      const cohortGroupKeys = [...byCols, "cohort"];
+      const cohortGroupKeys = dedupe([...byCols, "cohort"]);
       const cohortSizes = cohortSource
         .groupBy(cohortGroupKeys)
         .agg((r) => ({ cohort_size: r[entityCol]!.nunique().cast(t.Float64) }));
 
-      const joinKeys = [entityCol, ...byCols];
+      const joinKeys = entityByKeys;
       const withAge = staged
         .leftJoin(cohortSource, { on: joinKeys, nullsEqual: true })
         .assign((r) => ({
@@ -2471,7 +2503,7 @@ export const cohortLtv: {
         }))
         .filter((r) => r["age"]!.ge(0).and(r["age"]!.le(maxAge)));
 
-      const groupKeys = [...byCols, "cohort", "age"];
+      const groupKeys = dedupe([...byCols, "cohort", "age"]);
       const byAge = withAge
         .groupBy(groupKeys)
         .agg((r) => ({

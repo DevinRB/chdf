@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { defineAudienceView, renderAudienceHtml, type AudienceOutputsInput, type AudienceView, type AudienceViewSpec } from "./audience.ts";
+import { defineAudienceView, renderAudienceHtmlAsync, type AudienceOutputsInput, type AudienceView, type AudienceViewSpec } from "./audience.ts";
 import { fail } from "./errors.ts";
 
 export interface BuildAudienceReportOptions {
@@ -15,6 +15,13 @@ export interface BuildAudienceReportOptions {
   readonly strict?: boolean;
   readonly generatedAt?: string;
   readonly verifyBundle?: boolean;
+  readonly verifyKey?: string | Uint8Array;
+  readonly publicKey?: CryptoKey | string | Uint8Array;
+  readonly keyId?: string;
+  readonly requireSignature?: boolean;
+  readonly receiptHmacKey?: string | Uint8Array;
+  readonly receiptPublicKey?: CryptoKey | string | Uint8Array;
+  readonly requireReceiptSignature?: boolean;
 }
 
 export interface BuildAudienceReportResult {
@@ -27,7 +34,10 @@ export interface BuildAudienceReportResult {
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function rejectForbiddenKeys(value: unknown, what: string, depth = 0): void {
-  if (depth > 32 || value === null || typeof value !== "object") return;
+  if (depth > 32) {
+    fail("E-VALUE", `Maximum nesting depth (32) exceeded while validating ${what}.`);
+  }
+  if (value === null || typeof value !== "object") return;
   if (Array.isArray(value)) {
     for (const el of value) rejectForbiddenKeys(el, what, depth + 1);
     return;
@@ -92,11 +102,18 @@ export async function buildAudienceReportFile(options: BuildAudienceReportOption
   const view = await loadAudienceView(options.viewPath);
   const data = loadAudienceData(options.dataPath);
   const strict = options.strict !== false;
-  const html = renderAudienceHtml(view, data, {
+  const html = await renderAudienceHtmlAsync(view, data, {
     ...(options.title !== undefined ? { title: options.title } : {}),
     strict,
     ...(options.generatedAt !== undefined ? { generatedAt: options.generatedAt } : {}),
     ...(options.verifyBundle !== undefined ? { verifyBundle: options.verifyBundle } : {}),
+    ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
+    ...(options.publicKey !== undefined ? { publicKey: options.publicKey } : {}),
+    ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+    ...(options.requireSignature !== undefined ? { requireSignature: options.requireSignature } : {}),
+    ...(options.receiptHmacKey !== undefined ? { receiptHmacKey: options.receiptHmacKey } : {}),
+    ...(options.receiptPublicKey !== undefined ? { receiptPublicKey: options.receiptPublicKey } : {}),
+    ...(options.requireReceiptSignature !== undefined ? { requireReceiptSignature: options.requireReceiptSignature } : {}),
   });
   const absOut = resolve(options.outPath);
   mkdirSync(dirname(absOut), { recursive: true });

@@ -43,6 +43,7 @@ import {
   requireTz,
   resolveByRole,
   resolveOrderSpec,
+  resolvePackOrder,
   resolveTimeAlias,
   resolveTimeCol,
   safeRoles,
@@ -144,14 +145,16 @@ export const volTargetWeights: {
     const sRetSq = "__qf_vt_retsq";
     const sMeanSq = "__qf_vt_msq";
 
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
+
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.volTargetWeights");
       const byList = explicitBy ?? nonInferredEntityKeys(frame) ?? [];
       if (byList.length === 0) {
         fail("E-TYPE", "qf.volTargetWeights({ by }) requires at least one asset partition column (or declared entityKeys role).");
       }
-      const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.volTargetWeights()", frame);
-      const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
+      const timeCol = orderTimeCol(opts.orderBy, onCol, "qf.volTargetWeights()", frame);
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol, timeCol);
       if (priceCol !== undefined) {
         requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
       } else {
@@ -374,7 +377,7 @@ export const rollingBeta: {
     const alphaCol = ident(`${prefix}alpha`);
     const residCol = ident(`${prefix}residual`);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
 
     const sX = "__qf_rb_x";
     const sY = "__qf_rb_y";
@@ -388,20 +391,21 @@ export const rollingBeta: {
       requireCol(frame, assetCol, { numeric: true, caller: "qf.rollingBeta", label: "assetReturn" });
       requireCol(frame, factorCol, { numeric: true, caller: "qf.rollingBeta", label: "factorReturn" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingBeta", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.rollingBeta", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.rollingBeta", label: "on" });
       const u = frame.untyped();
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const rollOpts =
         opts.window !== undefined
           ? {
               window: opts.window,
-              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(onCol !== undefined ? { on: onCol } : {}),
               ...(byList ? { by: byList } : {}),
               minPeriods,
             }
           : {
               rows: opts.rows ?? 20,
               ...(byList ? { by: byList } : {}),
-              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
               minPeriods,
             };
 
@@ -614,7 +618,7 @@ export const rollingSharpe: {
     }
     const outCol = ident(opts.as ?? "rolling_sharpe");
     const byList = opts.by === undefined ? undefined : byListOf(opts.by as string | readonly string[]);
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const scale = Math.sqrt(annualize);
 
     const sRet = "__qf_rs_ret";
@@ -625,19 +629,20 @@ export const rollingSharpe: {
       requireFrame(frame, "qf.rollingSharpe");
       requireCol(frame, retCol, { numeric: true, caller: "qf.rollingSharpe", label: "returns" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingSharpe", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.rollingSharpe", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.rollingSharpe", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const rollOpts =
         opts.window !== undefined
           ? {
               window: opts.window,
-              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(onCol !== undefined ? { on: onCol } : {}),
               ...(byList ? { by: byList } : {}),
               minPeriods,
             }
           : {
               rows: opts.rows ?? 20,
               ...(byList ? { by: byList } : {}),
-              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
               minPeriods,
             };
 
@@ -720,7 +725,7 @@ export const rollingSortino: {
     }
     const outCol = ident(opts.as ?? "rolling_sortino");
     const byList = opts.by === undefined ? undefined : byListOf(opts.by as string | readonly string[]);
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const scale = Math.sqrt(annualize);
 
     const sRet = "__qf_rso_ret";
@@ -732,19 +737,20 @@ export const rollingSortino: {
       requireFrame(frame, "qf.rollingSortino");
       requireCol(frame, retCol, { numeric: true, caller: "qf.rollingSortino", label: "returns" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingSortino", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.rollingSortino", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.rollingSortino", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const rollOpts =
         opts.window !== undefined
           ? {
               window: opts.window,
-              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(onCol !== undefined ? { on: onCol } : {}),
               ...(byList ? { by: byList } : {}),
               minPeriods,
             }
           : {
               rows: opts.rows ?? 20,
               ...(byList ? { by: byList } : {}),
-              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
               minPeriods,
             };
 
@@ -1196,12 +1202,16 @@ export const periodReturns: {
           .drop(sLogSum, sNegCnt, sZeroCnt);
       } else {
         const cleanPx = withPeriod.assign((r) => ({ [sEndPx]: r[priceCol!]!.cast(t.Float64).nanToNull() }));
+        const argOrderCols =
+          tieBreakList.length > 0
+            ? [timeCol, ...tieBreakList.filter((c) => c !== timeCol)]
+            : resolveOrderSpec(frame, timeCol);
         const perPeriod = cleanPx.groupBy(groupKeys).agg((r) => {
           const px = r[sEndPx]!.cast(t.Float64);
           const argKey =
-            tieBreakList.length > 0
-              ? [r[timeCol]!, ...tieBreakList.map((c) => r[c]!)]
-              : r[timeCol]!;
+            argOrderCols.length > 1
+              ? argOrderCols.map((c) => r[c]!)
+              : r[argOrderCols[0]!]!;
           return {
             obs: count().where(px.notNull()),
             [sEndPx]: px.argMax(argKey as never).where(px.notNull()),
@@ -1209,7 +1219,7 @@ export const periodReturns: {
         });
         const shiftScope = {
           ...(byList.length > 0 ? { by: byList } : {}),
-          orderBy: resolveOrderSpec(perPeriod, periodCol).map((c) => asc(c)),
+          orderBy: [asc(periodCol)],
         };
         out = perPeriod
           .assign((r) => ({
@@ -1229,7 +1239,10 @@ export const periodReturns: {
         eventTime: periodCol,
         ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
         uniqueOrder: true as const,
-        measures: Object.freeze([Object.freeze(["obs", additiveRole()] as const)]),
+        measures: Object.freeze([
+          Object.freeze(["obs", additiveRole()] as const),
+          Object.freeze([outCol, nonAdditiveRole("Compounded period return cannot be summed or averaged without compounding.")] as const),
+        ]),
       });
 
       return sortBySpecs(roled, groupKeys.map((c) => asc(c))).typed<PeriodReturnsSchema<S, By, PeriodCol, As>>();

@@ -666,6 +666,23 @@ type OpsOptField<
     ? { readonly [K in Out]: Val }
     : {};
 
+type OpsNullOf<
+  S extends Schema,
+  K extends string | undefined,
+  Def extends string,
+> = [K] extends [string]
+  ? K extends keyof S ? S[K]["nullable"] : false
+  : Def extends keyof S ? S[Def]["nullable"] : false;
+
+type OpsOrNull<A extends boolean, B extends boolean> = true extends A | B ? true : false;
+
+type OpsCastCol<
+  S extends Schema,
+  K extends string | undefined,
+  Def extends string,
+  T extends C.ValidType,
+> = ColType<T, OpsNullOf<S, K, Def>>;
+
 export interface ReplicaHealthOptions<
   Db extends string = "database",
   Tbl extends string = "table",
@@ -712,20 +729,20 @@ export type ReplicaHealthSchema<
           readonly table: Tbl extends keyof S ? S[Tbl] : ColType<TStr, false>;
           readonly is_readonly_flag: ColType<TBool, false>;
           readonly is_expired_flag: ColType<TBool, false>;
-          readonly total_replicas: ColType<TFloat, false>;
-          readonly active_replicas: ColType<TFloat, false>;
-          readonly replica_ratio: ColType<TFloat, false>;
-          readonly queue_size: ColType<TFloat, false>;
-          readonly absolute_delay: ColType<TFloat, false>;
+          readonly total_replicas: OpsCastCol<S, undefined, "total_replicas", TFloat>;
+          readonly active_replicas: OpsCastCol<S, undefined, "active_replicas", TFloat>;
+          readonly replica_ratio: ColType<TFloat, OpsNullOf<S, undefined, "active_replicas">>;
+          readonly queue_size: OpsCastCol<S, undefined, "queue_size", TFloat>;
+          readonly absolute_delay: OpsCastCol<S, undefined, "absolute_delay", TFloat>;
           readonly is_degraded: ColType<TBool, false>;
           readonly is_lagging: ColType<TBool, false>;
           readonly is_queue_high: ColType<TBool, false>;
           readonly is_unhealthy: ColType<TBool, false>;
         } &
-          OpsOptField<S, FutureParts, "future_parts", "future_parts", ColType<TFloat, false>> &
-          OpsOptField<S, PartsToCheck, "parts_to_check", "parts_to_check", ColType<TFloat, false>> &
-          OpsOptField<S, InsertsInQueue, "inserts_in_queue", "inserts_in_queue", ColType<TFloat, false>> &
-          OpsOptField<S, MergesInQueue, "merges_in_queue", "merges_in_queue", ColType<TFloat, false>> &
+          OpsOptField<S, FutureParts, "future_parts", "future_parts", OpsCastCol<S, FutureParts, "future_parts", TFloat>> &
+          OpsOptField<S, PartsToCheck, "parts_to_check", "parts_to_check", OpsCastCol<S, PartsToCheck, "parts_to_check", TFloat>> &
+          OpsOptField<S, InsertsInQueue, "inserts_in_queue", "inserts_in_queue", OpsCastCol<S, InsertsInQueue, "inserts_in_queue", TFloat>> &
+          OpsOptField<S, MergesInQueue, "merges_in_queue", "merges_in_queue", OpsCastCol<S, MergesInQueue, "merges_in_queue", TFloat>> &
           OpsOptField<
             S,
             ZkExc,
@@ -781,9 +798,9 @@ export type DiskCacheHealthSchema<
       Simplify<
         {
           readonly name: Name extends keyof S ? S[Name] : ColType<TStr, false>;
-          readonly free_space: ColType<TFloat, false>;
-          readonly total_space: ColType<TFloat, false>;
-          readonly used_space: ColType<TFloat, false>;
+          readonly free_space: OpsCastCol<S, undefined, "free_space", TFloat>;
+          readonly total_space: OpsCastCol<S, undefined, "total_space", TFloat>;
+          readonly used_space: ColType<TFloat, OpsOrNull<OpsNullOf<S, undefined, "total_space">, OpsNullOf<S, undefined, "free_space">>>;
           readonly free_ratio: ColType<TFloat, true>;
           readonly used_ratio: ColType<TFloat, true>;
           readonly is_low_space: ColType<TBool, false>;
@@ -797,13 +814,13 @@ export type DiskCacheHealthSchema<
               ? Type extends keyof S ? S[Type] : ColType<TStr, false>
               : "type" extends keyof S ? S["type"] : ColType<TStr, false>
           > &
-          OpsOptField<S, Unreserved, "unreserved_space", "unreserved_space", ColType<TFloat, false>> &
+          OpsOptField<S, Unreserved, "unreserved_space", "unreserved_space", OpsCastCol<S, Unreserved, "unreserved_space", TFloat>> &
           OpsOptField<S, Unreserved, "unreserved_space", "unreserved_ratio", ColType<TFloat, true>> &
-          OpsOptField<S, KeepFree, "keep_free_space", "keep_free_space", ColType<TFloat, false>> &
+          OpsOptField<S, KeepFree, "keep_free_space", "keep_free_space", OpsCastCol<S, KeepFree, "keep_free_space", TFloat>> &
           (HasBothCacheCols<S, CacheHits, CacheMisses> extends true
             ? {
-                readonly cache_hits: ColType<TFloat, false>;
-                readonly cache_misses: ColType<TFloat, false>;
+                readonly cache_hits: OpsCastCol<S, CacheHits, "cache_hits", TFloat>;
+                readonly cache_misses: OpsCastCol<S, CacheMisses, "cache_misses", TFloat>;
                 readonly cache_hit_ratio: ColType<TFloat, true>;
               }
             : {})
@@ -845,19 +862,19 @@ export type DictionaryHealthSchema<
         {
           readonly database: Db extends keyof S ? S[Db] : ColType<TStr, false>;
           readonly name: Name extends keyof S ? S[Name] : ColType<TStr, false>;
-          readonly status: ColType<TStr, false>;
+          readonly status: OpsCastCol<S, undefined, "status", TStr>;
           readonly is_loaded: ColType<TBool, false>;
           readonly has_exception: ColType<TBool, false>;
-          readonly bytes_allocated: ColType<TFloat, false>;
-          readonly allocated_mib: ColType<TFloat, false>;
-          readonly element_count: ColType<TFloat, false>;
+          readonly bytes_allocated: OpsCastCol<S, undefined, "bytes_allocated", TFloat>;
+          readonly allocated_mib: OpsCastCol<S, undefined, "bytes_allocated", TFloat>;
+          readonly element_count: OpsCastCol<S, undefined, "element_count", TFloat>;
           readonly avg_bytes_per_element: ColType<TFloat, true>;
-          readonly last_exception: ColType<TStr, false>;
+          readonly last_exception: OpsCastCol<S, undefined, "last_exception", TStr>;
           readonly is_stale: ColType<TBool, false>;
           readonly is_unhealthy: ColType<TBool, false>;
         } &
-          OpsOptField<S, LoadFactor, "load_factor", "load_factor", ColType<TFloat, false>> &
-          OpsOptField<S, LoadingDuration, "loading_duration", "loading_duration", ColType<TFloat, false>> &
+          OpsOptField<S, LoadFactor, "load_factor", "load_factor", OpsCastCol<S, LoadFactor, "load_factor", TFloat>> &
+          OpsOptField<S, LoadingDuration, "loading_duration", "loading_duration", OpsCastCol<S, LoadingDuration, "loading_duration", TFloat>> &
           OpsOptField<
             S,
             LastUpdate,
@@ -922,19 +939,19 @@ export type LiveQueriesSchema<
           readonly query_id: QueryId extends keyof S ? S[QueryId] : ColType<TStr, false>;
           readonly user: User extends keyof S ? S[User] : ColType<TStr, false>;
           readonly query: Query extends keyof S ? S[Query] : ColType<TStr, false>;
-          readonly elapsed: ColType<TFloat, false>;
-          readonly read_rows: ColType<TFloat, false>;
-          readonly read_bytes: ColType<TFloat, false>;
-          readonly memory_usage: ColType<TFloat, false>;
-          readonly peak_memory_usage: ColType<TFloat, false>;
+          readonly elapsed: OpsCastCol<S, undefined, "elapsed", TFloat>;
+          readonly read_rows: OpsCastCol<S, undefined, "read_rows", TFloat>;
+          readonly read_bytes: OpsCastCol<S, undefined, "read_bytes", TFloat>;
+          readonly memory_usage: OpsCastCol<S, undefined, "memory_usage", TFloat>;
+          readonly peak_memory_usage: OpsCastCol<S, undefined, "peak_memory_usage", TFloat>;
           readonly is_cancelled_flag: ColType<TBool, false>;
           readonly is_slow: ColType<TBool, false>;
           readonly is_high_memory: ColType<TBool, false>;
           readonly is_warning: ColType<TBool, false>;
         } &
-          OpsOptField<S, CurrentDb, "current_database", "current_database", ColType<TStr, false>> &
-          OpsOptField<S, ClientName, "client_name", "client_name", ColType<TStr, false>> &
-          OpsOptField<S, Hash, "normalized_query_hash", "normalized_query_hash", ColType<TStr, false>>
+          OpsOptField<S, CurrentDb, "current_database", "current_database", OpsCastCol<S, CurrentDb, "current_database", TStr>> &
+          OpsOptField<S, ClientName, "client_name", "client_name", OpsCastCol<S, ClientName, "client_name", TStr>> &
+          OpsOptField<S, Hash, "normalized_query_hash", "normalized_query_hash", OpsCastCol<S, Hash, "normalized_query_hash", TStr>>
       >
     >;
 
@@ -969,8 +986,8 @@ export type QueryErrorsSchema<
   : AsSchema<
       Simplify<{
         readonly name: Name extends keyof S ? S[Name] : ColType<TStr, false>;
-        readonly code: ColType<TInt<64, true>, false>;
-        readonly count: ColType<TFloat, false>;
+        readonly code: OpsCastCol<S, undefined, "code", TInt<64, true>>;
+        readonly count: OpsCastCol<S, undefined, "value", TFloat>;
         readonly last_error_time: LastErrorTime extends keyof S ? S[LastErrorTime] : ColType<TStr, false>;
         readonly last_error_message: LastErrorMessage extends keyof S ? S[LastErrorMessage] : ColType<TStr, false>;
         readonly is_remote: ColType<TBool, false>;
@@ -1450,6 +1467,15 @@ export const slowQueries: {
           query: r[queryCol]!,
         }));
 
+      out = withOptionalRoles(out, {
+        eventTime: "event_time",
+        measures: Object.freeze([
+          Object.freeze(["query_duration_ms", nonAdditiveRole("Per-query latency cannot be summed across unrelated queries.", "ms")] as const),
+          Object.freeze(["read_rows", additiveRole()] as const),
+          Object.freeze(["read_bytes", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["memory_usage", nonAdditiveRole("Peak per-query memory cannot be summed across overlapping queries.", "bytes")] as const),
+        ]),
+      });
       out = sortBySpecs(out, [desc("query_duration_ms"), desc("event_time"), asc("query_id")]);
       if (limit !== undefined) out = out.limit(limit);
       return out;
@@ -2421,6 +2447,10 @@ export const replicaHealth: {
           Object.freeze(["queue_size", additiveRole()] as const),
           Object.freeze(["total_replicas", nonAdditiveRole("Replica topology counts are non-additive across tables.")] as const),
           Object.freeze(["active_replicas", nonAdditiveRole("Active replica counts are non-additive across tables.")] as const),
+          ...(futCol !== undefined ? [Object.freeze(["future_parts", additiveRole()] as const)] : []),
+          ...(checkCol !== undefined ? [Object.freeze(["parts_to_check", additiveRole()] as const)] : []),
+          ...(insQCol !== undefined ? [Object.freeze(["inserts_in_queue", additiveRole()] as const)] : []),
+          ...(mrgQCol !== undefined ? [Object.freeze(["merges_in_queue", additiveRole()] as const)] : []),
         ]),
       });
       out = sortBySpecs(out, [desc("is_unhealthy"), desc("absolute_delay"), desc("queue_size"), asc("database"), asc("table")]);
@@ -2542,7 +2572,20 @@ export const diskCacheHealth: {
           Object.freeze(["used_space", additiveRole({ unit: "bytes" })] as const),
           Object.freeze(["free_ratio", nonAdditiveRole("Disk free ratio cannot be summed or re-averaged.")] as const),
           Object.freeze(["used_ratio", nonAdditiveRole("Disk used ratio cannot be summed or re-averaged.")] as const),
-          ...(hasCache ? [Object.freeze(["cache_hit_ratio", nonAdditiveRole("Filesystem cache hit ratio cannot be summed or re-averaged.")] as const)] : []),
+          ...(unresCol !== undefined
+            ? [
+                Object.freeze(["unreserved_space", additiveRole({ unit: "bytes" })] as const),
+                Object.freeze(["unreserved_ratio", nonAdditiveRole("Unreserved disk space ratio cannot be summed or re-averaged.")] as const),
+              ]
+            : []),
+          ...(keepCol !== undefined ? [Object.freeze(["keep_free_space", additiveRole({ unit: "bytes" })] as const)] : []),
+          ...(hasCache
+            ? [
+                Object.freeze(["cache_hits", additiveRole()] as const),
+                Object.freeze(["cache_misses", additiveRole()] as const),
+                Object.freeze(["cache_hit_ratio", nonAdditiveRole("Filesystem cache hit ratio cannot be summed or re-averaged.")] as const),
+              ]
+            : []),
         ]),
       });
       out = sortBySpecs(out, [desc("is_low_space"), asc("free_ratio"), asc("name")]);
@@ -2617,6 +2660,9 @@ export const dictionaryHealth: {
       const lfCol = optionalCol(frame, opts.loadFactorCol, "load_factor", { caller: "ops.dictionaryHealth", label: "loadFactorCol", numeric: true });
       const ldCol = optionalCol(frame, opts.loadingDurationCol, "loading_duration", { caller: "ops.dictionaryHealth", label: "loadingDurationCol", numeric: true });
       const updCol = optionalCol(frame, opts.lastUpdateCol, "last_successful_update_time", { caller: "ops.dictionaryHealth", label: "lastUpdateCol" });
+      if (updCol !== undefined) {
+        requireTemporalCol(frame, updCol, "ops.dictionaryHealth", "lastUpdateCol");
+      }
 
       let out = (frame as Frame<S>).untyped()
         .select((r) => {
@@ -2668,6 +2714,8 @@ export const dictionaryHealth: {
           Object.freeze(["allocated_mib", additiveRole({ unit: "MiB" })] as const),
           Object.freeze(["element_count", additiveRole()] as const),
           Object.freeze(["avg_bytes_per_element", nonAdditiveRole("Average bytes per dictionary element cannot be re-averaged.")] as const),
+          ...(lfCol !== undefined ? [Object.freeze(["load_factor", nonAdditiveRole("Dictionary hash load factor cannot be summed or re-averaged.")] as const)] : []),
+          ...(ldCol !== undefined ? [Object.freeze(["loading_duration", nonAdditiveRole("Dictionary loading duration cannot be summed across dictionaries.", "s")] as const)] : []),
           ...(updCol !== undefined ? [Object.freeze(["last_update_age_s", nonAdditiveRole("Dictionary age cannot be summed across dictionaries.", "s")] as const)] : []),
         ]),
       });
@@ -2851,6 +2899,7 @@ export const queryErrors: {
     opts: QueryErrorsOptions<Name, LastErrorTime, LastErrorMessage> = {},
   ): FrameFn<S, QueryErrorsSchema<S, Name, LastErrorTime, LastErrorMessage>> => {
     const windowInput = requirePositiveWindow(opts.window, "ops.queryErrors");
+    const recentSeconds = windowInput !== undefined ? Number(BigInt(fixedDuration(windowInput).ns)) / 1e9 : 3600;
     const minCount = opts.minCount !== undefined
       ? requireNonNegNumber(opts.minCount, "ops.queryErrors", "minCount")
       : 1;
@@ -2876,7 +2925,7 @@ export const queryErrors: {
       let cur = (frame as Frame<S>).untyped();
       cur = cur.filter((r) => r[valueCol]!.cast(t.Float64).ge(minCount));
       if (!includeRemote) {
-        cur = cur.filter((r) => r[remoteCol]!.cast(t.Float64).eq(0).fillNull(false));
+        cur = cur.filter((r) => r[remoteCol]!.cast(t.Float64).eq(0).fillNull(true));
       }
       if (windowInput !== undefined) {
         cur = cur.filter((r) => r[timeCol]!.ge(ago(windowInput) as never));
@@ -2891,7 +2940,7 @@ export const queryErrors: {
           [[hasTime, now().dt.diff(lastT as never, "s").cast(t.Float64)]],
           lit(null, t.Nullable(t.Float64)),
         );
-        const isRecent = hasTime.and(ageS.le(3600)).fillNull(false);
+        const isRecent = hasTime.and(ageS.ge(0)).and(ageS.le(recentSeconds)).fillNull(false);
         return {
           name: r[nameCol]!,
           code: r[codeCol]!.cast(t.Int64),
@@ -2936,6 +2985,68 @@ function tableColumnArray(table: C.Table, name: string): readonly unknown[] {
   const out: unknown[] = new Array(table.numRows);
   for (let i = 0; i < table.numRows; i++) out[i] = col.get(i);
   return out;
+}
+
+function concatBytes(chunks: readonly Uint8Array[], totalLen: number): Uint8Array {
+  const out = new Uint8Array(totalLen);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function decodeRowBinaryScalars(buf: Uint8Array): Record<string, unknown>[] {
+  if (buf.byteLength === 0) return [];
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const dec = new TextDecoder();
+  let pos = 0;
+  const readVar = (): number => {
+    let v = 0;
+    let mul = 1;
+    while (pos < buf.byteLength) {
+      const b = buf[pos++]!;
+      v += (b & 0x7f) * mul;
+      if ((b & 0x80) === 0) return v;
+      mul *= 128;
+    }
+    return v;
+  };
+  const readStr = (): string => {
+    const len = readVar();
+    const s = dec.decode(buf.subarray(pos, pos + len));
+    pos += len;
+    return s;
+  };
+  const readVal = (ty: string): unknown => {
+    if (ty.startsWith("LowCardinality(") && ty.endsWith(")")) return readVal(ty.slice(15, -1));
+    if (ty.startsWith("Nullable(") && ty.endsWith(")")) return buf[pos++]! !== 0 ? null : readVal(ty.slice(9, -1));
+    if (ty === "String") return readStr();
+    if (ty === "UInt64") { const v = Number(dv.getBigUint64(pos, true)); pos += 8; return v; }
+    if (ty === "Int64") { const v = Number(dv.getBigInt64(pos, true)); pos += 8; return v; }
+    if (ty === "Float64") { const v = dv.getFloat64(pos, true); pos += 8; return v; }
+    if (ty === "UInt32") { const v = dv.getUint32(pos, true); pos += 4; return v; }
+    if (ty === "Int32") { const v = dv.getInt32(pos, true); pos += 4; return v; }
+    if (ty === "Float32") { const v = dv.getFloat32(pos, true); pos += 4; return v; }
+    if (ty === "UInt16") { const v = dv.getUint16(pos, true); pos += 2; return v; }
+    if (ty === "Int16") { const v = dv.getInt16(pos, true); pos += 2; return v; }
+    if (ty === "UInt8" || ty === "Bool") return buf[pos++]!;
+    if (ty === "Int8") { const v = dv.getInt8(pos); pos += 1; return v; }
+    fail("E-CAPABILITY", `ops.sealedQueryStats() cannot decode RowBinary column type ${JSON.stringify(ty)}.`);
+  };
+  const nCols = readVar();
+  const names: string[] = [];
+  const types: string[] = [];
+  for (let i = 0; i < nCols; i++) names.push(readStr());
+  for (let i = 0; i < nCols; i++) types.push(readStr());
+  const rows: Record<string, unknown>[] = [];
+  while (pos < buf.byteLength) {
+    const rec: Record<string, unknown> = {};
+    for (let i = 0; i < nCols; i++) rec[names[i]!] = readVal(types[i]!);
+    rows.push(rec);
+  }
+  return rows;
 }
 
 function normalizeStatRows(rawRows: readonly Record<string, unknown>[]): readonly SealedQueryStatRow[] {
@@ -3057,6 +3168,7 @@ export const sealedQueryStats: (
       queryAsync?(sqlText: string, opts?: { readonly format?: string }): Promise<unknown>;
       queryBind?(sqlText: string, params: Record<string, unknown>, format?: string): unknown;
       queryBindAsync?(sqlText: string, params: Record<string, unknown>, opts?: { readonly format?: string }): Promise<unknown>;
+      execute?(req: C.TransportRequest): Promise<C.TransportResponse>;
     };
 
     // 1. Live `Connection` / `LocalConnection` exposing `conn.query(sql\`...\`).collect()`
@@ -3094,40 +3206,118 @@ export const sealedQueryStats: (
       return Object.freeze({ rows: Object.freeze(rows), windowSeconds, sql });
     }
 
-    // 2. Async/sync parameterized session (`chdb.Session` or test fake) returning JSON
-    const parseJsonRows = (res: unknown): Record<string, unknown>[] =>
-      typeof res === "string"
-        ? ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data ?? [])
-        : res && typeof res === "object" && "data" in res
-          ? (res as { data: Record<string, unknown>[] }).data
-          : Array.isArray(res)
-            ? (res as Record<string, unknown>[])
-            : [];
+    const parseJsonRows = (res: unknown): Record<string, unknown>[] => {
+      let val: unknown = res;
+      if (val && typeof val === "object" && typeof (val as { bytes?: unknown }).bytes === "function") {
+        val = (val as { bytes(): Uint8Array }).bytes();
+      }
+      if (val instanceof Uint8Array) {
+        val = new TextDecoder().decode(val);
+      }
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed.length === 0) return [];
+        val = JSON.parse(trimmed);
+      }
+      if (Array.isArray(val)) return val as Record<string, unknown>[];
+      if (val && typeof val === "object" && "data" in val) {
+        const obj = val as { meta?: readonly { name: string }[]; data?: unknown[] };
+        const rows = obj.data ?? [];
+        if (rows.length > 0 && Array.isArray(rows[0]) && Array.isArray(obj.meta)) {
+          const names = obj.meta.map((m) => m.name);
+          return (rows as unknown[][]).map((row) => {
+            const rec: Record<string, unknown> = {};
+            for (let i = 0; i < names.length; i++) rec[names[i]!] = row[i];
+            return rec;
+          });
+        }
+        return rows as Record<string, unknown>[];
+      }
+      return [];
+    };
 
-    if (typeof target.queryBindAsync === "function") {
-      const res = await target.queryBindAsync(sessionSql, bindParams, { format: "JSON" });
-      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+    // 2. Live `Transport` exposing `transport.execute(req)` (RowBinaryWithNamesAndTypes or JSON/JSONCompact)
+    if (typeof target.execute === "function") {
+      const boundParams: readonly C.BoundParam[] = Object.entries(bindParams).map(([name, value]) => ({
+        name: name as C.ParamName,
+        type: "String" as C.TypeText,
+        value: String(value) as C.LiteralValue,
+      }));
+      const compiled: C.CompiledQuery = {
+        planHash: "",
+        irVersion: "1",
+        compilerVersion: "1",
+        sql: sessionSql,
+        wireSql: sessionSql,
+        codec: "row_binary",
+        params: boundParams,
+        unbound: [],
+        settings: [],
+        opaque: [],
+        map: [],
+        relative: [],
+        checks: [],
+        ledger: { laws: [], entries: [] },
+        format: () => sessionSql,
+        toString: () => sessionSql,
+      };
+      const res = await target.execute({
+        queryId: "ops-sealed-stats",
+        query: compiled,
+        small: true,
+      });
+      const chunks: Uint8Array[] = [];
+      let totalLen = 0;
+      for await (const chunk of res.batches) {
+        chunks.push(chunk);
+        totalLen += chunk.byteLength;
+      }
+      if (totalLen === 0) {
+        return Object.freeze({ rows: Object.freeze([]), windowSeconds, sql });
+      }
+      const buf = chunks.length === 1 ? chunks[0]! : concatBytes(chunks, totalLen);
+      let first = 0;
+      while (first < buf.byteLength && (buf[first] === 0x20 || buf[first] === 0x09 || buf[first] === 0x0a || buf[first] === 0x0d)) first++;
+      const rawRows =
+        res.codec === "json_compact" || buf[first] === 0x7b || buf[first] === 0x5b
+          ? parseJsonRows(buf)
+          : decodeRowBinaryScalars(buf);
+      return Object.freeze({ rows: normalizeStatRows(rawRows), windowSeconds, sql });
     }
-    if (typeof target.queryBind === "function") {
-      const res = await target.queryBind(sessionSql, bindParams, "JSON");
-      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
-    }
+
+    // 3. Async/sync parameterized session (`chdb.Session` or test fake) returning JSON or Uint8Array/{ bytes() }
     if (hasParams) {
+      if (typeof target.queryBindAsync === "function") {
+        const res = await target.queryBindAsync(sessionSql, bindParams, { format: "JSON" });
+        return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+      }
+      if (typeof target.queryBind === "function") {
+        const res = await target.queryBind(sessionSql, bindParams, "JSON");
+        return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+      }
       return fail(
         "E-CAPABILITY",
-        "ops.sealedQueryStats() requires queryBindAsync/queryBind (or a chdf Connection/LocalConnection) when queryId or hash filters are supplied (L8).",
+        "ops.sealedQueryStats() requires queryBindAsync/queryBind, Transport.execute, or a chdf Connection/LocalConnection when queryId or hash filters are supplied (L8).",
       );
     }
     if (typeof target.queryAsync === "function") {
       const res = await target.queryAsync(sessionSql, { format: "JSON" });
       return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
     }
+    if (typeof target.queryBindAsync === "function") {
+      const res = await target.queryBindAsync(sessionSql, bindParams, { format: "JSON" });
+      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+    }
     if (typeof target.query === "function") {
       const res = await target.query(sessionSql, "JSON");
       return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
     }
+    if (typeof target.queryBind === "function") {
+      const res = await target.queryBind(sessionSql, bindParams, "JSON");
+      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+    }
 
-    return fail("E-CAPABILITY", "ops.sealedQueryStats() requires a live Connection, LocalConnection, or queryable session (query/queryAsync/queryBind).");
+    return fail("E-CAPABILITY", "ops.sealedQueryStats() requires a live Connection, LocalConnection, Transport, or queryable session.");
   },
 );
 

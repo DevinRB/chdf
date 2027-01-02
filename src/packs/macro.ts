@@ -66,6 +66,7 @@ import {
   requireTz,
   resolveByRole,
   resolveOrderSpec,
+  resolvePackOrder,
   resolveTimeAlias,
   resolveTimeCol,
   safeRoles,
@@ -1298,8 +1299,12 @@ export const periodEndSnapshot: {
           .assign((r) => ({
             [outCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
           }));
+        const roled = withOptionalRoles(cur, {
+          eventTime: outCol,
+          ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
+        });
         const sortCols = [...byList, outCol, ...(timeCol !== outCol ? [timeCol] : [])].map((c) => asc(c));
-        return sortBySpecs(cur, sortCols).typed<PeriodEndSnapshotSchema<S, As>>();
+        return sortBySpecs(roled, sortCols).typed<PeriodEndSnapshotSchema<S, As>>();
       }
 
       const withPeriod = cur.assign((r) => ({
@@ -1307,13 +1312,17 @@ export const periodEndSnapshot: {
       }));
 
       const keyCols = [...byList.filter((c) => c !== outCol), outCol];
-      const orderCols = [asc(timeCol), ...tieBreakList.filter((c) => c !== timeCol).map((c) => asc(c))];
+      const orderCols = (
+        tieBreakList.length > 0
+          ? [timeCol, ...tieBreakList.filter((c) => c !== timeCol)]
+          : resolveOrderSpec(frame, timeCol)
+      ).map((c) => asc(c));
       const picked = withPeriod.latestBy({ key: keyCols, orderBy: orderCols });
 
       const roled = withOptionalRoles(picked, {
         eventTime: outCol,
         ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
-        uniqueKeys: true as const,
+        uniqueOrder: true as const,
       });
 
       return sortBySpecs(roled, keyCols.map((c) => asc(c))).typed<PeriodEndSnapshotSchema<S, As>>();
@@ -1377,7 +1386,7 @@ export const macroSurprise: {
       fail("E-TYPE", `macro.macroSurprise({ ddof }) must be 0 or 1, got ${String(ddof)}.`);
     }
     const byList = byListOf(opts.by);
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
     const prefix = requirePrefix(opts.prefix, "macro.macroSurprise");
     const surpriseCol = ident(`${prefix}surprise`);
     const zCol = ident(`${prefix}surprise_z`);
@@ -1392,8 +1401,9 @@ export const macroSurprise: {
       requireCol(frame, actualCol, { numeric: true, caller: "macro.macroSurprise", label: "actual" });
       if (expectedCol !== undefined) requireCol(frame, expectedCol, { numeric: true, caller: "macro.macroSurprise", label: "expected" });
       for (const c of byList) requireCol(frame, c, { caller: "macro.macroSurprise", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "macro.macroSurprise", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "macro.macroSurprise", label: "on" });
       const u = frame.untyped();
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const baseScope = {
         ...byScopeOf(opts.by as string | readonly string[] | undefined),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -2394,8 +2404,9 @@ function buildConvertCurrency<
       !fxRolesInfo.inferred.includes("knownAt");
 
     if (needFxRetOnRight) {
-      const fxOrderSpec = [asc(fxTimeCol), ...tbCols.map((c) => asc(c))];
-      const uniqueKeys = [...new Set([fxCurrencyCol, fxTimeCol, ...tbCols])];
+      const fxOrderCols = tbCols.length > 0 ? [fxTimeCol, ...tbCols] : resolveOrderSpec(fxFrame, fxTimeCol);
+      const fxOrderSpec = fxOrderCols.map((c) => asc(c));
+      const uniqueKeys = [...new Set([fxCurrencyCol, ...fxOrderCols])];
       rightFrame = rightFrame
         .expect(law.unique(...(uniqueKeys as [string, ...string[]])), { assume: true })
         .assign((r) => ({
@@ -2528,10 +2539,23 @@ function buildConvertCurrency<
       }
     }
 
+    const returnMeasures =
+      localRetCol !== undefined
+        ? [
+            Object.freeze([ident(`${prefix}local_return`), nonAdditiveRole("Local currency period return cannot be summed or averaged without compounding.")] as const),
+            Object.freeze([ident(`${prefix}fx_return`), nonAdditiveRole("FX period return cannot be summed or averaged without compounding.")] as const),
+            Object.freeze([ident(`${prefix}unhedged_return`), nonAdditiveRole("Unhedged base-currency return cannot be summed or averaged without compounding.")] as const),
+            ...(hasCarry
+              ? [Object.freeze([ident(`${prefix}hedged_return`), nonAdditiveRole("Hedged base-currency return cannot be summed or averaged without compounding.")] as const)]
+              : []),
+          ]
+        : [];
+
     return withOptionalRoles(joined.drop(...dropCols), {
       measures: Object.freeze([
         Object.freeze([outCol, transitionedMeasure] as const),
         Object.freeze([fxOutCol, nonAdditiveRole("FX exchange rate cannot be summed or averaged across positions or periods.")] as const),
+        ...returnMeasures,
       ]),
     }).typed<
       ConvertCurrencySchema<
