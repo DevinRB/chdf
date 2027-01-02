@@ -2,7 +2,7 @@
 // Imported ONLY by `src/seal.ts` (`@chdf/chdf/seal`) — never by `src/index.ts` or `src/sealed.ts`.
 // Zero `node:*` imports, zero runtime deps, zero Arrow imports; 100% pure and synchronous (L10).
 
-import type { AnyFrame, Catalog, FixedDuration, MvRefreshOptions, MvSynthesisResult } from "../spec/contracts.ts";
+import type { AnyFrame, Catalog, FixedDuration, MvRefreshOptions, MvSynthesisResult, Roles } from "../spec/contracts.ts";
 import { bind } from "./bind.ts";
 import { ident } from "./classify.ts";
 import { civilDate, instantWire } from "./dtype.ts";
@@ -21,6 +21,8 @@ export type IncrementalizationEngine =
   | "clickhouse-incremental-mv"
   | "clickhouse-refreshable-mv"
   | "feldera-dbsp";
+
+export type IncrementalizationRoute = IncrementalizationEngine | "blocked";
 
 export type IncrementalizationPreference =
   | "auto"
@@ -119,7 +121,7 @@ export interface IncrementalizationOptions {
 }
 
 export interface IncrementalizationPlan {
-  readonly route: IncrementalizationEngine;
+  readonly route: IncrementalizationRoute;
   readonly planHash: string;
   readonly preferred: IncrementalizationPreference;
   readonly detectedFeatures: readonly StatefulFeature[];
@@ -349,14 +351,163 @@ function findSourceClockRoles(root: PlanNode): ReturnType<Fr["roles"]>["roles"] 
   return fallback;
 }
 
+function mergeRoles(inner: Roles, outer: Roles | undefined): Roles {
+  if (!outer) return inner;
+  return {
+    ...inner,
+    ...outer,
+  };
+}
+
+function reverseRenameRoles(roles: Roles | undefined, pairs: readonly (readonly [string, string])[]): Roles | undefined {
+  if (!roles || pairs.length === 0) return roles;
+  const rev = new Map<string, string>();
+  for (const [from, to] of pairs) rev.set(to, from);
+  let changed = false;
+  const nextEventTime = roles.eventTime !== undefined && rev.has(roles.eventTime) ? ((changed = true), rev.get(roles.eventTime)!) : roles.eventTime;
+  const nextRec =
+    roles.recordedAt !== undefined && rev.has(roles.recordedAt.column)
+      ? ((changed = true), { ...roles.recordedAt, column: rev.get(roles.recordedAt.column)! })
+      : roles.recordedAt;
+  const nextKnown =
+    roles.knownAt !== undefined && rev.has(roles.knownAt.column)
+      ? ((changed = true), { ...roles.knownAt, column: rev.get(roles.knownAt.column)! })
+      : roles.knownAt;
+  if (!changed) return roles;
+  return {
+    ...roles,
+    ...(nextEventTime !== undefined ? { eventTime: nextEventTime } : {}),
+    ...(nextRec !== undefined ? { recordedAt: nextRec } : {}),
+    ...(nextKnown !== undefined ? { knownAt: nextKnown } : {}),
+  };
+}
+
+function collectExprSubqueryPlans(root: unknown): PlanNode[] {
+  const plans: PlanNode[] = [];
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length > 0) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const kind = (cur as { kind?: unknown }).kind;
+    if ((kind === "subquery" || kind === "inSubquery") && "plan" in cur) {
+      plans.push((cur as { readonly plan: PlanNode }).plan);
+      if ("arg" in cur) todo.push((cur as { readonly arg: unknown }).arg);
+      continue;
+    }
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i--) todo.push(cur[i]);
+    } else {
+      const vals = Object.values(cur as Record<string, unknown>);
+      for (let i = vals.length - 1; i >= 0; i--) todo.push(vals[i]);
+    }
+  }
+  return plans;
+}
+
+/** Collect declared Roles per scan `sourceKey` by walking each branch independently (L13). */
+function collectScanRoles(root: PlanNode): ReadonlyMap<string, Roles> {
+  const scanRoles = new Map<string, Roles>();
+  const stack: { readonly node: PlanNode; readonly inherited?: Roles }[] = [{ node: root }];
+  while (stack.length > 0) {
+    const item = stack.pop()!;
+    const { node, inherited } = item;
+    switch (node.kind) {
+      case "annotate":
+        stack.push({ node: node.source, inherited: mergeRoles(node.roles, inherited) });
+        break;
+      case "scan": {
+        if (inherited) {
+          const k = sourceKey(node.database, node.table);
+          const prev = scanRoles.get(k);
+          scanRoles.set(k, prev ? mergeRoles(prev, inherited) : inherited);
+        }
+        break;
+      }
+      case "join":
+        stack.push({ node: node.right });
+        stack.push({ node: node.left, ...(inherited ? { inherited } : {}) });
+        for (const sub of collectExprSubqueryPlans(node.where)) stack.push({ node: sub });
+        break;
+      case "asofJoin":
+        stack.push({ node: node.right });
+        stack.push({ node: node.left, ...(inherited ? { inherited } : {}) });
+        if (node.validate) {
+          for (const sub of collectExprSubqueryPlans(node.validate.valid)) stack.push({ node: sub });
+        }
+        if (node.recordedAt && "cutoff" in node.recordedAt) {
+          for (const sub of collectExprSubqueryPlans(node.recordedAt.cutoff)) stack.push({ node: sub });
+        }
+        break;
+      case "union":
+        for (let i = node.inputs.length - 1; i >= 0; i--) {
+          stack.push({ node: node.inputs[i]!, ...(inherited ? { inherited } : {}) });
+        }
+        break;
+      case "rename": {
+        const mapped = reverseRenameRoles(inherited, node.pairs);
+        stack.push({ node: node.source, ...(mapped ? { inherited: mapped } : {}) });
+        break;
+      }
+      case "filter":
+        stack.push({ node: node.source, ...(inherited ? { inherited } : {}) });
+        for (const sub of collectExprSubqueryPlans(node.predicates)) stack.push({ node: sub });
+        break;
+      case "project":
+        stack.push({ node: node.source, ...(inherited ? { inherited } : {}) });
+        for (const sub of collectExprSubqueryPlans(node.exprs)) stack.push({ node: sub });
+        break;
+      case "aggregate":
+        stack.push({ node: node.source, ...(inherited ? { inherited } : {}) });
+        for (const sub of collectExprSubqueryPlans([node.keys, node.measures, node.bucket])) stack.push({ node: sub });
+        break;
+      case "sort":
+        stack.push({ node: node.source, ...(inherited ? { inherited } : {}) });
+        for (const sub of collectExprSubqueryPlans(node.keys)) stack.push({ node: sub });
+        break;
+      case "latestBy":
+        stack.push({ node: node.source, ...(inherited ? { inherited } : {}) });
+        for (const sub of collectExprSubqueryPlans([node.key, node.orderBy])) stack.push({ node: sub });
+        break;
+      case "drop":
+      case "distinct":
+      case "limit":
+      case "limitBy":
+      case "explode":
+      case "unpivot":
+      case "expect":
+        stack.push({ node: node.source, ...(inherited ? { inherited } : {}) });
+        break;
+      case "view":
+      case "inline":
+      case "rawQuery":
+        break;
+    }
+  }
+  return scanRoles;
+}
+
 function inferLateness(
   frame: Fr,
   override?: string | number | FixedDuration,
   latenessColumn?: string,
 ): { readonly inferred: InferredLateness; readonly warning?: string } {
   const topRoles = frame.roles().roles;
+  const sourceRoles = findSourceClockRoles(frame.toIR().root);
+  const hasTopLateness = topRoles.lateness !== undefined && topRoles.eventTime !== undefined;
   const hasTopClock = topRoles.eventTime !== undefined || topRoles.recordedAt !== undefined || topRoles.knownAt !== undefined;
-  const roles = hasTopClock ? topRoles : (findSourceClockRoles(frame.toIR().root) ?? topRoles);
+  const roles = hasTopLateness
+    ? topRoles
+    : sourceRoles?.lateness !== undefined && sourceRoles.eventTime !== undefined
+      ? {
+          ...topRoles,
+          eventTime: topRoles.eventTime ?? sourceRoles.eventTime,
+          lateness: sourceRoles.lateness,
+        }
+      : hasTopClock
+        ? topRoles
+        : (sourceRoles ?? topRoles);
   const colOverride = latenessColumn !== undefined ? ident(latenessColumn) : undefined;
   const roleCol = roles.eventTime ?? roles.recordedAt?.column ?? roles.knownAt?.column;
   const roleKind: InferredLateness["role"] =
@@ -780,21 +931,41 @@ function chTypeTextToAnsi(rawType: string, warnings?: string[]): string {
   }
   if (inner === "Float32") return "REAL";
   if (inner === "Float64") return "DOUBLE";
-  const dec = /^Decimal(?:32|64|128|256)?\(([^)]+)\)$/.exec(inner);
-  if (dec) {
-    const parts = splitTopLevelCommas(dec[1]!);
-    if (parts.length === 2) return `DECIMAL(${parts[0]!}, ${parts[1]!})`;
-    if (parts.length === 1) {
-      if (inner.startsWith("Decimal32(")) return `DECIMAL(9, ${parts[0]!})`;
-      if (inner.startsWith("Decimal64(")) return `DECIMAL(18, ${parts[0]!})`;
-      if (inner.startsWith("Decimal128(")) return `DECIMAL(38, ${parts[0]!})`;
-      return `DECIMAL(38, ${parts[0]!})`;
+  const dec2 = /^Decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(inner);
+  if (dec2) {
+    const rawP = Number(dec2[1]!);
+    const rawS = Number(dec2[2]!);
+    if (rawP >= 1 && rawS >= 0 && rawS <= rawP) {
+      if (rawP > 38) {
+        const clampedS = Math.min(rawS, 38);
+        warnings?.push(`${inner} exceeds ANSI/Calcite max precision 38; clamped to DECIMAL(38, ${clampedS}).`);
+        return `DECIMAL(38, ${clampedS})`;
+      }
+      return `DECIMAL(${rawP}, ${rawS})`;
+    }
+  }
+  const decSized = /^Decimal(32|64|128|256)\(\s*(\d+)\s*\)$/.exec(inner);
+  if (decSized) {
+    const bits = decSized[1]!;
+    const rawS = Number(decSized[2]!);
+    const rawP = bits === "32" ? 9 : bits === "64" ? 18 : bits === "128" ? 38 : 76;
+    if (rawS >= 0 && rawS <= rawP) {
+      if (rawP > 38) {
+        const clampedS = Math.min(rawS, 38);
+        warnings?.push(`${inner} exceeds ANSI/Calcite max precision 38; clamped to DECIMAL(38, ${clampedS}).`);
+        return `DECIMAL(38, ${clampedS})`;
+      }
+      return `DECIMAL(${rawP}, ${rawS})`;
     }
   }
   if (inner === "String" || inner.startsWith("Enum8(") || inner.startsWith("Enum16(") || inner === "IPv4" || inner === "IPv6") {
     return "VARCHAR";
   }
-  if (/^FixedString\(\d+\)$/.test(inner)) return "VARBINARY";
+  const fixedStr = /^FixedString\((\d+)\)$/.exec(inner);
+  if (fixedStr) {
+    const n = Number(fixedStr[1]!);
+    if (Number.isSafeInteger(n) && n >= 1) return `BINARY(${n})`;
+  }
   if (inner === "UUID") return "UUID";
   if (inner === "Date" || inner === "Date32") return "DATE";
   if (inner === "DateTime" || inner.startsWith("DateTime(") || inner.startsWith("DateTime64(")) {
@@ -880,6 +1051,18 @@ function durationToIntervalSql(dur: FixedDuration): { readonly sql: string; read
   return { sql: formatIntervalSql(seconds), seconds, rounded };
 }
 
+function formatNsIntervalSql(ns: bigint): string {
+  if (ns <= 0n) return "INTERVAL '0' SECOND";
+  const whole = ns / NS_PER_SECOND;
+  const rem = ns % NS_PER_SECOND;
+  if (rem === 0n) {
+    if (whole <= BigInt(Number.MAX_SAFE_INTEGER)) return formatIntervalSql(Number(whole));
+    return `INTERVAL '${whole.toString()}' SECOND`;
+  }
+  const frac = rem.toString().padStart(9, "0").replace(/0+$/, "");
+  return `INTERVAL '${whole.toString()}.${frac}' SECOND`;
+}
+
 function bucketExprSql(colSql: string, bucket: Bucket, warnings: string[]): string {
   if (bucket.fill.policy !== "none") {
     fail(
@@ -915,7 +1098,6 @@ const BIN_OPS: Readonly<Record<string, string>> = {
   ADD: "+",
   SUB: "-",
   MUL: "*",
-  DIV: "/",
   EQ: "=",
   EQ_NULL_SAFE: "IS NOT DISTINCT FROM",
   NEQ: "<>",
@@ -927,7 +1109,24 @@ const BIN_OPS: Readonly<Record<string, string>> = {
   OR: "OR",
 };
 
-const SUPPORTED_DT_UNITS = new Set(["second", "minute", "hour", "day", "week", "month", "quarter", "year"]);
+const DT_DIFF_UNIT_MAP: Readonly<Record<string, string>> = {
+  s: "SECOND",
+  second: "SECOND",
+  m: "MINUTE",
+  minute: "MINUTE",
+  h: "HOUR",
+  hour: "HOUR",
+  d: "DAY",
+  day: "DAY",
+  w: "WEEK",
+  week: "WEEK",
+  mo: "MONTH",
+  month: "MONTH",
+  q: "QUARTER",
+  quarter: "QUARTER",
+  y: "YEAR",
+  year: "YEAR",
+};
 
 interface ColEnv {
   readonly resolve: (name: string, side?: "left" | "right") => string;
@@ -938,6 +1137,7 @@ interface EmitterCtx {
   readonly warnings: string[];
   readonly warnOnce: (msg: string) => void;
   readonly boundFrames: WeakMap<object, readonly Col[]>;
+  readonly boundTypes: WeakMap<object, RType | null>;
   readonly nextAlias: (prefix: string) => string;
 }
 
@@ -954,11 +1154,37 @@ function buildSortKeysSql(keys: readonly SortKey[], env: ColEnv, ctx: EmitterCtx
     .join(", ");
 }
 
-function emitAggNode(node: Extract<Node, { kind: "agg" }>, env: ColEnv, ctx: EmitterCtx, inWindow = false): string {
+function collectWindowAggs(root: Node): readonly Extract<Node, { kind: "agg" }>[] {
+  const aggs: Extract<Node, { kind: "agg" }>[] = [];
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length > 0) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const kind = (cur as { kind?: unknown }).kind;
+    if (kind === "agg") {
+      aggs.push(cur as Extract<Node, { kind: "agg" }>);
+      continue;
+    }
+    if (kind === "window" || kind === "subquery" || kind === "inSubquery" || kind === "lambda") continue;
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i--) todo.push(cur[i]);
+    } else {
+      const vals = Object.values(cur as Record<string, unknown>);
+      for (let i = vals.length - 1; i >= 0; i--) todo.push(vals[i]);
+    }
+  }
+  return aggs;
+}
+
+function emitAggNode(node: Extract<Node, { kind: "agg" }>, env: ColEnv, ctx: EmitterCtx, overClause?: string): string {
   const { kernel, args, options, where, distinct } = node;
   if (kernel === "windowFunnel") {
     fail("E-CAPABILITY", "emitFelderaSql() refuses windowFunnel(): no clean ANSI/Calcite/Feldera DBSP translation exists.");
   }
+  const inWindow = overClause !== undefined;
+  const over = overClause ? ` ${overClause}` : "";
   const filterClause = where ? ` FILTER (WHERE ${emitExpr(where, env, ctx)})` : "";
   const arg0 = args[0] !== undefined ? emitExpr(args[0], env, ctx) : undefined;
   const arg1 = args[1] !== undefined ? emitExpr(args[1], env, ctx) : undefined;
@@ -966,58 +1192,67 @@ function emitAggNode(node: Extract<Node, { kind: "agg" }>, env: ColEnv, ctx: Emi
 
   switch (kernel) {
     case "count":
-      if (args.length === 0) return `COUNT(*)${filterClause}`;
-      return `COUNT(${dist}${arg0!})${filterClause}`;
+      if (args.length === 0) return `COUNT(*)${filterClause}${over}`;
+      return `COUNT(${dist}${arg0!})${filterClause}${over}`;
     case "sum": {
-      const expr = `SUM(${dist}${arg0!})${filterClause}`;
+      const expr = `SUM(${dist}${arg0!})${filterClause}${over}`;
       if (options.minCount !== undefined && options.minCount > 0) {
-        return `CASE WHEN COUNT(${arg0!})${filterClause} >= ${options.minCount} THEN ${expr} ELSE NULL END`;
+        return `(CASE WHEN COUNT(${dist}${arg0!})${filterClause}${over} >= ${options.minCount} THEN ${expr} ELSE NULL END)`;
       }
-      return expr;
+      return `COALESCE(${expr}, 0)`;
     }
     case "min":
-      return `MIN(${arg0!})${filterClause}`;
+      return `MIN(${arg0!})${filterClause}${over}`;
     case "max":
-      return `MAX(${arg0!})${filterClause}`;
+      return `MAX(${arg0!})${filterClause}${over}`;
     case "mean":
-      return `AVG(${dist}${arg0!})${filterClause}`;
+      return `AVG(${dist}${arg0!})${filterClause}${over}`;
     case "nunique":
       if (options.approx) {
         ctx.warnOnce("nunique({ approx: true }) emitted as exact COUNT(DISTINCT ...) in Feldera/DBSP SQL.");
       }
-      return `COUNT(DISTINCT ${arg0!})${filterClause}`;
+      return `COUNT(DISTINCT ${arg0!})${filterClause}${over}`;
     case "std": {
       const fn = (options.ddof ?? 1) === 0 ? "STDDEV_POP" : "STDDEV_SAMP";
-      return `${fn}(${arg0!})${filterClause}`;
+      return `${fn}(${arg0!})${filterClause}${over}`;
     }
     case "var": {
       const fn = (options.ddof ?? 1) === 0 ? "VAR_POP" : "VAR_SAMP";
-      return `${fn}(${arg0!})${filterClause}`;
+      return `${fn}(${arg0!})${filterClause}${over}`;
     }
     case "cov": {
       const fn = (options.ddof ?? 1) === 0 ? "COVAR_POP" : "COVAR_SAMP";
-      return `${fn}(${arg0!}, ${arg1!})${filterClause}`;
+      return `${fn}(${arg0!}, ${arg1!})${filterClause}${over}`;
     }
     case "corr":
-      return `CORR(${arg0!}, ${arg1!})${filterClause}`;
+      return `CORR(${arg0!}, ${arg1!})${filterClause}${over}`;
     case "wavg": {
       const cond = `(${arg0!} IS NOT NULL AND ${arg1!} IS NOT NULL${where ? ` AND (${emitExpr(where, env, ctx)})` : ""})`;
-      return `(SUM(${arg0!} * ${arg1!}) FILTER (WHERE ${cond}) / NULLIF(SUM(${arg1!}) FILTER (WHERE ${cond}), 0))`;
+      return `(SUM(${arg0!} * ${arg1!}) FILTER (WHERE ${cond})${over} / NULLIF(SUM(${arg1!}) FILTER (WHERE ${cond})${over}, 0))`;
     }
     case "any":
-      return `ANY_VALUE(${arg0!})${filterClause}`;
+      return `ANY_VALUE(${arg0!})${filterClause}${over}`;
     case "groupArray":
-      return `ARRAY_AGG(${dist}${arg0!})${filterClause}`;
+      return `ARRAY_AGG(${dist}${arg0!})${filterClause}${over}`;
     case "groupUniqArray":
-      return `ARRAY_AGG(DISTINCT ${arg0!})${filterClause}`;
+      return `ARRAY_AGG(DISTINCT ${arg0!})${filterClause}${over}`;
     case "stringAgg":
-      return `LISTAGG(${dist}${arg0!}, ${quoteAnsiString(options.sep ?? ",")})${filterClause}`;
+      return `LISTAGG(${dist}${arg0!}, ${quoteAnsiString(options.sep ?? ",")})${filterClause}${over}`;
     case "argMax":
-      return `ARG_MAX(${arg0!}, ${arg1!})${filterClause}`;
+      return `ARG_MAX(${arg0!}, ${arg1!})${filterClause}${over}`;
     case "argMin":
-      return `ARG_MIN(${arg0!}, ${arg1!})${filterClause}`;
+      return `ARG_MIN(${arg0!}, ${arg1!})${filterClause}${over}`;
     case "first":
-      if (inWindow) return `FIRST_VALUE(${arg0!})`;
+      if (inWindow) {
+        if (where) {
+          const argRt = args[0] ? ctx.boundTypes.get(args[0]) : undefined;
+          if (!argRt || argRt.nullable) {
+            ctx.warnOnce("Windowed first() with where() uses IGNORE NULLS in ANSI/Calcite SQL, which also skips NULL values in matching rows.");
+          }
+          return `FIRST_VALUE((CASE WHEN ${emitExpr(where, env, ctx)} THEN ${arg0!} ELSE NULL END)) IGNORE NULLS${over}`;
+        }
+        return `FIRST_VALUE(${arg0!})${over}`;
+      }
       if (options.orderBy && options.orderBy.length === 1) {
         const k = options.orderBy[0]!;
         const fn = k.dir === "asc" ? "ARG_MIN" : "ARG_MAX";
@@ -1025,7 +1260,16 @@ function emitAggNode(node: Extract<Node, { kind: "agg" }>, env: ColEnv, ctx: Emi
       }
       fail("E-CAPABILITY", "emitFelderaSql() supports first() as a group aggregate only with a single orderBy key (or inside a window).");
     case "last":
-      if (inWindow) return `LAST_VALUE(${arg0!})`;
+      if (inWindow) {
+        if (where) {
+          const argRt = args[0] ? ctx.boundTypes.get(args[0]) : undefined;
+          if (!argRt || argRt.nullable) {
+            ctx.warnOnce("Windowed last() with where() uses IGNORE NULLS in ANSI/Calcite SQL, which also skips NULL values in matching rows.");
+          }
+          return `LAST_VALUE((CASE WHEN ${emitExpr(where, env, ctx)} THEN ${arg0!} ELSE NULL END)) IGNORE NULLS${over}`;
+        }
+        return `LAST_VALUE(${arg0!})${over}`;
+      }
       if (options.orderBy && options.orderBy.length === 1) {
         const k = options.orderBy[0]!;
         const fn = k.dir === "asc" ? "ARG_MAX" : "ARG_MIN";
@@ -1033,19 +1277,28 @@ function emitAggNode(node: Extract<Node, { kind: "agg" }>, env: ColEnv, ctx: Emi
       }
       fail("E-CAPABILITY", "emitFelderaSql() supports last() as a group aggregate only with a single orderBy key (or inside a window).");
     case "rowNumber":
-      return "ROW_NUMBER()";
+      return `ROW_NUMBER()${over}`;
     case "rank":
-      return "RANK()";
+      return `RANK()${over}`;
     case "denseRank":
-      return "DENSE_RANK()";
+      return `DENSE_RANK()${over}`;
     case "ntile":
-      return `NTILE(${options.n ?? 1})`;
+      return `NTILE(${options.n ?? 1})${over}`;
     case "percentRank":
-      return "PERCENT_RANK()";
+      return `PERCENT_RANK()${over}`;
     case "cumeDist":
-      return "CUME_DIST()";
-    case "nthValue":
-      return `NTH_VALUE(${arg0!}, ${options.n ?? 1})`;
+      return `CUME_DIST()${over}`;
+    case "nthValue": {
+      const n = options.n ?? 1;
+      if (inWindow && where) {
+        const argRt = args[0] ? ctx.boundTypes.get(args[0]) : undefined;
+        if (!argRt || argRt.nullable) {
+          ctx.warnOnce("Windowed nthValue() with where() uses IGNORE NULLS in ANSI/Calcite SQL, which also skips NULL values in matching rows.");
+        }
+        return `NTH_VALUE((CASE WHEN ${emitExpr(where, env, ctx)} THEN ${arg0!} ELSE NULL END), ${n}) IGNORE NULLS${over}`;
+      }
+      return `NTH_VALUE(${arg0!}, ${n})${over}`;
+    }
     default:
       return fail(
         "E-CAPABILITY",
@@ -1054,14 +1307,30 @@ function emitAggNode(node: Extract<Node, { kind: "agg" }>, env: ColEnv, ctx: Emi
   }
 }
 
-function emitWindowClause(scope: Scope, extraOrder: readonly SortKey[] | undefined, env: ColEnv, ctx: EmitterCtx): string {
+function emitWindowClause(
+  scope: Scope,
+  extraOrder: readonly SortKey[] | undefined,
+  env: ColEnv,
+  ctx: EmitterCtx,
+  needsUnboundedFrame = false,
+): string {
   const parts: string[] = [];
-  if (scope.by.length > 0) {
-    parts.push(`PARTITION BY ${scope.by.map((b) => emitExpr(b, env, ctx)).join(", ")}`);
+  const partExprs = scope.by.map((b) => emitExpr(b, env, ctx));
+  if (scope.kind === "roll" && scope.frame.kind === "time") {
+    const onRt = ctx.boundTypes.get(scope.frame.on);
+    if (!onRt || onRt.nullable) {
+      partExprs.push(`(CASE WHEN ${emitExpr(scope.frame.on, env, ctx)} IS NULL THEN 1 ELSE 0 END)`);
+    }
+  }
+  if (partExprs.length > 0) {
+    parts.push(`PARTITION BY ${partExprs.join(", ")}`);
   }
   if (scope.kind === "over") {
     if (extraOrder && extraOrder.length > 0) {
       parts.push(`ORDER BY ${buildSortKeysSql(extraOrder, env, ctx)}`);
+      if (needsUnboundedFrame) {
+        parts.push("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING");
+      }
     }
   } else if (scope.kind === "cum") {
     if (scope.orderBy.length > 0) {
@@ -1079,18 +1348,41 @@ function emitWindowClause(scope: Scope, extraOrder: readonly SortKey[] | undefin
       parts.push(`ROWS BETWEEN ${back} AND ${fwd}`);
     } else {
       parts.push(`ORDER BY ${emitExpr(f.on, env, ctx)} ASC NULLS LAST`);
-      const back = durationToIntervalSql(f.length);
-      if (back.rounded) ctx.warnOnce(`Window range length rounded up to ${back.sql}.`);
+      const onRt = ctx.boundTypes.get(f.on);
+      const backNs = BigInt(f.length.ns);
+      let lowerBound: string;
+      if (backNs <= 0n) {
+        lowerBound = "CURRENT ROW";
+      } else if (f.closed === "right") {
+        let tickNs: bigint;
+        if (onRt?.kind === "date") {
+          tickNs = 86_400_000_000_000n;
+        } else if (onRt?.kind === "time") {
+          const prec = onRt.precision ?? 0;
+          if (prec > 6) {
+            ctx.warnOnce("Rolling window closed: 'right' on sub-microsecond DateTime64 adjusted by 1 microsecond for ANSI/Calcite RANGE frame.");
+          }
+          tickNs = 10n ** BigInt(9 - Math.min(prec, 6));
+        } else {
+          tickNs = 1_000n;
+        }
+        const adjNs = backNs > tickNs ? backNs - tickNs : 0n;
+        lowerBound = adjNs <= 0n ? "CURRENT ROW" : `${formatNsIntervalSql(adjNs)} PRECEDING`;
+      } else {
+        const back = durationToIntervalSql(f.length);
+        if (back.rounded) ctx.warnOnce(`Window range length rounded up to ${back.sql}.`);
+        lowerBound = `${back.sql} PRECEDING`;
+      }
       const fwd = f.following !== undefined ? durationToIntervalSql(f.following) : undefined;
       if (fwd?.rounded) ctx.warnOnce(`Window range following rounded up to ${fwd.sql}.`);
-      parts.push(`RANGE BETWEEN ${back.sql} PRECEDING AND ${fwd ? `${fwd.sql} FOLLOWING` : "CURRENT ROW"}`);
+      parts.push(`RANGE BETWEEN ${lowerBound} AND ${fwd ? `${fwd.sql} FOLLOWING` : "CURRENT ROW"}`);
     }
   }
   return `OVER (${parts.join(" ")})`;
 }
 
-function emitBuiltinNode(node: Extract<Node, { kind: "builtin" }>, env: ColEnv, ctx: EmitterCtx): string {
-  const args = node.args.map((a) => emitExpr(a, env, ctx));
+function emitBuiltinNode(node: Extract<Node, { kind: "builtin" }>, env: ColEnv, ctx: EmitterCtx, winScope?: Scope): string {
+  const args = node.args.map((a) => emitExpr(a, env, ctx, winScope));
   const a0 = args[0] ?? "";
   const a1 = args[1] ?? "";
   const a2 = args[2] ?? "";
@@ -1123,7 +1415,7 @@ function emitBuiltinNode(node: Extract<Node, { kind: "builtin" }>, env: ColEnv, 
     case "dt.minute": return `EXTRACT(MINUTE FROM ${a0})`;
     case "dt.second": return `EXTRACT(SECOND FROM ${a0})`;
     case "dt.quarter": return `EXTRACT(QUARTER FROM ${a0})`;
-    case "dt.dayOfWeek": return `EXTRACT(DOW FROM ${a0})`;
+    case "dt.dayOfWeek": return `EXTRACT(ISODOW FROM ${a0})`;
     case "dt.week": return `EXTRACT(WEEK FROM ${a0})`;
     case "dt.floor":
     case "dt.floorDate": {
@@ -1132,11 +1424,25 @@ function emitBuiltinNode(node: Extract<Node, { kind: "builtin" }>, env: ColEnv, 
       return bucketExprSql(a0, dummyBucket, ctx.warnings);
     }
     case "dt.diff": {
-      const unit = String(node.options.unit ?? "second").toLowerCase();
-      if (!SUPPORTED_DT_UNITS.has(unit)) {
-        fail("E-CAPABILITY", `emitFelderaSql() does not support dt.diff unit ${JSON.stringify(unit)}.`);
+      const rawUnit = String(node.options.unit ?? "s").toLowerCase();
+      if (node.options.tz && node.options.tz !== "UTC") {
+        ctx.warnOnce(`dt.diff timezone ${JSON.stringify(node.options.tz)} omitted in ANSI/Calcite TIMESTAMPDIFF (normalize input timestamps to UTC).`);
       }
-      return `TIMESTAMPDIFF(${unit.toUpperCase()}, ${a1}, ${a0})`;
+      if (rawUnit === "ms" || rawUnit === "millisecond") {
+        return `(CAST(TIMESTAMPDIFF(MICROSECOND, ${a1}, ${a0}) AS DOUBLE) / 1000.0)`;
+      }
+      if (rawUnit === "us" || rawUnit === "microsecond") {
+        return `CAST(TIMESTAMPDIFF(MICROSECOND, ${a1}, ${a0}) AS DOUBLE)`;
+      }
+      if (rawUnit === "ns" || rawUnit === "nanosecond") {
+        ctx.warnOnce("dt.diff('ns') uses microsecond precision in ANSI/Calcite TIMESTAMPDIFF.");
+        return `(CAST(TIMESTAMPDIFF(MICROSECOND, ${a1}, ${a0}) AS DOUBLE) * 1000.0)`;
+      }
+      const mapped = DT_DIFF_UNIT_MAP[rawUnit];
+      if (!mapped) {
+        fail("E-CAPABILITY", `emitFelderaSql() does not support dt.diff unit ${JSON.stringify(rawUnit)}.`);
+      }
+      return `TIMESTAMPDIFF(${mapped}, ${a1}, ${a0})`;
     }
     case "round": return args.length >= 2 ? `ROUND(${a0}, ${a1})` : `ROUND(${a0})`;
     case "floor": return `FLOOR(${a0})`;
@@ -1172,7 +1478,7 @@ function emitBuiltinNode(node: Extract<Node, { kind: "builtin" }>, env: ColEnv, 
   }
 }
 
-function emitExpr(node: Node, env: ColEnv, ctx: EmitterCtx): string {
+function emitExpr(node: Node, env: ColEnv, ctx: EmitterCtx, winScope?: Scope): string {
   switch (node.kind) {
     case "col":
       return env.resolve(node.name, node.side);
@@ -1210,7 +1516,7 @@ function emitExpr(node: Node, env: ColEnv, ctx: EmitterCtx): string {
         `emitFelderaSql() refuses ClickHouse-specific server function ${node.fn}() (${node.kind}): no clean ANSI/Calcite translation exists.`,
       );
     case "unary": {
-      const inner = emitExpr(node.arg, env, ctx);
+      const inner = emitExpr(node.arg, env, ctx, winScope);
       switch (node.op) {
         case "NOT": return `(NOT ${inner})`;
         case "IS_NULL": return `(${inner} IS NULL)`;
@@ -1228,49 +1534,102 @@ function emitExpr(node: Node, env: ColEnv, ctx: EmitterCtx): string {
       }
     }
     case "bin": {
-      const lhs = emitExpr(node.lhs, env, ctx);
-      const rhs = emitExpr(node.rhs, env, ctx);
+      const lhs = emitExpr(node.lhs, env, ctx, winScope);
+      const rhs = emitExpr(node.rhs, env, ctx, winScope);
       if (node.op === "POW") return `POWER(${lhs}, ${rhs})`;
-      if (node.op === "MOD_OR_NULL") return `MOD(${lhs}, NULLIF(${rhs}, 0))`;
-      if (node.op === "INT_DIV_OR_NULL") return `FLOOR(${lhs} / NULLIF(${rhs}, 0))`;
+      if (node.op === "DIV") {
+        return `(CAST(${lhs} AS DOUBLE) / NULLIF(CAST(${rhs} AS DOUBLE), 0))`;
+      }
+      if (node.op === "INT_DIV_OR_NULL") {
+        const isFloat =
+          ctx.boundTypes.get(node)?.kind === "float"
+          || ctx.boundTypes.get(node.lhs)?.kind === "float"
+          || ctx.boundTypes.get(node.rhs)?.kind === "float";
+        if (isFloat) {
+          return `(CASE WHEN ${rhs} = 0 THEN NULL ELSE FLOOR(CAST(${lhs} AS DOUBLE) / CAST(${rhs} AS DOUBLE)) END)`;
+        }
+        return `(CASE WHEN ${rhs} = 0 THEN NULL ELSE CAST(FLOOR(CAST(${lhs} AS DOUBLE) / CAST(${rhs} AS DOUBLE)) AS BIGINT) END)`;
+      }
+      if (node.op === "MOD_OR_NULL") {
+        const isFloat =
+          ctx.boundTypes.get(node)?.kind === "float"
+          || ctx.boundTypes.get(node.lhs)?.kind === "float"
+          || ctx.boundTypes.get(node.rhs)?.kind === "float";
+        if (isFloat) {
+          return `(CASE WHEN ${rhs} = 0 THEN NULL ELSE (CAST(${lhs} AS DOUBLE) - CAST(${rhs} AS DOUBLE) * FLOOR(CAST(${lhs} AS DOUBLE) / CAST(${rhs} AS DOUBLE))) END)`;
+        }
+        return `(CASE WHEN ${rhs} = 0 THEN NULL WHEN MOD(${lhs}, ${rhs}) <> 0 AND ((MOD(${lhs}, ${rhs}) < 0 AND ${rhs} > 0) OR (MOD(${lhs}, ${rhs}) > 0 AND ${rhs} < 0)) THEN (MOD(${lhs}, ${rhs}) + ${rhs}) ELSE MOD(${lhs}, ${rhs}) END)`;
+      }
       const op = BIN_OPS[node.op];
       if (!op) fail("E-CAPABILITY", `emitFelderaSql() does not support binary operator ${node.op}.`);
       return `(${lhs} ${op} ${rhs})`;
     }
     case "decimalDiv": {
-      const num = emitExpr(node.num, env, ctx);
-      const den = emitExpr(node.den, env, ctx);
+      const num = emitExpr(node.num, env, ctx, winScope);
+      const den = emitExpr(node.den, env, ctx, winScope);
       if (node.rounding === "truncate") {
         ctx.warnOnce("decimalDiv truncation rounding may follow target Feldera/Calcite rounding mode.");
       }
       return `CAST(${num} / NULLIF(${den}, 0) AS DECIMAL(38, ${node.scale}))`;
     }
     case "cast":
-      return `CAST(${emitExpr(node.arg, env, ctx)} AS ${chTypeTextToAnsi(node.to, ctx.warnings)})`;
+      return `CAST(${emitExpr(node.arg, env, ctx, winScope)} AS ${chTypeTextToAnsi(node.to, ctx.warnings)})`;
     case "as":
-      return emitExpr(node.arg, env, ctx);
+      return emitExpr(node.arg, env, ctx, winScope);
     case "case": {
-      const parts = node.branches.map(([w, th]) => `WHEN ${emitExpr(w, env, ctx)} THEN ${emitExpr(th, env, ctx)}`);
-      const els = node.otherwise !== null ? ` ELSE ${emitExpr(node.otherwise, env, ctx)}` : "";
+      const parts = node.branches.map(([w, th]) => `WHEN ${emitExpr(w, env, ctx, winScope)} THEN ${emitExpr(th, env, ctx, winScope)}`);
+      const els = node.otherwise !== null ? ` ELSE ${emitExpr(node.otherwise, env, ctx, winScope)}` : "";
       return `(CASE ${parts.join(" ")}${els} END)`;
     }
     case "in": {
-      const arg = emitExpr(node.arg, env, ctx);
+      const arg = emitExpr(node.arg, env, ctx, winScope);
       if (node.values.length === 0) return "FALSE";
-      return `(${arg} IN (${node.values.map((v) => emitExpr(v, env, ctx)).join(", ")}))`;
+      return `(${arg} IN (${node.values.map((v) => emitExpr(v, env, ctx, winScope)).join(", ")}))`;
     }
     case "at":
-      return `${emitExpr(node.base, env, ctx)}[${emitExpr(node.key, env, ctx)}]`;
+      return `${emitExpr(node.base, env, ctx, winScope)}[${emitExpr(node.key, env, ctx, winScope)}]`;
     case "builtin":
-      return emitBuiltinNode(node, env, ctx);
-    case "agg":
-      return emitAggNode(node, env, ctx, false);
-    case "window": {
-      if (node.body.kind !== "agg") {
-        return `${emitExpr(node.body, env, ctx)} ${emitWindowClause(node.scope, undefined, env, ctx)}`;
+      return emitBuiltinNode(node, env, ctx, winScope);
+    case "agg": {
+      if (winScope !== undefined) {
+        const extraOrder = winScope.kind === "over" ? node.options.orderBy : undefined;
+        const needsUnbounded =
+          winScope.kind === "over" && (node.kernel === "first" || node.kernel === "last" || node.kernel === "nthValue");
+        const winClause = emitWindowClause(winScope, extraOrder, env, ctx, needsUnbounded);
+        return emitAggNode(node, env, ctx, winClause);
       }
-      const extraOrder = node.scope.kind === "over" ? node.body.options.orderBy : undefined;
-      return `${emitAggNode(node.body, env, ctx, true)} ${emitWindowClause(node.scope, extraOrder, env, ctx)}`;
+      return emitAggNode(node, env, ctx, undefined);
+    }
+    case "window": {
+      const bodySql = emitExpr(node.body, env, ctx, node.scope);
+      if (node.scope.kind !== "roll") return bodySql;
+
+      const guards: string[] = [];
+      if (node.scope.frame.kind === "time") {
+        guards.push(`${emitExpr(node.scope.frame.on, env, ctx)} IS NOT NULL`);
+      }
+      if (node.scope.minPeriods > 0) {
+        const baseWinClause = emitWindowClause(node.scope, undefined, env, ctx, false);
+        const leafAggs = collectWindowAggs(node.body);
+        const sampleConds: string[] = [];
+        for (const agg of leafAggs) {
+          if (agg.where) sampleConds.push(`(${emitExpr(agg.where, env, ctx)})`);
+          for (const a of agg.args) sampleConds.push(`(${emitExpr(a, env, ctx)} IS NOT NULL)`);
+        }
+        let countExpr: string;
+        if (sampleConds.length === 0) {
+          countExpr = `COUNT(*) ${baseWinClause}`;
+        } else if (leafAggs.length === 1 && !leafAggs[0]!.where && leafAggs[0]!.args.length === 1) {
+          countExpr = `COUNT(${emitExpr(leafAggs[0]!.args[0]!, env, ctx)}) ${baseWinClause}`;
+        } else {
+          countExpr = `COUNT(*) FILTER (WHERE ${sampleConds.join(" AND ")}) ${baseWinClause}`;
+        }
+        guards.push(`${countExpr} >= ${node.scope.minPeriods}`);
+      }
+      if (guards.length > 0) {
+        return `(CASE WHEN ${guards.join(" AND ")} THEN ${bodySql} ELSE NULL END)`;
+      }
+      return bodySql;
     }
     case "shift": {
       const fn = node.n >= 0 ? "LAG" : "LEAD";
@@ -1288,7 +1647,7 @@ function emitExpr(node: Node, env: ColEnv, ctx: EmitterCtx): string {
     }
     case "inSubquery": {
       const sub = emitPlanNode(node.plan, ctx);
-      return `(${emitExpr(node.arg, env, ctx)} IN (${sub.sql}))`;
+      return `(${emitExpr(node.arg, env, ctx, winScope)} IN (${sub.sql}))`;
     }
     case "lambda":
     case "var":
@@ -1357,7 +1716,10 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
       }
       // Compile qualify() window predicates via derived column subquery + outer WHERE (portable ANSI/Calcite/Feldera).
       const qualAlias = ctx.nextAlias("_chdf_q");
-      const projParts = src.cols.map((c) => `${quoteAnsi(a)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`);
+      const projParts =
+        src.cols.length > 0
+          ? src.cols.map((c) => `${quoteAnsi(a)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`)
+          : [`${quoteAnsi(a)}.*`];
       const condCols: string[] = [];
       for (const pred of node.predicates) {
         const pCol = ctx.nextAlias("_chdf_qual");
@@ -1512,16 +1874,19 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
       const rn = ctx.nextAlias("_chdf_rn");
       const env = makeEnv(a, src.cols);
       const part = node.by.map((b) => `${quoteAnsi(a)}.${quoteAnsi(b)}`).join(", ");
+      const partClause = node.by.length > 0 ? `PARTITION BY ${part} ` : "";
       const orderBy = sortKeys
-        ? ` ORDER BY ${buildSortKeysSql(sortKeys, env, ctx)}`
-        : ` ORDER BY ${node.by.length > 0 ? part : quoteAnsi(src.cols[0] ?? "_chdf_k")}`;
-      const innerCols = src.cols.map((c) => `${quoteAnsi(a)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ");
-      const outerCols = src.cols.map((c) => `${quoteAnsi(w)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ");
+        ? `ORDER BY ${buildSortKeysSql(sortKeys, env, ctx)}`
+        : node.by.length > 0
+          ? `ORDER BY ${part}`
+          : `ORDER BY ${src.cols.length > 0 ? `${quoteAnsi(a)}.${quoteAnsi(src.cols[0]!)}` : "1"}`;
+      const innerCols = src.cols.length > 0 ? src.cols.map((c) => `${quoteAnsi(a)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ") : `${quoteAnsi(a)}.*`;
+      const outerCols = src.cols.length > 0 ? src.cols.map((c) => `${quoteAnsi(w)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ") : "*";
       const whereSql = node.offset > 0
         ? `${quoteAnsi(w)}.${quoteAnsi(rn)} > ${node.offset} AND ${quoteAnsi(w)}.${quoteAnsi(rn)} <= ${node.offset + node.n}`
         : `${quoteAnsi(w)}.${quoteAnsi(rn)} <= ${node.n}`;
       return {
-        sql: `SELECT ${outerCols} FROM (SELECT ${innerCols}, ROW_NUMBER() OVER (PARTITION BY ${part}${orderBy}) AS ${quoteAnsi(rn)} FROM (${src.sql}) AS ${quoteAnsi(a)}) AS ${quoteAnsi(w)} WHERE ${whereSql}`,
+        sql: `SELECT ${outerCols} FROM (SELECT ${innerCols}, ROW_NUMBER() OVER (${partClause}${orderBy}) AS ${quoteAnsi(rn)} FROM (${src.sql}) AS ${quoteAnsi(a)}) AS ${quoteAnsi(w)} WHERE ${whereSql}`,
         cols: src.cols,
       };
     }
@@ -1533,6 +1898,7 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
       const rn = ctx.nextAlias("_chdf_rn");
       const env = makeEnv(a, src.cols);
       const part = node.key.map((k) => emitExpr(k, env, ctx)).join(", ");
+      const partClause = node.key.length > 0 ? `PARTITION BY ${part} ` : "";
       // latestBy keeps the last row per key under orderBy (invert both dir and nulls for ROW_NUMBER() = 1).
       const invOrder = node.orderBy.map((k) => ({
         ...k,
@@ -1540,10 +1906,10 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
         nulls: k.nulls === "first" ? ("last" as const) : ("first" as const),
       }));
       const orderSql = buildSortKeysSql(invOrder, env, ctx);
-      const innerCols = src.cols.map((c) => `${quoteAnsi(a)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ");
-      const outerCols = src.cols.map((c) => `${quoteAnsi(w)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ");
+      const innerCols = src.cols.length > 0 ? src.cols.map((c) => `${quoteAnsi(a)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ") : `${quoteAnsi(a)}.*`;
+      const outerCols = src.cols.length > 0 ? src.cols.map((c) => `${quoteAnsi(w)}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ") : "*";
       return {
-        sql: `SELECT ${outerCols} FROM (SELECT ${innerCols}, ROW_NUMBER() OVER (PARTITION BY ${part} ORDER BY ${orderSql}) AS ${quoteAnsi(rn)} FROM (${src.sql}) AS ${quoteAnsi(a)}) AS ${quoteAnsi(w)} WHERE ${quoteAnsi(w)}.${quoteAnsi(rn)} = 1`,
+        sql: `SELECT ${outerCols} FROM (SELECT ${innerCols}, ROW_NUMBER() OVER (${partClause}ORDER BY ${orderSql}) AS ${quoteAnsi(rn)} FROM (${src.sql}) AS ${quoteAnsi(a)}) AS ${quoteAnsi(w)} WHERE ${quoteAnsi(w)}.${quoteAnsi(rn)} = 1`,
         cols: src.cols,
       };
     }
@@ -1622,8 +1988,23 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
     }
 
     case "asofJoin": {
+      if (node.recordedAt && "left" in node.recordedAt) {
+        fail(
+          "E-CAPABILITY",
+          "emitFelderaSql() does not support per-row bitemporal asofJoin({ recordedAt: [left, right] }): ANSI/Calcite ASOF JOIN allows only a single time inequality in MATCH_CONDITION.",
+        );
+      }
       const left = emitPlanNode(node.left, ctx);
       const right = emitPlanNode(node.right, ctx);
+      let rightSql = right.sql;
+      if (node.recordedAt && "cutoff" in node.recordedAt) {
+        const recAlias = ctx.nextAlias("_chdf_rec");
+        const qRec = quoteAnsi(recAlias);
+        const recEnv = makeEnv(recAlias, right.cols);
+        const recCmp = node.recordedAt.allowExact ? ">=" : ">";
+        const recSel = right.cols.length > 0 ? right.cols.map((c) => `${qRec}.${quoteAnsi(c)} AS ${quoteAnsi(c)}`).join(", ") : "*";
+        rightSql = `SELECT ${recSel} FROM (${right.sql}) AS ${qRec} WHERE ${emitExpr(node.recordedAt.cutoff, recEnv, ctx)} ${recCmp} ${qRec}.${quoteAnsi(node.recordedAt.right)}`;
+      }
       const la = ctx.nextAlias("_chdf_al");
       const ra = ctx.nextAlias("_chdf_ar");
       const ql = quoteAnsi(la);
@@ -1637,30 +2018,19 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
           : node.allowExact ? "<=" : "<";
       const lTime = `${ql}.${quoteAnsi(node.time[0])}`;
       const rTime = `${qr}.${quoteAnsi(node.time[1])}`;
-      const matchParts = [`${lTime} ${cmp} ${rTime}`];
-      if (node.recordedAt) {
-        const recCmp = node.recordedAt.allowExact ? ">=" : ">";
-        if ("left" in node.recordedAt) {
-          matchParts.push(`${ql}.${quoteAnsi(node.recordedAt.left)} ${recCmp} ${qr}.${quoteAnsi(node.recordedAt.right)}`);
-        } else {
-          const cutEnv: ColEnv = { resolve: (n) => `${ql}.${quoteAnsi(n)}` };
-          matchParts.push(`${emitExpr(node.recordedAt.cutoff, cutEnv, ctx)} ${recCmp} ${qr}.${quoteAnsi(node.recordedAt.right)}`);
-        }
-      }
+      const matchCond = `${lTime} ${cmp} ${rTime}`;
+
+      let inTol: string | undefined;
       if (node.tolerance !== null) {
         const tol = durationToIntervalSql(node.tolerance);
         if (tol.rounded) ctx.warnOnce(`asofJoin tolerance rounded up to ${tol.sql}.`);
-        if (node.direction === "backward") {
-          matchParts.push(`${rTime} >= (${lTime} - ${tol.sql})`);
-        } else {
-          matchParts.push(`${rTime} <= (${lTime} + ${tol.sql})`);
-        }
+        inTol =
+          node.direction === "backward"
+            ? `(${rTime} IS NOT NULL AND ${rTime} >= (${lTime} - ${tol.sql}))`
+            : `(${rTime} IS NOT NULL AND ${rTime} <= (${lTime} + ${tol.sql}))`;
       }
       if (node.tieBreak !== "unique" && node.tieBreak.length > 0) {
         ctx.warnOnce("asofJoin tieBreak ordering is not directly encoded in ANSI ASOF JOIN syntax; verify right-side uniqueness.");
-      }
-      if (node.validate) {
-        ctx.warnOnce("asofJoin validity status column is omitted in ANSI ASOF JOIN output; add a post-join CASE expression if required.");
       }
 
       const outCols: string[] = [];
@@ -1673,14 +2043,32 @@ function emitPlanNode(node: PlanNode, ctx: EmitterCtx): EmittedPlan {
         if (onSet.has(c)) continue;
         const outName = leftSet.has(c) ? `${c}${node.rightSuffix}` : c;
         outCols.push(outName);
-        projSql.push(`${qr}.${quoteAnsi(c)} AS ${quoteAnsi(outName)}`);
+        if (node.how === "left" && inTol !== undefined) {
+          projSql.push(`(CASE WHEN ${inTol} THEN ${qr}.${quoteAnsi(c)} ELSE NULL END) AS ${quoteAnsi(outName)}`);
+        } else {
+          projSql.push(`${qr}.${quoteAnsi(c)} AS ${quoteAnsi(outName)}`);
+        }
+      }
+      if (node.validate) {
+        const rightEnv: ColEnv = {
+          resolve: (name, side) => (side === "left" ? `${ql}.${quoteAnsi(name)}` : `${qr}.${quoteAnsi(name)}`),
+        };
+        const validPred = emitExpr(node.validate.valid, rightEnv, ctx);
+        const hasMatch = inTol !== undefined ? inTol : `(${rTime} IS NOT NULL)`;
+        const statusSql =
+          node.how === "inner"
+            ? `(CASE WHEN (${validPred}) THEN 'valid' ELSE 'invalid' END)`
+            : `(CASE WHEN NOT ${hasMatch} THEN 'unmatched' WHEN (${validPred}) THEN 'valid' ELSE 'invalid' END)`;
+        outCols.push(node.validate.statusAs);
+        projSql.push(`${statusSql} AS ${quoteAnsi(node.validate.statusAs)}`);
       }
       const joinKw = node.how === "left" ? "LEFT ASOF JOIN" : "ASOF JOIN";
       const onClause = node.on.length > 0
         ? ` ON ${node.on.map((k) => `${ql}.${quoteAnsi(k)} = ${qr}.${quoteAnsi(k)}`).join(" AND ")}`
         : " ON TRUE";
+      const whereClause = node.how === "inner" && inTol !== undefined ? ` WHERE ${inTol}` : "";
       return {
-        sql: `SELECT ${projSql.join(", ")} FROM (${left.sql}) AS ${ql} ${joinKw} (${right.sql}) AS ${qr} MATCH_CONDITION (${matchParts.join(" AND ")})${onClause}`,
+        sql: `SELECT ${projSql.join(", ")} FROM (${left.sql}) AS ${ql} ${joinKw} (${rightSql}) AS ${qr} MATCH_CONDITION (${matchCond})${onClause}${whereClause}`,
         cols: outCols,
       };
     }
@@ -1794,12 +2182,14 @@ export const emitFelderaSql: (frame: AnyFrame, options?: FelderaSqlOptions) => F
 
     const sources = buildSourcesMap(frame, scans, options?.catalog);
 
-    // Bind plan to resolve concrete column lists where schemas are available.
+    // Bind plan to resolve concrete column lists and expression types where schemas are available.
     let boundFrames: WeakMap<object, readonly Col[]> = new WeakMap();
+    let boundTypes: WeakMap<object, RType | null> = new WeakMap();
     if (scans.every((s) => sources.has(sourceKey(s.database, s.table)))) {
       try {
         const bound = bind(plan.root, sources, new Map());
         boundFrames = bound.seen.frames;
+        boundTypes = bound.seen.types;
       } catch (err) {
         // Re-throw non-schema refusals or continue only if schema binding wasn't possible for DDL.
         if (err instanceof ChdfError && err.code === "E-CAPABILITY") throw err;
@@ -1807,15 +2197,39 @@ export const emitFelderaSql: (frame: AnyFrame, options?: FelderaSqlOptions) => F
       }
     }
 
-    // Disambiguate bare table names if multiple databases expose the same table name.
+    const scanRoles = collectScanRoles(plan.root);
+    const explicitLatenessCol = options?.latenessColumn !== undefined ? ident(options.latenessColumn) : undefined;
+    const anyScanMatchesExplicitCol =
+      explicitLatenessCol !== undefined &&
+      [...scanRoles.values()].some(
+        (r) =>
+          r.eventTime === explicitLatenessCol ||
+          r.recordedAt?.column === explicitLatenessCol ||
+          r.knownAt?.column === explicitLatenessCol,
+      );
+
+    // Collision-free DDL table disambiguation across databases/names.
     const bareCounts = new Map<string, number>();
     for (const s of scans) bareCounts.set(s.table, (bareCounts.get(s.table) ?? 0) + 1);
+    const usedDdlNames = new Set<string>();
     const tableNamesByKey = new Map<string, string>();
     const tables: FelderaTableDdl[] = [];
 
     for (const scan of scans) {
       const k = sourceKey(scan.database, scan.table);
-      const ddlName = (bareCounts.get(scan.table) ?? 0) > 1 ? `${scan.database}_${scan.table}` : scan.table;
+      const preferredName = (bareCounts.get(scan.table) ?? 0) > 1 ? `${scan.database}_${scan.table}` : scan.table;
+      let ddlName = preferredName;
+      if (usedDdlNames.has(ddlName)) {
+        const qualified = `${scan.database}_${scan.table}`;
+        if (!usedDdlNames.has(qualified)) {
+          ddlName = qualified;
+        } else {
+          let suffix = 2;
+          while (usedDdlNames.has(`${qualified}_${suffix}`)) suffix++;
+          ddlName = `${qualified}_${suffix}`;
+        }
+      }
+      usedDdlNames.add(ddlName);
       tableNamesByKey.set(k, ddlName);
       const cols = sources.get(k);
       if (!cols || cols.length === 0) {
@@ -1825,18 +2239,43 @@ export const emitFelderaSql: (frame: AnyFrame, options?: FelderaSqlOptions) => F
         );
       }
 
+      const myRoles = scanRoles.get(k);
+      const myRoleCol = myRoles?.eventTime ?? myRoles?.recordedAt?.column ?? myRoles?.knownAt?.column;
+      let scanLatenessCol: string | undefined;
+      let scanLatenessInterval: string | undefined;
+      if (explicitLatenessCol !== undefined) {
+        if (!anyScanMatchesExplicitCol || myRoleCol === explicitLatenessCol) {
+          scanLatenessCol = explicitLatenessCol;
+          scanLatenessInterval = inferredLateness.intervalSql;
+        }
+      } else if (myRoleCol !== undefined) {
+        scanLatenessCol = myRoleCol;
+        if (options?.lateness !== undefined) {
+          scanLatenessInterval = inferredLateness.intervalSql;
+        } else if (myRoles?.lateness !== undefined && myRoles.eventTime !== undefined) {
+          const parsed = nsToCeilSeconds(myRoles.lateness.ns, "roles.lateness");
+          scanLatenessInterval = formatIntervalSql(parsed.seconds);
+          if (parsed.rounded) {
+            warnOnce(`Role lateness rounded up to whole seconds (${scanLatenessInterval}) for ANSI/Calcite DDL.`);
+          }
+        } else {
+          scanLatenessInterval = formatIntervalSql(DEFAULT_CLOCK_LATENESS_SECONDS);
+        }
+      }
+
       let attachedCol: string | undefined;
       let attachedInterval: string | undefined;
       const colLines = cols.map((col) => {
         const ansiType = rtToAnsiDdlType(col.rt, warnings);
         const matchesLateness =
-          inferredLateness.column !== undefined &&
-          col.name === inferredLateness.column &&
+          scanLatenessCol !== undefined &&
+          scanLatenessInterval !== undefined &&
+          col.name === scanLatenessCol &&
           (col.rt.kind === "time" || col.rt.kind === "date" || col.rt.kind === "any");
         if (matchesLateness) {
           attachedCol = col.name;
-          attachedInterval = inferredLateness.intervalSql;
-          return `  ${quoteAnsi(col.name)} ${ansiType} LATENESS ${inferredLateness.intervalSql}`;
+          attachedInterval = scanLatenessInterval;
+          return `  ${quoteAnsi(col.name)} ${ansiType} LATENESS ${scanLatenessInterval}`;
         }
         return `  ${quoteAnsi(col.name)} ${ansiType}`;
       });
@@ -1864,6 +2303,7 @@ export const emitFelderaSql: (frame: AnyFrame, options?: FelderaSqlOptions) => F
       warnings,
       warnOnce,
       boundFrames,
+      boundTypes,
       nextAlias: (prefix) => `${prefix}${aliasSeq++}`,
     };
 
@@ -1889,8 +2329,8 @@ export const emitFelderaSql: (frame: AnyFrame, options?: FelderaSqlOptions) => F
 
 /**
  * Analyze a chdf `Frame`'s IR plan and clock/event-time roles to deterministically select the optimal
- * incremental maintenance engine: ClickHouse incremental MV, ClickHouse refreshable MV, or Feldera/DBSP
- * (`@chdf/chdf/seal`, ADR 0257).
+ * incremental maintenance engine: ClickHouse incremental MV, ClickHouse refreshable MV, Feldera/DBSP,
+ * or `"blocked"` when every engine is blocked (`@chdf/chdf/seal`, ADR 0257).
  *
  * Pure and synchronous (L10): never executes DDL or touches the network, clock, or filesystem.
  */
@@ -1994,7 +2434,7 @@ export const planIncrementalization: (
       }
     };
 
-    let route: IncrementalizationEngine = "clickhouse-refreshable-mv";
+    let route: IncrementalizationRoute = "blocked";
     let clickhouseMv: MvSynthesisResult | undefined;
     let felderaProgram: FelderaSqlProgram | undefined;
 
@@ -2011,14 +2451,28 @@ export const planIncrementalization: (
           reasons.push("Fell back to Feldera/DBSP for stateful incremental maintenance.");
         } else {
           clickhouseMv = tryChRefreshable();
-          route = "clickhouse-refreshable-mv";
-          reasons.push("Fell back to ClickHouse refreshable MV.");
+          if (clickhouseMv) {
+            felderaProgram = undefined;
+            route = "clickhouse-refreshable-mv";
+            reasons.push("Fell back to ClickHouse refreshable MV.");
+          } else if (felderaProgram) {
+            route = "feldera-dbsp";
+            reasons.push("Fell back to Feldera/DBSP after ClickHouse refreshable MV was blocked.");
+          } else {
+            route = "blocked";
+            reasons.push("All incrementalization engines are blocked for this plan.");
+          }
         }
       }
     } else if (prefer === "clickhouse-refreshable") {
-      route = "clickhouse-refreshable-mv";
       clickhouseMv = tryChRefreshable();
-      reasons.push("Explicitly preferred ClickHouse refreshable MV.");
+      if (clickhouseMv) {
+        route = "clickhouse-refreshable-mv";
+        reasons.push("Explicitly preferred ClickHouse refreshable MV.");
+      } else {
+        route = "blocked";
+        reasons.push("Preferred ClickHouse refreshable MV is blocked for this plan.");
+      }
     } else if (prefer === "feldera-dbsp") {
       felderaProgram = tryFeldera();
       if (felderaProgram) {
@@ -2032,13 +2486,18 @@ export const planIncrementalization: (
           reasons.push("Fell back to ClickHouse incremental MV.");
         } else {
           clickhouseMv = tryChRefreshable();
-          route = "clickhouse-refreshable-mv";
-          reasons.push("Fell back to ClickHouse refreshable MV.");
+          if (clickhouseMv) {
+            route = "clickhouse-refreshable-mv";
+            reasons.push("Fell back to ClickHouse refreshable MV.");
+          } else {
+            route = "blocked";
+            reasons.push("All incrementalization engines are blocked for this plan.");
+          }
         }
       }
     } else {
       // Auto routing: ClickHouse incremental MV for single-source compatible aggs ->
-      // Feldera/DBSP for stateful features -> ClickHouse refreshable MV fallback.
+      // Feldera/DBSP for stateful features -> ClickHouse refreshable MV fallback -> blocked.
       const hasDbspAdvantage = inspection.features.some((f) => DBSP_ADVANTAGED_FEATURES.has(f));
       if (inspection.chIncIssues.length === 0 && inspection.hasAggregation) {
         clickhouseMv = tryChIncremental();
@@ -2065,8 +2524,13 @@ export const planIncrementalization: (
           reasons.push("Plan has no aggregation stage for AggregatingMergeTree incremental MV synthesis.");
         }
         clickhouseMv = tryChRefreshable();
-        route = "clickhouse-refreshable-mv";
-        reasons.push("Routed to ClickHouse refreshable MV for bounded scheduled recomputation.");
+        if (clickhouseMv) {
+          route = "clickhouse-refreshable-mv";
+          reasons.push("Routed to ClickHouse refreshable MV for bounded scheduled recomputation.");
+        } else {
+          route = "blocked";
+          reasons.push("All incrementalization engines are blocked for this plan.");
+        }
       }
     }
 

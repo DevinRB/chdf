@@ -5148,6 +5148,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (hmacKeyArg !== undefined && hmacKeyEnv !== undefined) {
         fail("E-TYPE", "Cannot combine --hmac-key and --hmac-key-env.");
       }
+      const publicKeyArg = strFlag(flags, "public-key");
+      const publicKeyFile = strFlag(flags, "public-key-file");
+      if (publicKeyArg !== undefined && publicKeyFile !== undefined) {
+        fail("E-TYPE", "Cannot combine --public-key and --public-key-file.");
+      }
+      if ((hmacKeyArg !== undefined || hmacKeyEnv !== undefined) && (publicKeyArg !== undefined || publicKeyFile !== undefined)) {
+        fail("E-TYPE", "Cannot combine HMAC (--hmac-key / --hmac-key-env) and Ed25519 (--public-key / --public-key-file) verification flags.");
+      }
       let hmacKey: string | undefined;
       if (hmacKeyArg !== undefined) {
         io.stderr("Warning: --hmac-key on the command line exposes secrets in process listings; prefer --hmac-key-env instead.");
@@ -5160,11 +5168,6 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         hmacKey = envVal;
       }
 
-      const publicKeyArg = strFlag(flags, "public-key");
-      const publicKeyFile = strFlag(flags, "public-key-file");
-      if (publicKeyArg !== undefined && publicKeyFile !== undefined) {
-        fail("E-TYPE", "Cannot combine --public-key and --public-key-file.");
-      }
       const publicKey =
         publicKeyArg !== undefined
           ? publicKeyArg

@@ -10,6 +10,7 @@ import {
   resolveEd25519CryptoKey,
   sha256Hex,
 } from "./crypto-shared.ts";
+import { civilDate, daysFromCivil, formatDecimal, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail } from "./errors.ts";
 
 /** Public Ed25519 JSON Web Key (RFC 8037) accepted by async receipt verification APIs. */
@@ -27,8 +28,9 @@ export interface Ed25519PublicJwk {
 /** Genesis `prevHash` anchor for the first receipt in a hash chain (64 lowercase hex zeros). */
 export const GENESIS_RECEIPT_HASH = "0".repeat(64);
 
-const RECEIPT_VERSION = "1.0" as const;
+const RECEIPT_VERSION = "1.1" as const;
 const HASH_RE = /^[0-9a-f]{64}$/;
+const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$/;
 const MAX_DEPTH = 64;
 const FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 const RECEIPT_KEYS = /* @__PURE__ */ new Set([
@@ -57,7 +59,7 @@ export interface ReceiptSignature {
 }
 
 export interface AnalyticalReceipt<TPayload = unknown> {
-  readonly receiptVersion: "1.0";
+  readonly receiptVersion: "1.1";
   readonly issuedAt: string;
   readonly prevHash: string;
   readonly decision?: ReceiptDecision;
@@ -100,6 +102,7 @@ export interface VerifyReceiptOptions {
   readonly key?: string | Uint8Array;
   readonly keyId?: string;
   readonly expectedPrevHash?: string;
+  readonly expectedAlgorithm?: ReceiptAlgorithm;
   readonly requireSignature?: boolean;
 }
 
@@ -121,6 +124,7 @@ export interface VerifyReceiptChainOptions {
   readonly expectedGenesis?: string;
   readonly key?: string | Uint8Array;
   readonly keyId?: string;
+  readonly expectedAlgorithm?: ReceiptAlgorithm;
   readonly requireSignature?: boolean;
   readonly requireMonotonicTime?: boolean;
 }
@@ -198,10 +202,68 @@ function assertSingleLine(value: unknown, label: string): string {
   return value;
 }
 
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+      return 31;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    default:
+      return 0;
+  }
+}
+
+/** Pure L10 strict RFC 3339 / ISO-8601 parser returning exact UTC epoch nanoseconds or `null`. */
+function parseStrictIsoNs(value: string): bigint | null {
+  const m = STRICT_ISO_RE.exec(value);
+  if (!m) return null;
+  const year = Number(m[1]!);
+  const month = Number(m[2]!);
+  const day = Number(m[3]!);
+  const hour = Number(m[4]!);
+  const minute = Number(m[5]!);
+  const second = Number(m[6]!);
+  if (month < 1 || month > 12) return null;
+  if (day < 1 || day > daysInMonth(year, month)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+
+  let offsetSec = 0n;
+  const tz = m[8]!;
+  if (tz !== "Z") {
+    const offH = Number(m[9]!);
+    const offM = Number(m[10]!);
+    if (offH > 23 || offM > 59) return null;
+    const sign = tz[0] === "-" ? -1n : 1n;
+    offsetSec = sign * BigInt(offH * 3600 + offM * 60);
+  }
+
+  const fracRaw = m[7] ?? "";
+  const fracNs = fracRaw.length > 0 ? BigInt(fracRaw.padEnd(9, "0")) : 0n;
+  const days = daysFromCivil(BigInt(year), BigInt(month), BigInt(day));
+  const localSec = days * 86_400n + BigInt(hour * 3600 + minute * 60 + second);
+  const utcSec = localSec - offsetSec;
+  return utcSec * 1_000_000_000n + fracNs;
+}
+
 function assertIssuedAt(value: unknown, label = "issuedAt"): string {
   const s = assertSingleLine(value, label);
-  if (!Number.isFinite(Date.parse(s))) {
-    fail("E-VALUE", `${label} must be a valid ISO-8601 timestamp string, got ${JSON.stringify(s)}.`);
+  if (parseStrictIsoNs(s) === null) {
+    fail("E-VALUE", `${label} must be a valid strict ISO-8601 / RFC 3339 timestamp string, got ${JSON.stringify(s)}.`);
   }
   return s;
 }
@@ -213,13 +275,27 @@ function assertHash(value: unknown, label: string): string {
   return value;
 }
 
+function isValidKeyBytes(value: unknown): value is string | Uint8Array {
+  if (typeof value === "string") return value.length > 0;
+  return value instanceof Uint8Array && value.byteLength > 0;
+}
+
 function assertKeyBytes(value: unknown, label: string): string | Uint8Array {
-  if (typeof value === "string") {
-    if (!value.length) fail("E-TYPE", `${label} must be a non-empty string or Uint8Array.`);
-    return value;
-  }
-  if (value instanceof Uint8Array && value.byteLength > 0) return value;
+  if (isValidKeyBytes(value)) return value;
   fail("E-TYPE", `${label} must be a non-empty string or Uint8Array.`);
+}
+
+function freezeTagged(obj: Record<string, unknown>): { readonly json: string; readonly frozen: Readonly<Record<string, unknown>> } {
+  const keys = Object.keys(obj).sort(cmpStr);
+  const jsonParts: string[] = [];
+  const copy: Record<string, unknown> = {};
+  for (const k of keys) {
+    const v = obj[k];
+    if (v === undefined) continue;
+    jsonParts.push(`${JSON.stringify(k)}:${JSON.stringify(v)}`);
+    copy[k] = v;
+  }
+  return { json: `{${jsonParts.join(",")}}`, frozen: Object.freeze(copy) };
 }
 
 function canonicalAndClone(value: unknown, depth: number, seen: WeakSet<object>): { readonly json: string; readonly frozen: unknown } {
@@ -228,12 +304,14 @@ function canonicalAndClone(value: unknown, depth: number, seen: WeakSet<object>)
     return { json: JSON.stringify(value), frozen: value };
   }
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) fail("E-VALUE", "Receipt payload contains a non-finite number.");
+    if (Number.isNaN(value)) return freezeTagged({ $chdf: "float", v: "NaN" });
+    if (value === Infinity) return freezeTagged({ $chdf: "float", v: "Infinity" });
+    if (value === -Infinity) return freezeTagged({ $chdf: "float", v: "-Infinity" });
     const norm = Object.is(value, -0) ? 0 : value;
     return { json: JSON.stringify(norm), frozen: norm };
   }
   if (typeof value === "bigint") {
-    fail("E-VALUE", "Receipt payload contains a non-JSON bigint value.");
+    return freezeTagged({ $chdf: "bigint", v: value.toString() });
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) fail("E-VALUE", "Receipt payload contains a circular reference.");
@@ -252,6 +330,61 @@ function canonicalAndClone(value: unknown, depth: number, seen: WeakSet<object>)
     } finally {
       seen.delete(value);
     }
+  }
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) {
+      fail("E-VALUE", "Receipt payload contains an invalid Date value.");
+    }
+    return freezeTagged({ $chdf: "date", v: value.toISOString() });
+  }
+  if (value instanceof Uint8Array) {
+    return freezeTagged({ $chdf: "bytes", v: bytesToBase64Url(value) });
+  }
+  if (value instanceof Map) {
+    if (seen.has(value)) fail("E-VALUE", "Receipt payload contains a circular reference.");
+    seen.add(value);
+    try {
+      const entries: { readonly keyJson: string; readonly valJson: string; readonly pair: readonly [unknown, unknown] }[] = [];
+      for (const [k, v] of value.entries()) {
+        if (k === undefined || v === undefined) {
+          fail("E-VALUE", "Receipt payload Map contains an undefined key or value.");
+        }
+        const subK = canonicalAndClone(k, depth + 1, seen);
+        const subV = canonicalAndClone(v, depth + 1, seen);
+        entries.push({
+          keyJson: subK.json,
+          valJson: subV.json,
+          pair: Object.freeze([subK.frozen, subV.frozen] as const),
+        });
+      }
+      entries.sort((a, b) => cmpStr(a.keyJson, b.keyJson) || cmpStr(a.valJson, b.valJson));
+      const entriesJson = `[${entries.map((e) => `[${e.keyJson},${e.valJson}]`).join(",")}]`;
+      const frozenEntries = Object.freeze(entries.map((e) => e.pair));
+      return {
+        json: `{"$chdf":"map","entries":${entriesJson}}`,
+        frozen: Object.freeze({ $chdf: "map", entries: frozenEntries }),
+      };
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (isDecimalValue(value)) {
+    return freezeTagged({ $chdf: "decimal", scale: value.scale, v: formatDecimal(value.unscaled, value.scale) });
+  }
+  if (isInstantValue(value)) {
+    if (value.tz !== undefined && typeof value.tz !== "string") {
+      fail("E-VALUE", "Receipt payload InstantValue contains a non-string tz.");
+    }
+    const ns = value.ticks * 10n ** BigInt(9 - value.precision);
+    return freezeTagged({
+      $chdf: "instant",
+      ns: ns.toString(),
+      precision: value.precision,
+      ...(value.tz !== undefined ? { tz: value.tz } : {}),
+    });
+  }
+  if (isDateValue(value)) {
+    return freezeTagged({ $chdf: "dateValue", days: value.days, iso: civilDate(BigInt(value.days)).text });
   }
   if (isPlain(value)) {
     if (seen.has(value)) fail("E-VALUE", "Receipt payload contains a circular reference.");
@@ -278,7 +411,7 @@ function canonicalAndClone(value: unknown, depth: number, seen: WeakSet<object>)
   fail("E-VALUE", "Receipt payload contains an unsupported non-JSON value.");
 }
 
-/** Deterministically serialize a JSON value with sorted keys, rejecting prototype-pollution keys, cycles, and non-JSON values (L10). */
+/** Deterministically serialize a JSON or ClickHouse L5 value with sorted keys, rejecting prototype-pollution keys, cycles, and unsupported values (L10). */
 export function canonicalJson(value: unknown): string {
   return canonicalAndClone(value, 0, new WeakSet()).json;
 }
@@ -289,9 +422,10 @@ export function hashPayload(payload: unknown): string {
 }
 
 interface ReceiptHeaderFields {
-  readonly receiptVersion: "1.0";
+  readonly receiptVersion: "1.1";
   readonly issuedAt: string;
   readonly prevHash: string;
+  readonly algorithm: ReceiptAlgorithm;
   readonly decision?: ReceiptDecision;
   readonly tool?: string;
   readonly tenantId?: string;
@@ -304,6 +438,7 @@ function computeReceiptHash(header: ReceiptHeaderFields): string {
     receiptVersion: header.receiptVersion,
     issuedAt: header.issuedAt,
     prevHash: header.prevHash,
+    algorithm: header.algorithm,
     ...(header.decision !== undefined ? { decision: header.decision } : {}),
     ...(header.tool !== undefined ? { tool: header.tool } : {}),
     ...(header.tenantId !== undefined ? { tenantId: header.tenantId } : {}),
@@ -317,15 +452,18 @@ function buildSigEnvelope(alg: "hmac-sha256" | "ed25519", receiptHash: string, k
   return `chdf-receipt-sig-v1\nalg:${alg}\n${keyId !== undefined ? `keyId:${keyId}\n` : ""}receiptHash:${receiptHash}`;
 }
 
-function prepareReceiptFields<TPayload>(input: {
-  readonly payload: TPayload;
-  readonly issuedAt: string;
-  readonly prevHash?: string;
-  readonly decision?: ReceiptDecision;
-  readonly tool?: string;
-  readonly tenantId?: string;
-  readonly keyId?: string;
-}): {
+function prepareReceiptFields<TPayload>(
+  input: {
+    readonly payload: TPayload;
+    readonly issuedAt: string;
+    readonly prevHash?: string;
+    readonly decision?: ReceiptDecision;
+    readonly tool?: string;
+    readonly tenantId?: string;
+    readonly keyId?: string;
+  },
+  algorithm: ReceiptAlgorithm,
+): {
   readonly header: ReceiptHeaderFields;
   readonly receiptHash: string;
   readonly frozenPayload: TPayload;
@@ -354,6 +492,7 @@ function prepareReceiptFields<TPayload>(input: {
     receiptVersion: RECEIPT_VERSION,
     issuedAt,
     prevHash,
+    algorithm,
     ...(decision !== undefined ? { decision } : {}),
     ...(tool !== undefined ? { tool } : {}),
     ...(tenantId !== undefined ? { tenantId } : {}),
@@ -404,8 +543,11 @@ export function createReceipt<TPayload = unknown>(input: CreateReceiptInput<TPay
   if (effectiveAlg === "none" && input.key !== undefined) {
     fail("E-TYPE", 'createReceipt({ algorithm: "none" }) cannot be combined with { key }.');
   }
+  if (effectiveAlg === "none" && input.keyId !== undefined) {
+    fail("E-TYPE", 'createReceipt({ algorithm: "none" }) cannot be combined with { keyId }.');
+  }
   const key = effectiveAlg === "hmac-sha256" ? assertKeyBytes(input.key, "createReceipt({ key })") : undefined;
-  const { header, receiptHash, frozenPayload } = prepareReceiptFields(input);
+  const { header, receiptHash, frozenPayload } = prepareReceiptFields(input, effectiveAlg);
 
   if (effectiveAlg === "hmac-sha256") {
     const envelope = buildSigEnvelope("hmac-sha256", receiptHash, header.keyId);
@@ -447,7 +589,7 @@ export async function createReceiptAsync<TPayload = unknown>(
     if (!subtle || typeof subtle.sign !== "function") {
       fail("E-CAPABILITY", "WebCrypto SubtleCrypto is required for Ed25519 receipt signing.");
     }
-    const { header, receiptHash, frozenPayload } = prepareReceiptFields(input);
+    const { header, receiptHash, frozenPayload } = prepareReceiptFields(input, "ed25519");
     const envelope = buildSigEnvelope("ed25519", receiptHash, header.keyId);
     const rawSig = await subtle.sign({ name: "Ed25519" }, privateKey, encodeUtf8Buf(envelope));
     return freezeReceipt(header, frozenPayload, receiptHash, "ed25519", {
@@ -455,6 +597,10 @@ export async function createReceiptAsync<TPayload = unknown>(
       ...(header.keyId !== undefined ? { keyId: header.keyId } : {}),
       sig: bytesToBase64Url(new Uint8Array(rawSig)),
     });
+  }
+  const effectiveAlg: "none" | "hmac-sha256" = rawAlg ?? (input.key !== undefined ? "hmac-sha256" : "none");
+  if (effectiveAlg === "none" && input.keyId !== undefined) {
+    fail("E-TYPE", 'createReceiptAsync({ algorithm: "none" }) cannot be combined with { keyId }.');
   }
   const syncInput: CreateReceiptInput<TPayload> = {
     payload: input.payload,
@@ -478,7 +624,7 @@ interface ParsedReceiptInspection {
   readonly signed: boolean;
   readonly headerKeyId?: string;
   readonly sig?: ReceiptSignature;
-  readonly issuedAtMs: number;
+  readonly issuedAtNs: bigint | null;
 }
 
 function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefined): ParsedReceiptInspection {
@@ -490,7 +636,7 @@ function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefi
       payloadHash: null,
       algorithm: null,
       signed: false,
-      issuedAtMs: NaN,
+      issuedAtNs: null,
     };
   }
   for (const k of Object.keys(raw)) {
@@ -500,20 +646,20 @@ function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefi
 
   const version = raw["receiptVersion"];
   if (version !== RECEIPT_VERSION) {
-    errors.push(`Unsupported receiptVersion ${JSON.stringify(version)}; expected "1.0".`);
+    errors.push(`Unsupported receiptVersion ${JSON.stringify(version)}; expected "${RECEIPT_VERSION}".`);
   }
 
   let issuedAt: string | null = null;
-  let issuedAtMs = NaN;
+  let issuedAtNs: bigint | null = null;
   if (typeof raw["issuedAt"] !== "string" || !raw["issuedAt"].length || /[\0\r\n]/.test(raw["issuedAt"])) {
     errors.push("receipt.issuedAt must be a non-empty single-line ISO-8601 string.");
   } else {
-    const parsedMs = Date.parse(raw["issuedAt"]);
-    if (!Number.isFinite(parsedMs)) {
-      errors.push(`receipt.issuedAt is not a valid ISO-8601 timestamp: ${JSON.stringify(raw["issuedAt"])}.`);
+    const parsedNs = parseStrictIsoNs(raw["issuedAt"]);
+    if (parsedNs === null) {
+      errors.push(`receipt.issuedAt is not a valid strict ISO-8601 timestamp: ${JSON.stringify(raw["issuedAt"])}.`);
     } else {
       issuedAt = raw["issuedAt"];
-      issuedAtMs = parsedMs;
+      issuedAtNs = parsedNs;
     }
   }
 
@@ -567,6 +713,23 @@ function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefi
     }
   }
 
+  const rawAlg = raw["algorithm"];
+  let algorithm: ReceiptAlgorithm | null = null;
+  if (rawAlg === "none" || rawAlg === "hmac-sha256" || rawAlg === "ed25519") {
+    algorithm = rawAlg;
+  } else {
+    errors.push(`Unsupported receipt.algorithm ${JSON.stringify(rawAlg)}.`);
+  }
+
+  if (options?.expectedAlgorithm !== undefined) {
+    const expAlg = options.expectedAlgorithm;
+    if (expAlg !== "none" && expAlg !== "hmac-sha256" && expAlg !== "ed25519") {
+      errors.push(`Unsupported expectedAlgorithm option ${JSON.stringify(expAlg)}; expected "none", "hmac-sha256", or "ed25519".`);
+    } else if (algorithm !== null && algorithm !== expAlg) {
+      errors.push(`algorithm mismatch: expected ${JSON.stringify(expAlg)}, got ${JSON.stringify(algorithm)}.`);
+    }
+  }
+
   const rawPayloadHash = typeof raw["payloadHash"] === "string" ? raw["payloadHash"] : null;
   if (!Object.hasOwn(raw, "payload")) {
     errors.push("receipt.payload is missing.");
@@ -586,11 +749,12 @@ function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefi
   const rawReceiptHash = typeof raw["receiptHash"] === "string" && HASH_RE.test(raw["receiptHash"]) ? raw["receiptHash"] : null;
   if (!rawReceiptHash) {
     errors.push("receipt.receiptHash must be 64 lowercase hexadecimal characters.");
-  } else if (issuedAt !== null && prevHash !== null && rawPayloadHash !== null && HASH_RE.test(rawPayloadHash)) {
+  } else if (issuedAt !== null && prevHash !== null && algorithm !== null && rawPayloadHash !== null && HASH_RE.test(rawPayloadHash)) {
     const recomputedReceiptHash = computeReceiptHash({
       receiptVersion: RECEIPT_VERSION,
       issuedAt,
       prevHash,
+      algorithm,
       ...(decision !== undefined ? { decision } : {}),
       ...(tool !== undefined ? { tool } : {}),
       ...(tenantId !== undefined ? { tenantId } : {}),
@@ -602,18 +766,13 @@ function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefi
     }
   }
 
-  const rawAlg = raw["algorithm"];
-  let algorithm: ReceiptAlgorithm | null = null;
-  if (rawAlg === "none" || rawAlg === "hmac-sha256" || rawAlg === "ed25519") {
-    algorithm = rawAlg;
-  } else {
-    errors.push(`Unsupported receipt.algorithm ${JSON.stringify(rawAlg)}.`);
-  }
-
   let signed = false;
   let parsedSig: ReceiptSignature | undefined;
   const rawSig = raw["signature"];
   if (algorithm === "none") {
+    if (headerKeyId !== undefined) {
+      errors.push('Unsigned receipt (algorithm "none") must not include keyId.');
+    }
     if (rawSig !== undefined) {
       errors.push('Unsigned receipt (algorithm "none") must not include a signature object.');
     }
@@ -680,7 +839,7 @@ function inspectReceiptCore(raw: unknown, options: VerifyReceiptOptions | undefi
     signed,
     ...(headerKeyId !== undefined ? { headerKeyId } : {}),
     ...(parsedSig !== undefined ? { sig: parsedSig } : {}),
-    issuedAtMs,
+    issuedAtNs,
   };
 }
 
@@ -714,9 +873,11 @@ export function verifyReceipt(receipt: unknown, options?: VerifyReceiptOptions):
   } else if (info.algorithm === "hmac-sha256") {
     if (options?.key === undefined) {
       info.errors.push("Missing HMAC verification key for hmac-sha256 receipt.");
+    } else if (!isValidKeyBytes(options.key)) {
+      signatureValid = false;
+      info.errors.push("Invalid HMAC verification key (must be a non-empty string or Uint8Array).");
     } else if (info.sig && info.receiptHash) {
-      const key = assertKeyBytes(options.key, "verifyReceipt({ key })");
-      const expected = hmacSha256Hex(key, buildSigEnvelope("hmac-sha256", info.receiptHash, info.sig.keyId));
+      const expected = hmacSha256Hex(options.key, buildSigEnvelope("hmac-sha256", info.receiptHash, info.sig.keyId));
       const matched = constantTimeEqualHex(info.sig.sig, expected);
       signatureValid = matched;
       if (!matched) info.errors.push("HMAC-SHA256 signature verification failed (tampered receipt or wrong key).");
@@ -742,6 +903,11 @@ export async function verifyReceiptAsync(
   }
   const info = inspectReceiptCore(receipt, options);
   let signatureValid: boolean | null = null;
+
+  if (options?.key !== undefined && options?.publicKey !== undefined) {
+    info.errors.push("Cannot specify both HMAC { key } and Ed25519 { publicKey } verification options simultaneously.");
+    return finalizeVerificationResult(info, info.signed ? false : null);
+  }
 
   if (info.algorithm === "ed25519") {
     if (options?.publicKey === undefined) {
@@ -799,9 +965,11 @@ export async function verifyReceiptAsync(
   } else if (info.algorithm === "hmac-sha256") {
     if (options?.key === undefined) {
       info.errors.push("Missing HMAC verification key for hmac-sha256 receipt.");
+    } else if (!isValidKeyBytes(options.key)) {
+      signatureValid = false;
+      info.errors.push("Invalid HMAC verification key (must be a non-empty string or Uint8Array).");
     } else if (info.sig && info.receiptHash) {
-      const key = assertKeyBytes(options.key, "verifyReceiptAsync({ key })");
-      const expected = hmacSha256Hex(key, buildSigEnvelope("hmac-sha256", info.receiptHash, info.sig.keyId));
+      const expected = hmacSha256Hex(options.key, buildSigEnvelope("hmac-sha256", info.receiptHash, info.sig.keyId));
       const matched = constantTimeEqualHex(info.sig.sig, expected);
       signatureValid = matched;
       if (!matched) info.errors.push("HMAC-SHA256 signature verification failed (tampered receipt or wrong key).");
@@ -841,7 +1009,9 @@ export function verifyReceiptChain(
   }
 
   let expectedPrev = expectedGenesis;
-  let prevTimeMs = -Infinity;
+  let verifiedHead = expectedGenesis;
+  let chainBroken = false;
+  let prevTimeNs: bigint | null = null;
   const failures: ReceiptChainFailure[] = [];
 
   for (let i = 0; i < receipts.length; i++) {
@@ -850,30 +1020,32 @@ export function verifyReceiptChain(
       expectedPrevHash: expectedPrev,
       ...(options?.key !== undefined ? { key: options.key } : {}),
       ...(options?.keyId !== undefined ? { keyId: options.keyId } : {}),
+      ...(options?.expectedAlgorithm !== undefined ? { expectedAlgorithm: options.expectedAlgorithm } : {}),
       ...(options?.requireSignature !== undefined ? { requireSignature: options.requireSignature } : {}),
     };
     const res = verifyReceipt(item, perOpts);
     const errs = [...res.errors];
+    let itemTimeNs: bigint | null = null;
     if (options?.requireMonotonicTime && isPlain(item) && typeof item["issuedAt"] === "string") {
-      const t = Date.parse(item["issuedAt"]);
-      if (Number.isFinite(t)) {
-        if (t < prevTimeMs) {
-          errs.push(`Non-monotonic timestamp: issuedAt ${JSON.stringify(item["issuedAt"])} precedes previous receipt.`);
-        } else {
-          prevTimeMs = t;
-        }
+      itemTimeNs = parseStrictIsoNs(item["issuedAt"]);
+      if (itemTimeNs !== null && prevTimeNs !== null && itemTimeNs < prevTimeNs) {
+        errs.push(`Non-monotonic timestamp: issuedAt ${JSON.stringify(item["issuedAt"])} precedes previous receipt.`);
       }
     }
     if (errs.length > 0) {
       failures.push(Object.freeze({ index: i, errors: Object.freeze(errs) }));
+      chainBroken = true;
+    } else if (!chainBroken && res.receiptHash) {
+      expectedPrev = res.receiptHash;
+      verifiedHead = res.receiptHash;
+      if (itemTimeNs !== null) prevTimeNs = itemTimeNs;
     }
-    if (res.receiptHash) expectedPrev = res.receiptHash;
   }
 
   return Object.freeze({
     ok: failures.length === 0,
     count: receipts.length,
-    headHash: expectedPrev,
+    headHash: verifiedHead,
     failures: Object.freeze(failures),
   });
 }
@@ -905,9 +1077,24 @@ export async function verifyReceiptChainAsync(
       failures: Object.freeze([Object.freeze({ index: -1, errors: Object.freeze(["Receipt chain must be an array."]) })]),
     });
   }
+  if (options?.key !== undefined && options?.publicKey !== undefined) {
+    return Object.freeze({
+      ok: false,
+      count: receipts.length,
+      headHash: expectedGenesis,
+      failures: Object.freeze([
+        Object.freeze({
+          index: -1,
+          errors: Object.freeze(["Cannot specify both HMAC { key } and Ed25519 { publicKey } verification options simultaneously."]),
+        }),
+      ]),
+    });
+  }
 
   let expectedPrev = expectedGenesis;
-  let prevTimeMs = -Infinity;
+  let verifiedHead = expectedGenesis;
+  let chainBroken = false;
+  let prevTimeNs: bigint | null = null;
   const failures: ReceiptChainFailure[] = [];
 
   for (let i = 0; i < receipts.length; i++) {
@@ -917,30 +1104,32 @@ export async function verifyReceiptChainAsync(
       ...(options?.key !== undefined ? { key: options.key } : {}),
       ...(options?.publicKey !== undefined ? { publicKey: options.publicKey } : {}),
       ...(options?.keyId !== undefined ? { keyId: options.keyId } : {}),
+      ...(options?.expectedAlgorithm !== undefined ? { expectedAlgorithm: options.expectedAlgorithm } : {}),
       ...(options?.requireSignature !== undefined ? { requireSignature: options.requireSignature } : {}),
     };
     const res = await verifyReceiptAsync(item, perOpts);
     const errs = [...res.errors];
+    let itemTimeNs: bigint | null = null;
     if (options?.requireMonotonicTime && isPlain(item) && typeof item["issuedAt"] === "string") {
-      const t = Date.parse(item["issuedAt"]);
-      if (Number.isFinite(t)) {
-        if (t < prevTimeMs) {
-          errs.push(`Non-monotonic timestamp: issuedAt ${JSON.stringify(item["issuedAt"])} precedes previous receipt.`);
-        } else {
-          prevTimeMs = t;
-        }
+      itemTimeNs = parseStrictIsoNs(item["issuedAt"]);
+      if (itemTimeNs !== null && prevTimeNs !== null && itemTimeNs < prevTimeNs) {
+        errs.push(`Non-monotonic timestamp: issuedAt ${JSON.stringify(item["issuedAt"])} precedes previous receipt.`);
       }
     }
     if (errs.length > 0) {
       failures.push(Object.freeze({ index: i, errors: Object.freeze(errs) }));
+      chainBroken = true;
+    } else if (!chainBroken && res.receiptHash) {
+      expectedPrev = res.receiptHash;
+      verifiedHead = res.receiptHash;
+      if (itemTimeNs !== null) prevTimeNs = itemTimeNs;
     }
-    if (res.receiptHash) expectedPrev = res.receiptHash;
   }
 
   return Object.freeze({
     ok: failures.length === 0,
     count: receipts.length,
-    headHash: expectedPrev,
+    headHash: verifiedHead,
     failures: Object.freeze(failures),
   });
 }
@@ -989,6 +1178,8 @@ export function createReceiptLedger(options: ReceiptLedgerOptions = {}): Receipt
     headHash: () => head,
     count: () => entries.length,
     append: <TPayload = unknown>(input: ReceiptLedgerAppendInput<TPayload>): AnalyticalReceipt<TPayload> => {
+      if (!isPlainObj(input)) fail("E-TYPE", "ledger.append() requires a plain input object.");
+      if (!Object.hasOwn(input, "payload")) fail("E-TYPE", "Receipt input requires a `payload` property.");
       const receipt = createReceipt<TPayload>({
         payload: input.payload,
         issuedAt: input.issuedAt,
@@ -1004,6 +1195,8 @@ export function createReceiptLedger(options: ReceiptLedgerOptions = {}): Receipt
     },
     appendAsync: <TPayload = unknown>(input: ReceiptLedgerAppendInput<TPayload>): Promise<AnalyticalReceipt<TPayload>> => {
       const run = async (): Promise<AnalyticalReceipt<TPayload>> => {
+        if (!isPlainObj(input)) fail("E-TYPE", "ledger.appendAsync() requires a plain input object.");
+        if (!Object.hasOwn(input, "payload")) fail("E-TYPE", "Receipt input requires a `payload` property.");
         const receipt = await createReceiptAsync<TPayload>({
           payload: input.payload,
           issuedAt: input.issuedAt,

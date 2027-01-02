@@ -25,11 +25,24 @@ import type { RType } from "./types.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})$/;
+const WIDE_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
+const ISO_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})$/;
 const DEC_RE = /^-?\d+(?:\.\d+)?$/;
+const SIGNED_INT_STR_RE = /^-?\d+$/;
+const UNSIGNED_INT_STR_RE = /^\d+$/;
 const SAFE_MIN = -9_007_199_254_740_991;
 const SAFE_MAX = 9_007_199_254_740_991;
 const FORBIDDEN = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+const GEO_CONCRETE = /* @__PURE__ */ new Set([
+  "Point",
+  "Ring",
+  "LineString",
+  "MultiPoint",
+  "MultiLineString",
+  "Polygon",
+  "MultiPolygon",
+]);
+const OPENAPI30_DROP = /* @__PURE__ */ new Set(["$schema", "$defs", "definitions", "if", "then", "else", "additionalItems"]);
 
 const isPlain = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
@@ -44,6 +57,28 @@ const push = (issues: StandardSchemaV1Issue[], message: string, path?: readonly 
 const childPath = (path: readonly PropertyKey[] | undefined, key: PropertyKey): readonly PropertyKey[] =>
   path ? [...path, key] : [key];
 
+const isNullTypeNode = (b: unknown): boolean =>
+  b !== null && typeof b === "object" && !Array.isArray(b) && (b as Record<string, unknown>)["type"] === "null";
+
+function resolveLocalRef(ref: string, root: Record<string, unknown>): unknown {
+  let bagName: "$defs" | "definitions";
+  let key: string;
+  if (ref.startsWith("#/$defs/")) {
+    bagName = "$defs";
+    key = ref.slice("#/$defs/".length);
+  } else if (ref.startsWith("#/definitions/")) {
+    bagName = "definitions";
+    key = ref.slice("#/definitions/".length);
+  } else {
+    return undefined;
+  }
+  if (!key || FORBIDDEN.has(key)) return undefined;
+  const bag = root[bagName];
+  if (!bag || typeof bag !== "object" || Array.isArray(bag)) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(bag, key)) return undefined;
+  return (bag as Record<string, unknown>)[key];
+}
+
 /** Validate a Standard JSON Schema v1 target option (`"draft-2020-12"`, `"draft-07"`, `"openapi-3.0"`). */
 export function checkJsonSchemaTarget(opts: unknown): "draft-2020-12" | "draft-07" | "openapi-3.0" {
   if (!opts || typeof opts !== "object" || Array.isArray(opts)) {
@@ -56,31 +91,112 @@ export function checkJsonSchemaTarget(opts: unknown): "draft-2020-12" | "draft-0
   });
 }
 
-function toOpenApi30(node: unknown): unknown {
+function toOpenApi30(node: unknown, root?: Record<string, unknown>, visiting?: Set<string>): unknown {
   if (node === null || typeof node !== "object") return node;
-  if (Array.isArray(node)) return node.map(toOpenApi30);
+  if (Array.isArray(node)) return node.map((item) => toOpenApi30(item, root, visiting));
   const src = node as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  if (Array.isArray(src["anyOf"])) {
-    const branches = src["anyOf"] as Record<string, unknown>[];
-    const nonNull = branches.filter((b) => !(b && typeof b === "object" && b["type"] === "null"));
-    if (nonNull.length < branches.length && nonNull.length === 1 && !nonNull[0]!["anyOf"]) {
-      const converted = toOpenApi30(nonNull[0]!) as Record<string, unknown>;
-      Object.assign(out, converted, { nullable: true });
-      for (const k of Object.keys(src)) {
-        if (k === "$schema" || k === "anyOf") continue;
-        out[k] = toOpenApi30(src[k]);
+  const rootObj = root ?? src;
+  const seen = visiting ?? new Set<string>();
+
+  // Resolve internal #/$defs/* and #/definitions/* $refs inline so OpenAPI 3.0 output carries no $defs.
+  if (typeof src["$ref"] === "string") {
+    const ref = src["$ref"];
+    const target = resolveLocalRef(ref, rootObj);
+    if (target !== undefined) {
+      if (seen.has(ref)) return { type: "object" };
+      seen.add(ref);
+      const resolved = toOpenApi30(target, rootObj, seen);
+      seen.delete(ref);
+      if (resolved && typeof resolved === "object" && !Array.isArray(resolved)) {
+        const merged: Record<string, unknown> = { ...(resolved as Record<string, unknown>) };
+        for (const k of Object.keys(src)) {
+          if (k === "$ref" || OPENAPI30_DROP.has(k)) continue;
+          merged[k] = toOpenApi30(src[k], rootObj, seen);
+        }
+        return merged;
       }
-      return out;
+      return resolved;
     }
   }
+
+  const out: Record<string, unknown> = {};
+
+  // Handle anyOf / oneOf containing { type: "null" } (including multi-branch unions like Int64 + null).
+  for (const kw of ["anyOf", "oneOf"] as const) {
+    if (Array.isArray(src[kw])) {
+      const branches = src[kw] as unknown[];
+      const nonNull = branches.filter((b) => !isNullTypeNode(b));
+      if (nonNull.length < branches.length) {
+        if (nonNull.length === 0) {
+          out["nullable"] = true;
+        } else if (nonNull.length === 1) {
+          const converted = toOpenApi30(nonNull[0], rootObj, seen);
+          if (converted && typeof converted === "object" && !Array.isArray(converted)) {
+            Object.assign(out, converted as Record<string, unknown>, { nullable: true });
+          } else {
+            out["nullable"] = true;
+          }
+        } else {
+          out[kw] = nonNull.map((b) => toOpenApi30(b, rootObj, seen));
+          out["nullable"] = true;
+        }
+        for (const k of Object.keys(src)) {
+          if (k === kw || OPENAPI30_DROP.has(k)) continue;
+          if (k === "const") {
+            if (src[k] === null) out["nullable"] = true;
+            else out["enum"] = [src[k]];
+            continue;
+          }
+          out[k] = toOpenApi30(src[k], rootObj, seen);
+        }
+        return out;
+      }
+    }
+  }
+
+  const hasPrefixItems = Array.isArray(src["prefixItems"]);
   for (const k of Object.keys(src)) {
-    if (k === "$schema") continue;
-    if (k === "prefixItems" && Array.isArray(src[k])) {
+    if (OPENAPI30_DROP.has(k)) continue;
+    if (k === "const") {
+      if (src[k] === null) out["nullable"] = true;
+      else out["enum"] = [src[k]];
+      continue;
+    }
+    if (k === "type") {
+      const ty = src[k];
+      if (ty === "null") {
+        out["nullable"] = true;
+        continue;
+      }
+      if (Array.isArray(ty)) {
+        const list = ty.filter((x): x is string => typeof x === "string");
+        const hasNull = list.includes("null");
+        const rest = list.filter((x) => x !== "null");
+        if (hasNull) out["nullable"] = true;
+        if (rest.length === 1) out["type"] = rest[0];
+        else if (rest.length > 1) out["anyOf"] = rest.map((x) => ({ type: x }));
+        continue;
+      }
+    }
+    if (k === "prefixItems" && hasPrefixItems) {
       out["items"] = {};
       continue;
     }
-    out[k] = toOpenApi30(src[k]);
+    if (k === "items") {
+      if (hasPrefixItems && src[k] === false) {
+        if (!("items" in out)) out["items"] = {};
+        continue;
+      }
+      if (Array.isArray(src[k])) {
+        out["items"] = {};
+        continue;
+      }
+      if (src[k] === false) {
+        out["items"] = {};
+        continue;
+      }
+    }
+    out[k] = toOpenApi30(src[k], rootObj, seen);
   }
   return out;
 }
@@ -106,7 +222,7 @@ export function dtypeToStandardJsonSchema(
   if (cur.kind === "nullable") {
     const inner = dtypeToStandardJsonSchema(cur.inner, mode, io, target);
     if (!Object.keys(inner).length) return {};
-    if (target === "openapi-3.0" && !inner["anyOf"]) return { ...inner, nullable: true };
+    if (target === "openapi-3.0") return { ...inner, nullable: true };
     if (Array.isArray(inner["anyOf"])) {
       return (inner["anyOf"] as Record<string, unknown>[]).some((b) => b["type"] === "null")
         ? inner
@@ -151,7 +267,8 @@ export function dtypeToStandardJsonSchema(
       return { type: "object", additionalProperties: dtypeToStandardJsonSchema(cur.value, mode, io, target) };
     case "tuple": {
       const hasNames = cur.elements.length > 0 && cur.elements.every((e) => typeof e.name === "string");
-      if (hasNames) {
+      // On output, Table represents tuples as positional JS arrays; on input, named objects are accepted.
+      if (hasNames && io === "input") {
         const properties: Record<string, unknown> = {};
         const required: string[] = [];
         for (const el of cur.elements) {
@@ -172,20 +289,17 @@ export function dtypeToStandardJsonSchema(
     }
     case "geo": {
       if (cur.geo === "Geometry") {
-        return {
-          anyOf: [
-            {
-              type: "object",
-              properties: {
-                type: { type: "string", enum: ["Point", "Ring", "LineString", "MultiPoint", "MultiLineString", "Polygon", "MultiPolygon"] },
-                coordinates: { type: "array" },
-              },
-              required: ["type", "coordinates"],
-              additionalProperties: false,
-            },
-            { type: "null" },
-          ],
+        const obj = {
+          type: "object",
+          properties: {
+            type: { type: "string", enum: ["Point", "Ring", "LineString", "MultiPoint", "MultiLineString", "Polygon", "MultiPolygon"] },
+            coordinates: { type: "array" },
+          },
+          required: ["type", "coordinates"],
+          additionalProperties: false,
         };
+        if (target === "openapi-3.0") return { ...obj, nullable: true };
+        return { anyOf: [obj, { type: "null" }] };
       }
       return dtypeToStandardJsonSchema(geoWireDtype(cur.geo), mode, io, target);
     }
@@ -194,6 +308,36 @@ export function dtypeToStandardJsonSchema(
     case "opaque":
       return cur.text === "JSON" || /^JSON\(/.test(cur.text) ? { type: "object" } : {};
   }
+}
+
+const isGeoPoint = (v: unknown): boolean =>
+  Array.isArray(v) && v.length === 2 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]);
+
+const isGeoRing = (v: unknown): boolean => Array.isArray(v) && v.every(isGeoPoint);
+const isGeoPolygon = (v: unknown): boolean => Array.isArray(v) && v.every(isGeoRing);
+const isGeoMultiPolygon = (v: unknown): boolean => Array.isArray(v) && v.every(isGeoPolygon);
+
+function isValidGeoCoords(geo: string, value: unknown): boolean {
+  switch (geo) {
+    case "Point": return isGeoPoint(value);
+    case "Ring":
+    case "LineString":
+    case "MultiPoint": return isGeoRing(value);
+    case "Polygon":
+    case "MultiLineString": return isGeoPolygon(value);
+    case "MultiPolygon": return isGeoMultiPolygon(value);
+    default: return Array.isArray(value);
+  }
+}
+
+function decimalPrecisionOf(rt: RType): number | undefined {
+  if (rt.bits !== undefined) return rt.bits;
+  if (rt.text.startsWith("Decimal32")) return 9;
+  if (rt.text.startsWith("Decimal64")) return 18;
+  if (rt.text.startsWith("Decimal128")) return 38;
+  if (rt.text.startsWith("Decimal256")) return 76;
+  const m = /^Decimal\((\d+),/.exec(rt.text);
+  return m ? Number(m[1]) : undefined;
 }
 
 /** Validate a JS runtime value against an `RType`, pushing Standard Schema issues instead of throwing. */
@@ -216,14 +360,19 @@ export function validateRTypeValue(
       return;
     case "int":
     case "h3": {
+      const bits = rt.bits ?? 64;
+      const signed = rt.kind === "h3" ? false : Boolean(rt.signed);
       let n: bigint;
       if (typeof value === "bigint") n = value;
       else if (typeof value === "number" && Number.isSafeInteger(value)) n = BigInt(value);
-      else return push(issues, `Expected integer for ${rt.text}.`, path);
-      const bits = rt.bits ?? 64;
-      const limit = 1n << BigInt(bits - (rt.signed ? 1 : 0));
-      const lo = rt.signed ? -limit : 0n;
-      const hi = rt.signed ? limit - 1n : (1n << BigInt(bits)) - 1n;
+      else if (bits >= 64 && typeof value === "string" && (signed ? SIGNED_INT_STR_RE.test(value) : UNSIGNED_INT_STR_RE.test(value))) {
+        n = BigInt(value);
+      } else {
+        return push(issues, `Expected integer for ${rt.text}.`, path);
+      }
+      const limit = 1n << BigInt(bits - (signed ? 1 : 0));
+      const lo = signed ? -limit : 0n;
+      const hi = signed ? limit - 1n : (1n << BigInt(bits)) - 1n;
       if (n < lo || n > hi) push(issues, `${n} is out of range for ${rt.text}.`, path);
       return;
     }
@@ -231,15 +380,38 @@ export function validateRTypeValue(
       if (typeof value !== "number") push(issues, `Expected number for ${rt.text}.`, path);
       return;
     case "decimal": {
+      const prec = decimalPrecisionOf(rt);
+      const scale = rt.scale ?? 0;
       if (isDecimalValue(value)) {
-        if (rt.scale !== undefined && value.scale > rt.scale) push(issues, `Decimal scale exceeds ${rt.text}.`, path);
+        if (rt.scale !== undefined && value.scale > rt.scale) {
+          push(issues, `Decimal scale exceeds ${rt.text}.`, path);
+          return;
+        }
+        if (prec !== undefined && value.unscaled !== 0n) {
+          const digits = (value.unscaled < 0n ? -value.unscaled : value.unscaled).toString();
+          const scaledDigits = digits.length + (scale - value.scale);
+          if (scaledDigits > prec) push(issues, `Decimal precision exceeds ${rt.text}.`, path);
+        }
         return;
       }
-      if (typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value))) return;
+      if (typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value))) {
+        const abs = typeof value === "bigint" ? (value < 0n ? -value : value) : BigInt(Math.abs(value));
+        const whole = abs.toString();
+        if (prec !== undefined && whole !== "0" && whole.length + scale > prec) {
+          push(issues, `${value} exceeds precision of ${rt.text}.`, path);
+        }
+        return;
+      }
       if (typeof value !== "string" || !DEC_RE.test(value)) return push(issues, `Expected exact decimal for ${rt.text}.`, path);
-      const [, frac = ""] = (value.startsWith("-") ? value.slice(1) : value).split(".");
-      if (rt.scale !== undefined && frac.replace(/0+$/, "").length > rt.scale) {
+      const [rawWhole = "0", rawFrac = ""] = (value.startsWith("-") ? value.slice(1) : value).split(".");
+      const whole = rawWhole.replace(/^0+(?=\d)/, "");
+      const frac = rawFrac.replace(/0+$/, "");
+      if (rt.scale !== undefined && frac.length > rt.scale) {
         push(issues, `${value} exceeds scale of ${rt.text}.`, path);
+        return;
+      }
+      if (prec !== undefined && whole !== "0" && whole.length + scale > prec) {
+        push(issues, `${value} exceeds precision of ${rt.text}.`, path);
       }
       return;
     }
@@ -257,29 +429,60 @@ export function validateRTypeValue(
       }
       return;
     case "date": {
-      if (isDateValue(value)) return;
-      if (value instanceof Date) {
+      const isWide = rt.text === "Date32";
+      const lo = isWide ? -25567n : 0n;
+      const hi = isWide ? 120529n : 65535n;
+      let days: bigint;
+      if (isDateValue(value)) {
+        days = BigInt(value.days);
+      } else if (value instanceof Date) {
         const ms = value.getTime();
-        if (!Number.isFinite(ms) || BigInt(ms) % 86_400_000n !== 0n) push(issues, `Expected UTC midnight Date for ${rt.text}.`, path);
-        return;
+        if (!Number.isFinite(ms) || BigInt(ms) % 86_400_000n !== 0n) {
+          push(issues, `Expected UTC midnight Date for ${rt.text}.`, path);
+          return;
+        }
+        days = BigInt(ms) / 86_400_000n;
+      } else {
+        const re = isWide ? WIDE_DATE_RE : DATE_RE;
+        const m = typeof value === "string" ? re.exec(value) : null;
+        if (!m) return push(issues, `Expected YYYY-MM-DD, Date, or DateValue for ${rt.text}.`, path);
+        const y = BigInt(m[1]!), mo = BigInt(m[2]!), da = BigInt(m[3]!);
+        days = daysFromCivil(y, mo, da);
+        const c = civilDate(days);
+        if (c.year !== y || c.month !== mo || c.day !== da) {
+          push(issues, `Invalid calendar date ${JSON.stringify(value)}.`, path);
+          return;
+        }
       }
-      const m = typeof value === "string" ? DATE_RE.exec(value) : null;
-      if (!m) return push(issues, `Expected YYYY-MM-DD, Date, or DateValue for ${rt.text}.`, path);
-      const y = BigInt(m[1]!), mo = BigInt(m[2]!), da = BigInt(m[3]!);
-      const c = civilDate(daysFromCivil(y, mo, da));
-      if (c.year !== y || c.month !== mo || c.day !== da) push(issues, `Invalid calendar date ${JSON.stringify(value)}.`, path);
+      if (days < lo || days > hi) push(issues, `Date is out of range for ${rt.text}.`, path);
       return;
     }
-    case "time":
+    case "time": {
       if (isInstantValue(value)) return;
       if (value instanceof Date) {
         if (!Number.isFinite(value.getTime())) push(issues, `Invalid Date for ${rt.text}.`, path);
         return;
       }
-      if (typeof value !== "string" || !ISO_RE.test(value)) {
+      const m = typeof value === "string" ? ISO_RE.exec(value) : null;
+      if (!m) {
         push(issues, `Expected ISO-8601 instant, Date, or InstantValue for ${rt.text}.`, path);
+        return;
+      }
+      const y = BigInt(m[1]!), mo = BigInt(m[2]!), da = BigInt(m[3]!);
+      const c = civilDate(daysFromCivil(y, mo, da));
+      const hh = Number(m[4]!), mi = Number(m[5]!), ss = m[6] !== undefined ? Number(m[6]) : 0;
+      const tz = m[8]!;
+      let tzOk = tz === "Z";
+      if (!tzOk) {
+        const offH = Number(tz.slice(1, 3));
+        const offM = Number(tz.slice(-2));
+        tzOk = offH >= 0 && offH <= 23 && offM >= 0 && offM <= 59;
+      }
+      if (c.year !== y || c.month !== mo || c.day !== da || hh > 23 || mi > 59 || ss > 59 || !tzOk) {
+        push(issues, `Invalid ISO-8601 timestamp ${JSON.stringify(value)} for ${rt.text}.`, path);
       }
       return;
+    }
     case "uuid":
       if (typeof value !== "string" || !UUID_RE.test(value)) push(issues, `Invalid UUID.`, path);
       return;
@@ -291,12 +494,25 @@ export function validateRTypeValue(
     case "geo": {
       const geo = rt.geo ?? rt.text;
       if (geo === "Geometry") {
-        if (!isPlain(value) || typeof value["type"] !== "string" || !Array.isArray(value["coordinates"])) {
+        if (!isPlain(value)) {
           push(issues, `Expected Geometry object { type, coordinates } or null.`, path);
+          return;
+        }
+        const gType = value["type"];
+        const coords = value["coordinates"];
+        const extra = Object.keys(value).some((k) => k !== "type" && k !== "coordinates");
+        if (typeof gType !== "string" || !GEO_CONCRETE.has(gType) || extra) {
+          push(issues, `Expected Geometry object { type, coordinates } with valid GeoKind.`, path);
+          return;
+        }
+        if (!isValidGeoCoords(gType, coords)) {
+          push(issues, `Invalid coordinates for Geometry(${gType}).`, childPath(path, "coordinates"));
         }
         return;
       }
-      if (!Array.isArray(value)) push(issues, `Expected array coordinates for ${geo}.`, path);
+      if (!isValidGeoCoords(geo, value)) {
+        push(issues, `Invalid coordinate structure for ${geo}.`, path);
+      }
       return;
     }
     case "array":
@@ -414,6 +630,11 @@ export function tableStandardSchema(
   tableDefColumns: readonly { readonly name: string; readonly typeText: string; readonly default?: { readonly kind: "DEFAULT" | "MATERIALIZED" | "ALIAS" } }[],
 ): StandardSchemaV1Props<any, any> {
   const defByName = new Map(tableDefColumns.map((c) => [c.name, c.default?.kind] as const));
+  const readonlyCols = new Set(
+    tableDefColumns
+      .filter((c) => c.default?.kind === "MATERIALIZED" || c.default?.kind === "ALIAS")
+      .map((c) => c.name),
+  );
   const entries = Object.entries(columns);
   const colSet = new Set(entries.map(([k]) => k));
   const buildSchema = (io: "input" | "output", opts: StandardJsonSchemaOptions): Record<string, unknown> => {
@@ -438,9 +659,14 @@ export function tableStandardSchema(
       if (!isPlain(value)) return { issues: [{ message: "Expected a plain row object." }] };
       const issues: StandardSchemaV1Issue[] = [];
       for (const k of Object.keys(value)) {
-        if (FORBIDDEN.has(k) || !colSet.has(k)) push(issues, `Unknown column "${k}".`, [k]);
+        if (FORBIDDEN.has(k) || !colSet.has(k)) {
+          push(issues, `Unknown column "${k}".`, [k]);
+        } else if (readonlyCols.has(k)) {
+          push(issues, `Column "${k}" is ${defByName.get(k)} and cannot be specified on insert.`, [k]);
+        }
       }
       for (const [name, spec] of entries) {
+        if (readonlyCols.has(name)) continue;
         const present = Object.prototype.hasOwnProperty.call(value, name) && value[name] !== undefined;
         if (!present) {
           if (!spec.rt.nullable && defByName.get(name) === undefined) push(issues, `Required column "${name}" is missing.`, [name]);

@@ -45,6 +45,7 @@ import { quote, registerSafeSourceNode, registerSourceMeta, registerSourceSettin
 import {
   convertJsonSchemaField,
   enumSpecFromStrings,
+  extractObjectProperties,
   literalSpecOf,
   tupleOrJsonObject,
   wrapNullableSpec,
@@ -2131,30 +2132,27 @@ export function fromStandardSchema<S extends Schema = DynamicSchema>(
     fail("E-TYPE", "fromStandardSchema() requires a schema object (Standard Schema v1 with jsonSchema, JSON Schema, Zod, or Valibot object schema).");
   }
   const obj = schema as Record<string, unknown>;
-  const cols: Record<string, TypeSpecImpl> = {};
+  const cols: Record<string, TypeSpecImpl> = Object.create(null) as Record<string, TypeSpecImpl>;
 
   // 1. Standard JSON Schema v1 (`~standard.jsonSchema`).
   const stdJsonSchema = tryStandardJsonSchema(obj, ioPref);
   const jsonSchema =
     stdJsonSchema ??
     ((obj["type"] === "object" && obj["properties"] && typeof obj["properties"] === "object" && !Array.isArray(obj["properties"])) ||
-    (obj["properties"] && typeof obj["properties"] === "object" && !Array.isArray(obj["properties"]))
+    (obj["properties"] && typeof obj["properties"] === "object" && !Array.isArray(obj["properties"])) ||
+    typeof obj["$ref"] === "string" ||
+    Array.isArray(obj["allOf"])
       ? obj
       : undefined);
 
   if (jsonSchema) {
-    const props = jsonSchema["properties"];
-    if (!props || typeof props !== "object" || Array.isArray(props) || Object.keys(props).length === 0) {
+    const extracted = extractObjectProperties(jsonSchema, jsonSchema, new Set());
+    if (!extracted || Object.keys(extracted.props).length === 0) {
       fail("E-TYPE", "fromStandardSchema() object JSON Schema must define a non-empty `properties` map.");
     }
-    const reqSet = new Set(
-      Array.isArray(jsonSchema["required"])
-        ? (jsonSchema["required"] as unknown[]).filter((k): k is string => typeof k === "string")
-        : [],
-    );
-    for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
-      const inner = convertJsonSchemaField(v, objectsAsJson);
-      cols[k] = reqSet.has(k) ? inner : wrapNullableSpec(inner);
+    for (const [k, v] of Object.entries(extracted.props)) {
+      const inner = convertJsonSchemaField(v, objectsAsJson, jsonSchema);
+      cols[k] = extracted.required.has(k) ? inner : wrapNullableSpec(inner);
     }
   } else {
     // 2. Zod v3/v4 object schema or Valibot object schema (no runtime dependency).
@@ -2177,6 +2175,9 @@ export function fromStandardSchema<S extends Schema = DynamicSchema>(
       );
     }
     for (const [k, v] of Object.entries(fields)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        fail("E-NAME", `fromStandardSchema() forbids column name ${JSON.stringify(k)}.`);
+      }
       const converted = convertZodOrValibotField(v, objectsAsJson);
       cols[k] = converted.nullable ? wrapNullableSpec(converted.spec) : converted.spec;
     }

@@ -711,7 +711,7 @@ test("L5, L10 [fixture]: toJsonSchema maps every ClickHouse type and draft-07 vs
   assert.deepEqual(s2020.row.properties!["dec4"], { type: "string", pattern: "^-?\\d+(?:\\.\\d{1,4})?$" });
   assert.deepEqual(s2020.row.properties!["d16"], { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", format: "date" });
   assert.deepEqual(s2020.row.properties!["dt"], { type: "string", format: "date-time" });
-  assert.deepEqual(s2020.row.properties!["fs"], { type: "string" });
+  assert.deepEqual(s2020.row.properties!["fs"], { type: "string", maxLength: 8 });
   assert.deepEqual(s2020.row.properties!["arr"], { type: "array", items: { type: "integer", minimum: -32768, maximum: 32767 } });
   assert.deepEqual(s2020.row.properties!["kv"], { type: "object", additionalProperties: { type: "number" } });
   assert.deepEqual(s2020.row.properties!["doc"], { type: "object" });
@@ -1949,7 +1949,10 @@ test("L2, L5, L10, L11 [fixture]: (#664 H-27) SemanticModel.toJsonSchema() fixes
     const emptyTables = model.toJsonSchema({ draft, policy: { allowTables: [] } });
     assertDeepFrozen(emptyTables);
     assert.deepEqual(emptyTables, toJsonSchema(model, { draft, policy: { allowTables: [] } }));
-    assert.deepEqual((emptyTables.parameters.properties as Record<string, JsonSchema>)["from"]!.enum, []);
+    const fromSchema = (emptyTables.parameters.properties as Record<string, JsonSchema>)["from"]!;
+    assert.equal(fromSchema.enum, undefined, "never emit invalid empty enum: []");
+    assert.equal(fromSchema.minLength, 1);
+    assert.equal(fromSchema.maxLength, 0);
     assert.ok(
       validateSchemaValue(emptyTables.parameters, { from: "w3d.sales", measures: ["revenue"] }, draft) !== undefined,
       "empty allowTables must reject every from table",
@@ -1960,7 +1963,10 @@ test("L2, L5, L10, L11 [fixture]: (#664 H-27) SemanticModel.toJsonSchema() fixes
       table: "w3d.sales",
       policy: { allowDimensions: ["region"], allowMeasures: ["revenue"] },
     });
-    assert.deepEqual((noTimeAllowed.parameters.properties as Record<string, JsonSchema>)["on"]!.enum, []);
+    const onSchema = (noTimeAllowed.parameters.properties as Record<string, JsonSchema>)["on"]!;
+    assert.equal(onSchema.enum, undefined, "never emit invalid empty enum: []");
+    assert.equal(onSchema.minLength, 1);
+    assert.equal(onSchema.maxLength, 0);
     assert.ok(
       validateSchemaValue(
         noTimeAllowed.parameters,

@@ -650,6 +650,20 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
           resolveCol(k, left.env, left.fallbackSourceId);
           resolveCol(k, right.env, right.fallbackSourceId);
         }
+        const knownAtProv = node.knownAt
+          ? [
+              node.knownAt[0],
+              resolveCol(node.knownAt[0], left.env, left.fallbackSourceId),
+              resolveCol(node.knownAt[1], right.env, right.fallbackSourceId),
+            ] as const
+          : undefined;
+        const recordedAtProv = node.recordedAt
+          ? [
+              node.recordedAt[0],
+              resolveCol(node.recordedAt[0], left.env, left.fallbackSourceId),
+              resolveCol(node.recordedAt[1], right.env, right.fallbackSourceId),
+            ] as const
+          : undefined;
         for (const pred of node.where) {
           const refs = resolveExpr(pred, left.env, left.fallbackSourceId, emptyVars, new Set(), {
             left: left.env,
@@ -673,7 +687,7 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
         }));
         const sourceIds = new Set([...left.sourceIds, ...right.sourceIds]);
         if (node.how === "semi" || node.how === "anti") {
-          return { env: cloneEnv(left.env), sourceIds: left.sourceIds, fallbackSourceId: left.fallbackSourceId };
+          return { env: cloneEnv(left.env), sourceIds, fallbackSourceId: left.fallbackSourceId };
         }
         const env = cloneEnv(left.env);
         for (const [colName, prov] of right.env) {
@@ -686,6 +700,14 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
           const targetName = env.has(colName) ? `${colName}${node.rightSuffix}` : colName;
           env.set(targetName, [...prov]);
         }
+        if (knownAtProv) {
+          const [lCol, lProv, rProv] = knownAtProv;
+          env.set(lCol, [...(env.get(lCol) ?? lProv), ...rProv]);
+        }
+        if (recordedAtProv) {
+          const [lCol, lProv, rProv] = recordedAtProv;
+          env.set(lCol, [...(env.get(lCol) ?? lProv), ...rProv]);
+        }
         return { env, sourceIds };
       }
       case "asofJoin": {
@@ -696,10 +718,28 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
           resolveCol(k, left.env, left.fallbackSourceId);
           resolveCol(k, right.env, right.fallbackSourceId);
         }
-        resolveCol(node.time[0], left.env, left.fallbackSourceId);
-        resolveCol(node.time[1], right.env, right.fallbackSourceId);
+        const leftTimeProv = resolveCol(node.time[0], left.env, left.fallbackSourceId);
+        const rightTimeProv = resolveCol(node.time[1], right.env, right.fallbackSourceId);
+        if (node.recordedAt) {
+          resolveCol(node.recordedAt.right, right.env, right.fallbackSourceId);
+          if ("left" in node.recordedAt) {
+            resolveCol(node.recordedAt.left, left.env, left.fallbackSourceId);
+          } else {
+            resolveExpr(node.recordedAt.cutoff, left.env, left.fallbackSourceId, emptyVars, new Set());
+          }
+        }
         if (node.tieBreak !== "unique") {
           resolveSortKeys(node.tieBreak, right.env, right.fallbackSourceId, emptyVars, new Set());
+        }
+        let validateProv: ColumnProvenance[] | undefined;
+        if (node.validate) {
+          const validRefs = resolveExpr(node.validate.valid, left.env, left.fallbackSourceId, emptyVars, new Set(), {
+            left: left.env,
+            right: right.env,
+            leftFb: left.fallbackSourceId,
+            rightFb: right.fallbackSourceId,
+          });
+          validateProv = withTransform([...leftTimeProv, ...rightTimeProv, ...validRefs], "asofValidate");
         }
         state.joins.push(Object.freeze({
           kind: "asofJoin",
@@ -717,7 +757,7 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
           env.set(targetName, [...prov]);
         }
         if (node.validate) {
-          env.set(node.validate.statusAs, []);
+          env.set(node.validate.statusAs, validateProv!);
         }
         return { env, sourceIds: new Set([...left.sourceIds, ...right.sourceIds]) };
       }
@@ -727,10 +767,26 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
         const sourceIds = new Set<string>();
         for (const part of parts) {
           for (const id of part.sourceIds) sourceIds.add(id);
-          for (const [colName, prov] of part.env) {
-            const cur = env.get(colName) ?? [];
-            cur.push(...prov);
-            env.set(colName, cur);
+        }
+        if (node.byName) {
+          for (const part of parts) {
+            for (const [colName, prov] of part.env) {
+              const cur = env.get(colName) ?? [];
+              cur.push(...prov);
+              env.set(colName, cur);
+            }
+          }
+        } else {
+          // Positional union: output column names come from parts[0]; align each branch by column position.
+          const firstNames = [...(parts[0]?.env.keys() ?? [])];
+          for (const part of parts) {
+            const entries = [...part.env.entries()];
+            for (let i = 0; i < entries.length; i++) {
+              const outName = i < firstNames.length ? firstNames[i]! : entries[i]![0];
+              const cur = env.get(outName) ?? [];
+              cur.push(...entries[i]![1]);
+              env.set(outName, cur);
+            }
           }
         }
         return { env, sourceIds };
@@ -772,8 +828,18 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
 function outputSchemaOf(extracted: ExtractedInput, lineage: PlanLineage): Map<string, string> {
   const map = new Map<string, string>();
   if (extracted.frame) {
+    const idSchemes = new Map<string, string>();
+    for (const [col, spec] of extracted.frame.roles().roles.identifiers ?? []) {
+      if ("scheme" in spec && typeof spec.scheme === "string") idSchemes.set(col, spec.scheme);
+    }
     for (const c of extracted.frame.cols) {
-      map.set(c.name, c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text);
+      const base = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
+      if (c.rt.kind === "h3") {
+        map.set(c.name, c.rt.nullable ? "Nullable(H3Index)" : "H3Index");
+      } else {
+        const brand = c.rt.brand ?? idSchemes.get(c.name);
+        map.set(c.name, brand ? `${base}[brand=${brand}]` : base);
+      }
     }
     return map;
   }
@@ -787,7 +853,9 @@ function topSortOrder(root: PlanNode): readonly string[] {
   let cur: PlanNode | undefined = root;
   while (cur) {
     if (cur.kind === "sort") {
-      return Object.freeze(cur.keys.map((k) => `${formatExprCompact(k.expr)} ${k.dir} nulls ${k.nulls}`));
+      return Object.freeze(
+        cur.keys.map((k) => `${formatExprCompact(k.expr)} ${k.dir} nulls ${k.nulls}${k.collate !== undefined ? ` collate ${k.collate}` : ""}`),
+      );
     }
     if (cur.kind === "limit" || cur.kind === "annotate" || cur.kind === "expect") {
       cur = cur.source;
@@ -852,10 +920,10 @@ export function planDiff(before: LineageInput, after: LineageInput): PlanDiffRes
   const changedSources = diffMultiset(sourcesBefore, sourcesAfter);
 
   let classification: PlanDiffClassification;
-  if (!hashChanged) {
-    classification = "identical";
-  } else if (removedColumns.length > 0 || changedTypes.length > 0) {
+  if (removedColumns.length > 0 || changedTypes.length > 0) {
     classification = "breaking";
+  } else if (!hashChanged && addedColumns.length === 0) {
+    classification = "identical";
   } else {
     classification = "non-breaking";
   }
@@ -967,16 +1035,31 @@ async function runDiffQueryRows(
     return rows;
   }
   const obj = conn as TableDiffConnection;
+  const finalSql = params.length > 0 ? inlineSqlParams(sql, params as never) : sql;
+  const extractRows = async (res: unknown): Promise<Record<string, unknown>[] | undefined> => {
+    let val: unknown = res;
+    if (val !== null && typeof val === "object") {
+      const maybe = val as { json?: unknown; text?: unknown };
+      if (typeof maybe.json === "function") val = await (maybe.json as () => unknown)();
+      else if (typeof maybe.text === "function") val = await (maybe.text as () => unknown)();
+    }
+    if (typeof val === "string") {
+      if (val.trim().length === 0) return [];
+      return ((JSON.parse(val) as { data?: Record<string, unknown>[] }).data) ?? [];
+    }
+    if (val && typeof val === "object" && "data" in val && Array.isArray((val as { data?: unknown }).data)) {
+      return (val as { data: Record<string, unknown>[] }).data;
+    }
+    if (Array.isArray(val)) return val as Record<string, unknown>[];
+    return undefined;
+  };
   if (typeof obj.queryAsync === "function") {
-    const res = await obj.queryAsync(sql, { format: "JSON" });
-    if (typeof res === "string") return ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data) ?? [];
-    if (res && typeof res === "object" && "data" in res) return (res as { data: Record<string, unknown>[] }).data;
-    if (Array.isArray(res)) return res as Record<string, unknown>[];
+    const rows = await extractRows(await obj.queryAsync(finalSql, { format: "JSON" }));
+    if (rows !== undefined) return rows;
   }
   if (typeof obj.query === "function") {
-    const res = await obj.query(sql, "JSON");
-    if (typeof res === "string") return ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data) ?? [];
-    if (Array.isArray(res)) return res as Record<string, unknown>[];
+    const rows = await extractRows(await obj.query(finalSql, "JSON"));
+    if (rows !== undefined) return rows;
   }
   return fail("E-CAPABILITY", "tableDiff() requires a live Connection, Transport, or queryable session.");
 }
@@ -1055,7 +1138,8 @@ async function resolveCommonColumns(
 ): Promise<readonly string[]> {
   const describe = async (side: { readonly sql: string; readonly cols?: readonly string[]; readonly isTable: boolean }): Promise<readonly string[]> => {
     if (side.cols) return side.cols;
-    const rows = await runDiffQueryRows(conn, `DESCRIBE TABLE ${side.sql}`, [], signal);
+    const describeSql = side.isTable ? `DESCRIBE TABLE ${side.sql}` : `DESCRIBE ${side.sql}`;
+    const rows = await runDiffQueryRows(conn, describeSql, [], signal);
     return rows.map((r) => String(r["name"] ?? "")).filter(Boolean);
   };
   const keySet = new Set(keys);
@@ -1115,13 +1199,18 @@ export async function tableDiff(
   }
 
   const keySelect = keys.map((k) => `${quote(k)} AS ${quote(k)}`).join(", ");
+  const keyPartition = keys.map((k) => quote(k)).join(", ");
   const hashExpr = compareCols.length > 0
     ? `cityHash64(tuple(${compareCols.map((c) => quote(c)).join(", ")}))`
     : "toUInt64(0)";
-  const joinOn = keys.map((k) => `\`_chdf_ls\`.${quote(k)} <=> \`_chdf_rs\`.${quote(k)}`).join(" AND ");
+  const occExpr = `row_number() OVER (PARTITION BY ${keyPartition} ORDER BY ${hashExpr}) AS \`_chdf_occ\``;
+  const joinOn = [
+    ...keys.map((k) => `\`_chdf_ls\`.${quote(k)} <=> \`_chdf_rs\`.${quote(k)}`),
+    "`_chdf_ls`.`_chdf_occ` = `_chdf_rs`.`_chdf_occ`",
+  ].join(" AND ");
   const fromClause =
-    `FROM (SELECT ${keySelect}, toUInt8(1) AS \`_chdf_l\`, ${hashExpr} AS \`_chdf_hl\` FROM ${leftSide.sql}) AS \`_chdf_ls\`\n` +
-    `FULL OUTER JOIN (SELECT ${keySelect}, toUInt8(1) AS \`_chdf_r\`, ${hashExpr} AS \`_chdf_hr\` FROM ${rightSide.sql}) AS \`_chdf_rs\`\n` +
+    `FROM (SELECT ${keySelect}, toUInt8(1) AS \`_chdf_l\`, ${hashExpr} AS \`_chdf_hl\`, ${occExpr} FROM ${leftSide.sql}) AS \`_chdf_ls\`\n` +
+    `FULL OUTER JOIN (SELECT ${keySelect}, toUInt8(1) AS \`_chdf_r\`, ${hashExpr} AS \`_chdf_hr\`, ${occExpr} FROM ${rightSide.sql}) AS \`_chdf_rs\`\n` +
     `ON ${joinOn}`;
 
   const sql =

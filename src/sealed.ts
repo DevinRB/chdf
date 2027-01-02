@@ -68,6 +68,7 @@ import {
   civilDate,
   daysFromCivil,
   formatDecimal,
+  formatDtype,
   geoWireDtype,
   IPV4_RE,
   isDateValue,
@@ -2137,27 +2138,9 @@ function buildSealedClientCommon(
             }
             const dtype = parseDtype(p.type);
             const what = `Parameter ${JSON.stringify(p.name)}`;
-            if (p.many || dtype.kind === "array") {
-              if (!Array.isArray(val)) {
-                issues.push({ message: `${what} (${p.type}) expects an array.`, path: [p.name] });
-                continue;
-              }
-              const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
-              const itemText = /^Array\((.*)\)$/.exec(p.type)?.[1] ?? p.type;
-              for (let i = 0; i < val.length; i++) {
-                try {
-                  canonicalScalar(val[i], itemDtype, itemText, what);
-                } catch (err) {
-                  issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name, i] });
-                }
-              }
-            } else {
-              try {
-                canonicalScalar(val, dtype, p.type, what);
-              } catch (err) {
-                issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name] });
-              }
-            }
+            const effectiveDtype: ChDtype = p.many && dtype.kind !== "array" ? { kind: "array", item: dtype } : dtype;
+            const effectiveType = p.many && dtype.kind !== "array" ? `Array(${p.type})` : p.type;
+            validateParamValue(effectiveDtype, effectiveType, val, what, [p.name], issues);
           }
           return issues.length ? { issues } : { value: raw };
         },
@@ -2169,6 +2152,149 @@ function buildSealedClientCommon(
       return schemaObj;
     }),
   };
+}
+
+const PARAM_SIGNED_INT_RE = /^-?\d+$/;
+const PARAM_UNSIGNED_INT_RE = /^\d+$/;
+const PARAM_GEO_CONCRETE = /* @__PURE__ */ new Set([
+  "Point",
+  "Ring",
+  "LineString",
+  "MultiPoint",
+  "MultiLineString",
+  "Polygon",
+  "MultiPolygon",
+]);
+
+function validateParamValue(
+  dtype: ChDtype,
+  typeStr: string,
+  val: unknown,
+  what: string,
+  path: readonly PropertyKey[],
+  issues: StandardSchemaV1Issue[],
+): void {
+  const { inner: d, nullable } = unwrapScalarDtype(dtype);
+  if (val === null) {
+    if (!nullable && !(d.kind === "geo" && d.geo === "Geometry")) {
+      issues.push({ message: `${what} (${typeStr}) is not Nullable.`, path });
+    }
+    return;
+  }
+  switch (d.kind) {
+    case "array": {
+      if (!Array.isArray(val)) {
+        issues.push({ message: `${what} (${typeStr}) expects an array.`, path });
+        return;
+      }
+      const innerText = formatDtype(d.item);
+      for (let i = 0; i < val.length; i++) {
+        validateParamValue(d.item, innerText, val[i], what, [...path, i], issues);
+      }
+      return;
+    }
+    case "tuple": {
+      const hasNames = d.elements.length > 0 && d.elements.every((e) => typeof e.name === "string");
+      if (hasNames && isPlain(val)) {
+        const expected = new Set<string>(d.elements.map((e) => e.name!));
+        for (const k of Object.keys(val)) {
+          if (FORBIDDEN_KEYS.has(k) || !expected.has(k)) {
+            issues.push({ message: `${what} (${typeStr}) has unexpected tuple field ${JSON.stringify(k)}.`, path: [...path, k] });
+          }
+        }
+        for (const el of d.elements) {
+          const k = el.name!;
+          if (!Object.prototype.hasOwnProperty.call(val, k)) {
+            issues.push({ message: `${what} (${typeStr}) is missing tuple field ${JSON.stringify(k)}.`, path: [...path, k] });
+          } else {
+            validateParamValue(el.dtype, formatDtype(el.dtype), val[k], what, [...path, k], issues);
+          }
+        }
+        return;
+      }
+      if (!Array.isArray(val) || val.length !== d.elements.length) {
+        issues.push({ message: `${what} (${typeStr}) expects a tuple of length ${d.elements.length}.`, path });
+        return;
+      }
+      for (let i = 0; i < d.elements.length; i++) {
+        const el = d.elements[i]!;
+        validateParamValue(el.dtype, formatDtype(el.dtype), val[i], what, [...path, i], issues);
+      }
+      return;
+    }
+    case "map": {
+      const kText = formatDtype(d.key);
+      const vText = formatDtype(d.value);
+      if (val instanceof Map) {
+        for (const [k, v] of val.entries()) {
+          const kp = [...path, String(k)];
+          validateParamValue(d.key, kText, k, what, kp, issues);
+          validateParamValue(d.value, vText, v, what, kp, issues);
+        }
+        return;
+      }
+      if (!isPlain(val)) {
+        issues.push({ message: `${what} (${typeStr}) expects a Map or plain object.`, path });
+        return;
+      }
+      for (const [k, v] of Object.entries(val)) {
+        const kp = [...path, k];
+        validateParamValue(d.key, kText, k, what, kp, issues);
+        validateParamValue(d.value, vText, v, what, kp, issues);
+      }
+      return;
+    }
+    case "geo": {
+      if (d.geo === "Geometry") {
+        if (!isPlain(val)) {
+          issues.push({ message: `${what} (${typeStr}) expects a Geometry object { type, coordinates } or null.`, path });
+          return;
+        }
+        const gType = val["type"];
+        const extra = Object.keys(val).some((k) => k !== "type" && k !== "coordinates");
+        if (typeof gType !== "string" || !PARAM_GEO_CONCRETE.has(gType) || extra) {
+          issues.push({ message: `${what} (${typeStr}) expects a valid Geometry type and coordinates.`, path });
+          return;
+        }
+        const wire = geoWireDtype(gType as Exclude<typeof d.geo, "Geometry">);
+        validateParamValue(wire, formatDtype(wire), val["coordinates"], what, [...path, "coordinates"], issues);
+        return;
+      }
+      const wire = geoWireDtype(d.geo);
+      validateParamValue(wire, formatDtype(wire), val, what, path, issues);
+      return;
+    }
+    case "json":
+      if (!isPlain(val)) issues.push({ message: `${what} (${typeStr}) expects a plain JSON object.`, path });
+      return;
+    case "int": {
+      let n: bigint;
+      if (typeof val === "bigint") n = val;
+      else if (typeof val === "number") {
+        if (!Number.isSafeInteger(val)) {
+          issues.push({ message: `${what} expects an integer for ${typeStr}, not ${String(val)} (S23).`, path });
+          return;
+        }
+        n = BigInt(val);
+      } else if (d.bits >= 64 && typeof val === "string" && (d.signed ? PARAM_SIGNED_INT_RE.test(val) : PARAM_UNSIGNED_INT_RE.test(val))) {
+        n = BigInt(val);
+      } else {
+        issues.push({ message: `${what} expects an integer for ${typeStr}, not ${typeof val}.`, path });
+        return;
+      }
+      const [lo, hi] = INT_BOUNDS[`${d.signed ? "s" : "u"}${d.bits}`]!;
+      if (n < lo || n > hi) {
+        issues.push({ message: `${what}: ${n} is out of range for ${typeStr}.`, path });
+      }
+      return;
+    }
+    default:
+      try {
+        canonicalScalar(val, dtype, typeStr, what);
+      } catch (err) {
+        issues.push({ message: err instanceof Error ? err.message : String(err), path });
+      }
+  }
 }
 
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */

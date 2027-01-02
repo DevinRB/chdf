@@ -87,6 +87,7 @@ import {
   type IncrementalizationOptions,
   type IncrementalizationPlan,
   type IncrementalizationPreference,
+  type IncrementalizationRoute,
   type InferredLateness,
   type StatefulFeature,
 } from "./incremental.ts";
@@ -113,6 +114,7 @@ export type {
   IncrementalizationOptions,
   IncrementalizationPlan,
   IncrementalizationPreference,
+  IncrementalizationRoute,
   InferredLateness,
   LineageAggregationRef,
   LineageFilterRef,
