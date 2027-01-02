@@ -1056,7 +1056,8 @@ export class Fr {
       const srcFacts = this.#facts.verb > 0 ? Object.freeze({ ...this.#facts, verb: this.#facts.verb - 1 }) : this.#facts;
       const src = new Fr(sortNode.source, this.cols, this.#sources, this.#bindings, this.c, this.#cache, srcFacts, this.#proof, this.#exec, this.#dicts, srcOrigin);
       const filtered = src.filter(pred);
-      return filtered.#make({ kind: "sort", source: filtered.node, keys: sortNode.keys }, filtered.cols, [], undefined, undefined, this.#groupOrigin);
+      const nextOrigin = this.#groupOrigin ? Object.freeze({ ...this.#groupOrigin, detail: filtered }) : undefined;
+      return filtered.#make({ kind: "sort", source: filtered.node, keys: sortNode.keys }, filtered.cols, [], undefined, undefined, nextOrigin);
     });
   }
 

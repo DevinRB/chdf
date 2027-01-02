@@ -200,6 +200,48 @@ export function dispatchJoinLocal<T extends { join: Function; semiJoin: Function
     : target.join(right, { ...rest, on, how: h });
 }
 
+/** Validate `LocalFrame.joinLocal()` options (`name`, `maxExternalRows`, `maxExternalBytes`, redundant `schema`) with `Frame` parity. */
+export function resolveLocalJoinInput(
+  data: unknown,
+  opts: Record<string, unknown>,
+  existing: { collect(): { readonly numRows: number } } | undefined,
+): unknown {
+  if (opts["name"] !== undefined) validateExternalTableName(opts["name"]);
+  const maxR = opts["maxExternalRows"] === undefined ? undefined : validateExternalCap(opts["maxExternalRows"], "maxExternalRows");
+  const maxB = opts["maxExternalBytes"] === undefined ? undefined : validateExternalCap(opts["maxExternalBytes"], "maxExternalBytes");
+  const isExtFrame = isFrame(data) && Boolean(getExternalTableNode((data as Fr).node));
+  if ((existing || isResultTable(data) || isExtFrame) && opts["schema"] !== undefined) {
+    fail("E-TYPE", "Cannot override schema for a Table or LocalFrame.");
+  }
+  if (maxB !== undefined) {
+    const ext = buildExternalTable(
+      opts["name"] as string | undefined,
+      data,
+      opts["schema"] as SchemaSpec | undefined,
+      { maxExternalBytes: maxB, ...(maxR !== undefined ? { maxExternalRows: maxR } : {}) },
+    );
+    return existing ? undefined : localFrameData(ext)!.run();
+  }
+  if (isExtFrame) {
+    const tbl = localFrameData(data)!.run() as { readonly numRows: number };
+    if (maxR !== undefined && tbl.numRows > maxR) {
+      fail("E-BUDGET", `External table exceeds maxExternalRows (${tbl.numRows} > ${maxR}).`);
+    }
+    return tbl;
+  }
+  if (maxR !== undefined) {
+    const n = Array.isArray(data)
+      ? data.length
+      : isResultTable(data)
+        ? data.numRows
+        : existing
+          ? existing.collect().numRows
+          : -1;
+    if (n > maxR) fail("E-BUDGET", `External table exceeds maxExternalRows (${n} > ${maxR}).`);
+  }
+  return undefined;
+}
+
 /** Fluent `frame.joinLocal(localData, on, options?)` over an external table frame (ADR 0247). */
 export const joinLocalImpl = (frame: Fr, localData: unknown, on: unknown, rawOpts?: unknown): Fr =>
   dispatchJoinLocal(frame, localData, on, rawOpts, (d, o) =>

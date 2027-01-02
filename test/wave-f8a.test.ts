@@ -389,6 +389,7 @@ describe("Wave F8a: Databricks-style cardinality & fanout-safe 1:m / multi-fact 
     {
       sales: {
         orders: {
+          unique: [["order_id"]],
           measures: { revenue: (r) => r.amount.sum() },
           relations: {
             lines: { to: "order_lines", on: { order_id: "order_id" }, cardinality: "1:m" },
@@ -750,6 +751,7 @@ if (ENGINE_URL) {
         {
           [dbName]: {
             orders: {
+              unique: [["order_id"]],
               measures: { revenue: (r: any) => r.order_amount.sum() },
               relations: {
                 lines: { to: "order_lines", on: { order_id: "order_id" }, cardinality: "1:m" },

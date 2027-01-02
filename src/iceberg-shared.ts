@@ -70,6 +70,113 @@ function encodeRfc3986(str: string): string {
   return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+/** Normalize one URL path segment to single RFC-3986 encoding without throwing on literal `%`. */
+function normalizeCanonicalSegment(seg: string): string {
+  try {
+    return encodeRfc3986(decodeURIComponent(seg));
+  } catch {
+    return seg.replace(/%[0-9A-Fa-f]{2}|[^A-Za-z0-9._~-]/g, (m) =>
+      m.length === 3 && m[0] === "%" ? m.toUpperCase() : encodeRfc3986(m),
+    );
+  }
+}
+
+/** Encode an Iceberg REST catalog `{prefix}` (including AWS S3 Tables ARNs containing `:` and `/`). */
+export function encodeIcebergRestPrefix(rawPrefix: string): string {
+  const trimmed = rawPrefix.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return "";
+  if (/^arn:/i.test(trimmed)) return encodeURIComponent(trimmed);
+  return trimmed
+    .split("/")
+    .map((seg) => normalizeCanonicalSegment(seg))
+    .join("/");
+}
+
+/** Translate `s3://` / `s3a://` URIs into HTTP(S) URLs using optional custom endpoint and region. */
+export function translateIcebergS3Url(url: string, s3Endpoint?: string, s3Region?: string): string {
+  const m = /^s3a?:\/\/([^/]+)(?:\/(.*))?$/i.exec(url);
+  if (!m) return url;
+  const bucket = m[1]!;
+  const key = m[2] ?? "";
+  if (s3Endpoint) {
+    const base = s3Endpoint.replace(/\/+$/, "");
+    return key ? `${base}/${bucket}/${key}` : `${base}/${bucket}`;
+  }
+  const host = s3Region ? `${bucket}.s3.${s3Region}.amazonaws.com` : `${bucket}.s3.amazonaws.com`;
+  return key ? `https://${host}/${key}` : `https://${host}`;
+}
+
+export interface IcebergStorageCredentialEntry {
+  readonly prefix?: string;
+  readonly config?: Readonly<Record<string, string>>;
+}
+
+export interface ResolvedIcebergStorageHints {
+  readonly mergedConfig: Readonly<Record<string, string>>;
+  readonly s3Endpoint?: string;
+  readonly s3Region?: string;
+  readonly vendedSigV4?: Extract<IcebergRestAuth, { readonly kind: "sigv4" }>;
+}
+
+/**
+ * Merge Iceberg REST `/v1/config` (`defaults` < `overrides`), table `config`, and longest-prefix
+ * `storage-credentials` into effective S3 endpoint, region, and optional vended SigV4 credentials.
+ */
+export function resolveIcebergStorageHints(
+  catalogConfig: { readonly defaults?: Readonly<Record<string, string>>; readonly overrides?: Readonly<Record<string, string>> } | undefined,
+  tableConfig: Readonly<Record<string, string>> | undefined,
+  storageCredentials: readonly IcebergStorageCredentialEntry[] | undefined,
+  tableLocation: string | undefined,
+): ResolvedIcebergStorageHints {
+  const merged: Record<string, string> = Object.create(null) as Record<string, string>;
+  const apply = (rec: Readonly<Record<string, string>> | undefined): void => {
+    if (!rec || typeof rec !== "object") return;
+    for (const [k, v] of Object.entries(rec)) {
+      if (typeof v === "string") merged[k] = v;
+    }
+  };
+  apply(catalogConfig?.defaults);
+  apply(catalogConfig?.overrides);
+  apply(tableConfig);
+  if (Array.isArray(storageCredentials) && storageCredentials.length > 0) {
+    let best: IcebergStorageCredentialEntry | undefined;
+    let bestLen = -1;
+    const loc = tableLocation ?? "";
+    for (const entry of storageCredentials) {
+      if (!entry || typeof entry !== "object") continue;
+      const pfx = typeof entry.prefix === "string" ? entry.prefix : "";
+      if (pfx && loc && loc.startsWith(pfx) && pfx.length > bestLen) {
+        best = entry;
+        bestLen = pfx.length;
+      }
+    }
+    if (!best) best = storageCredentials.find((e) => e && typeof e === "object" && e.config);
+    apply(best?.config);
+  }
+  const s3Endpoint = merged["s3.endpoint"] || undefined;
+  const s3Region = merged["client.region"] || merged["s3.region"] || merged["s3.signing-region"] || undefined;
+  const ak = merged["s3.access-key-id"];
+  const sk = merged["s3.secret-access-key"];
+  const tok = merged["s3.session-token"];
+  const vendedSigV4: Extract<IcebergRestAuth, { readonly kind: "sigv4" }> | undefined =
+    ak && sk
+      ? {
+          kind: "sigv4",
+          accessKeyId: ak,
+          secretAccessKey: sk,
+          ...(tok ? { sessionToken: tok } : {}),
+          region: s3Region ?? "us-east-1",
+          service: "s3",
+        }
+      : undefined;
+  return {
+    mergedConfig: merged,
+    ...(s3Endpoint ? { s3Endpoint } : {}),
+    ...(s3Region ? { s3Region } : {}),
+    ...(vendedSigV4 ? { vendedSigV4 } : {}),
+  };
+}
+
 /**
  * Sign an HTTP request with AWS Signature Version 4 using WebCrypto (`crypto.subtle`).
  * Pure edge/browser implementation with zero Node or AWS SDK dependencies.
@@ -91,10 +198,13 @@ export async function signAwsSigV4(
   const { amzDate, dateStamp } = formatAmzDate(now);
   const payloadHash = await webSha256Hex(body);
 
+  // Strip any stale Authorization / security token before canonicalizing signed headers.
+  headers.delete("authorization");
   headers.set("host", parsed.host);
   headers.set("x-amz-date", amzDate);
   headers.set("x-amz-content-sha256", payloadHash);
   if (auth.sessionToken) headers.set("x-amz-security-token", auth.sessionToken);
+  else headers.delete("x-amz-security-token");
 
   const canonicalHeadersList: [string, string][] = [];
   headers.forEach((val, key) => {
@@ -104,9 +214,13 @@ export async function signAwsSigV4(
   const canonicalHeaders = canonicalHeadersList.map(([k, v]) => `${k}:${v}\n`).join("");
   const signedHeaders = canonicalHeadersList.map(([k]) => k).join(";");
 
+  // Per AWS SigV4 spec: S3 single-encodes path segments; all other services (s3tables, execute-api, glue, ...) double-encode.
   const canonicalUri = parsed.pathname
     .split("/")
-    .map((seg) => encodeRfc3986(decodeURIComponent(seg)))
+    .map((seg) => {
+      const single = normalizeCanonicalSegment(seg);
+      return service === "s3" ? single : encodeRfc3986(single);
+    })
     .join("/");
 
   const queryPairs: [string, string][] = [];

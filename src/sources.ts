@@ -50,12 +50,17 @@ import {
   wrapNullableSpec,
 } from "./from-standard-schema.ts";
 import { tryStandardJsonSchema } from "./standard-schema.ts";
+import { gunzipSync } from "./compress.ts";
 import {
+  encodeIcebergRestPrefix,
   mapIcebergType,
+  resolveIcebergStorageHints,
   resolveOAuth2Token,
   signAwsSigV4,
+  translateIcebergS3Url,
   type IcebergField,
   type IcebergRestAuth,
+  type IcebergStorageCredentialEntry,
 } from "./iceberg-shared.ts";
 import { isPlainObject } from "./takes.ts";
 import { enumOf, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
@@ -2252,15 +2257,21 @@ export function basinCatalogDDL(options: BasinCatalogDDLOptions): string {
       `    warehouse = ${sqlQuote(warehouse, "warehouse")};`,
     ].join("\n");
   }
+  const settingsLines = [
+    "    catalog_type = 'rest',",
+    `    warehouse = ${sqlQuote(warehouse, "warehouse")}`,
+  ];
   if (opts.token !== undefined) {
-    args.push(sqlQuote(opts.token, "token"));
+    const cleanToken = checkCleanText(opts.token, "token");
+    settingsLines[settingsLines.length - 1] += ",";
+    settingsLines.push(`    auth_header = ${sqlQuote(`Authorization: Bearer ${cleanToken}`, "token")}`);
   }
+  settingsLines[settingsLines.length - 1] += ";";
   return [
     `CREATE DATABASE ${db}`,
-    `ENGINE = DataLakeCatalog(${args.join(", ")})`,
+    `ENGINE = DataLakeCatalog(${args[0]})`,
     "SETTINGS",
-    "    catalog_type = 'rest',",
-    `    warehouse = ${sqlQuote(warehouse, "warehouse")};`,
+    ...settingsLines,
   ].join("\n");
 }
 
@@ -2374,9 +2385,14 @@ export async function pullIcebergRestCatalog(options: PullIcebergRestOptions): P
     bearerToken = await resolveOAuth2Token(auth, rawUrl, fetchFn, opts.signal);
   }
 
-  const getJson = async (endpointUrl: string, allow404 = false): Promise<unknown> => {
+  const getJson = async (endpointUrl: string, allow404 = false, extraHeaders?: Readonly<Record<string, string>>): Promise<unknown> => {
     const headers = new Headers(opts.headers);
     headers.set("accept", "application/json");
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (!headers.has(k)) headers.set(k, v);
+      }
+    }
     if (bearerToken) headers.set("authorization", `Bearer ${bearerToken}`);
     if (auth.kind === "sigv4") {
       await signAwsSigV4("GET", endpointUrl, headers, "", auth, now);
@@ -2392,7 +2408,31 @@ export async function pullIcebergRestCatalog(options: PullIcebergRestOptions): P
     return res.json();
   };
 
-  // 1. GET /v1/config (discover optional prefix)
+  const paginateRest = async <T>(
+    baseUrl: string,
+    extract: (resp: Record<string, unknown>) => readonly T[] | undefined,
+    allow404 = false,
+  ): Promise<T[]> => {
+    const out: T[] = [];
+    const seenTokens = new Set<string>();
+    let pageToken: string | undefined;
+    for (;;) {
+      const url = pageToken
+        ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(pageToken)}`
+        : baseUrl;
+      const resp = (await getJson(url, allow404)) as Record<string, unknown> | undefined;
+      if (!resp || typeof resp !== "object") break;
+      const batch = extract(resp);
+      if (Array.isArray(batch)) out.push(...batch);
+      const next = resp["next-page-token"];
+      if (typeof next !== "string" || !next || seenTokens.has(next)) break;
+      seenTokens.add(next);
+      pageToken = next;
+    }
+    return out;
+  };
+
+  // 1. GET /v1/config (discover optional prefix and S3 storage hints)
   const configUrl = opts.warehouse !== undefined
     ? `${rawUrl}/v1/config?warehouse=${encodeURIComponent(opts.warehouse)}`
     : `${rawUrl}/v1/config`;
@@ -2400,44 +2440,126 @@ export async function pullIcebergRestCatalog(options: PullIcebergRestOptions): P
     | { readonly defaults?: Readonly<Record<string, string>>; readonly overrides?: Readonly<Record<string, string>> }
     | undefined;
   const rawPrefix = opts.prefix ?? configResp?.overrides?.["prefix"] ?? configResp?.defaults?.["prefix"] ?? "";
-  const cleanPrefix = rawPrefix.replace(/^\/+|\/+$/g, "");
+  const cleanPrefix = encodeIcebergRestPrefix(rawPrefix);
   const apiBase = cleanPrefix ? `${rawUrl}/v1/${cleanPrefix}` : `${rawUrl}/v1`;
 
-  // 2. GET /v1/{prefix}/namespaces
-  const nsResp = (await getJson(`${apiBase}/namespaces`)) as { readonly namespaces?: readonly (readonly string[])[] } | undefined;
-  const allNamespaces: readonly (readonly string[])[] = Array.isArray(nsResp?.namespaces) ? nsResp.namespaces : [];
+  // 2. GET /v1/{prefix}/namespaces (with next-page-token pagination & ?parent= nested discovery)
+  const seenNs = new Set<string>();
+  const allNamespaces: (readonly string[])[] = [];
+  const addNs = (ns: readonly string[]): boolean => {
+    if (!Array.isArray(ns) || ns.length === 0) return false;
+    const key = ns.join("\x1f");
+    if (seenNs.has(key)) return false;
+    seenNs.add(key);
+    allNamespaces.push(ns);
+    return true;
+  };
+  const topNamespaces = await paginateRest(
+    `${apiBase}/namespaces`,
+    (r) => r["namespaces"] as readonly (readonly string[])[] | undefined,
+  );
+  for (const ns of topNamespaces) addNs(ns);
+
   const filterSet = opts.namespaces && opts.namespaces.length > 0 ? new Set(opts.namespaces) : undefined;
+  if (filterSet) {
+    // Only probe ?parent= for requested dotted namespaces not already present in top-level results.
+    const foundLabels = new Set(allNamespaces.map((ns) => ns.join(".")));
+    const queriedParents = new Set<string>();
+    for (const wanted of filterSet) {
+      if (foundLabels.has(wanted) || !wanted.includes(".")) continue;
+      const segs = wanted.split(".");
+      for (let depth = 1; depth < segs.length; depth++) {
+        const parentKey = segs.slice(0, depth).join("\x1f");
+        if (queriedParents.has(parentKey)) continue;
+        queriedParents.add(parentKey);
+        const children = await paginateRest(
+          `${apiBase}/namespaces?parent=${encodeURIComponent(parentKey)}`,
+          (r) => r["namespaces"] as readonly (readonly string[])[] | undefined,
+          true,
+        );
+        for (const ch of children) {
+          if (addNs(ch)) foundLabels.add(ch.join("."));
+        }
+      }
+    }
+  } else {
+    // BFS nested namespaces via ?parent= (cycle-guarded so flat catalogs terminate cleanly).
+    for (let idx = 0; idx < allNamespaces.length; idx++) {
+      const parentParts = allNamespaces[idx]!;
+      const parentKey = encodeURIComponent(parentParts.join("\x1f"));
+      const children = await paginateRest(
+        `${apiBase}/namespaces?parent=${parentKey}`,
+        (r) => r["namespaces"] as readonly (readonly string[])[] | undefined,
+        true,
+      );
+      for (const ch of children) addNs(ch);
+    }
+  }
+
   const selectedNamespaces = filterSet
     ? allNamespaces.filter((ns) => filterSet.has(ns.join(".")))
     : allNamespaces;
+
+  type RestTableMeta = {
+    readonly location?: string;
+    readonly "current-schema-id"?: number;
+    readonly schema?: { readonly fields?: readonly IcebergField[] };
+    readonly schemas?: readonly { readonly "schema-id"?: number; readonly fields?: readonly IcebergField[] }[];
+    readonly "default-spec-id"?: number;
+    readonly "partition-specs"?: readonly {
+      readonly "spec-id"?: number;
+      readonly fields?: readonly { readonly "source-id"?: number; readonly name?: string; readonly transform?: string }[];
+    }[];
+    readonly properties?: Readonly<Record<string, string>>;
+  };
 
   const tables: TableInfo[] = [];
   for (const nsParts of selectedNamespaces) {
     const nsKey = encodeURIComponent(nsParts.join("\x1f"));
     const nsLabel = nsParts.join(".");
-    // 3. GET /v1/{prefix}/namespaces/{ns}/tables
-    const tblListResp = (await getJson(`${apiBase}/namespaces/${nsKey}/tables`)) as
-      | { readonly identifiers?: readonly { readonly namespace?: readonly string[]; readonly name: string }[] }
-      | undefined;
-    const identifiers = Array.isArray(tblListResp?.identifiers) ? tblListResp.identifiers : [];
+    // 3. GET /v1/{prefix}/namespaces/{ns}/tables (paginated)
+    const identifiers = await paginateRest(
+      `${apiBase}/namespaces/${nsKey}/tables`,
+      (r) => r["identifiers"] as readonly { readonly namespace?: readonly string[]; readonly name: string }[] | undefined,
+    );
     for (const id of identifiers) {
       // 4. GET /v1/{prefix}/namespaces/{ns}/tables/{tbl}
-      const tblResp = (await getJson(`${apiBase}/namespaces/${nsKey}/tables/${encodeURIComponent(id.name)}`)) as {
+      const tblResp = (await getJson(
+        `${apiBase}/namespaces/${nsKey}/tables/${encodeURIComponent(id.name)}`,
+        false,
+        { "X-Iceberg-Access-Delegation": "vended-credentials" },
+      )) as {
         readonly "metadata-location"?: string;
-        readonly metadata?: {
-          readonly location?: string;
-          readonly "current-schema-id"?: number;
-          readonly schema?: { readonly fields?: readonly IcebergField[] };
-          readonly schemas?: readonly { readonly "schema-id"?: number; readonly fields?: readonly IcebergField[] }[];
-          readonly "default-spec-id"?: number;
-          readonly "partition-specs"?: readonly {
-            readonly "spec-id"?: number;
-            readonly fields?: readonly { readonly "source-id"?: number; readonly name?: string; readonly transform?: string }[];
-          }[];
-          readonly properties?: Readonly<Record<string, string>>;
-        };
+        readonly metadata?: RestTableMeta;
+        readonly config?: Readonly<Record<string, string>>;
+        readonly "storage-credentials"?: readonly IcebergStorageCredentialEntry[];
       };
-      const md = tblResp?.metadata ?? {};
+      let md: RestTableMeta = tblResp?.metadata ?? {};
+      if (!tblResp?.metadata && typeof tblResp?.["metadata-location"] === "string" && tblResp["metadata-location"]) {
+        const metaLoc = tblResp["metadata-location"];
+        const hints = resolveIcebergStorageHints(configResp, tblResp.config, tblResp["storage-credentials"], metaLoc);
+        const targetUrl = translateIcebergS3Url(metaLoc, hints.s3Endpoint, hints.s3Region);
+        const mdHeaders = new Headers(opts.headers);
+        mdHeaders.set("accept", "application/json");
+        if (hints.vendedSigV4) {
+          await signAwsSigV4("GET", targetUrl, mdHeaders, "", hints.vendedSigV4, now, "s3");
+        } else if (auth.kind === "sigv4") {
+          await signAwsSigV4("GET", targetUrl, mdHeaders, "", { ...auth, service: "s3" }, now, "s3");
+        } else if (bearerToken && /^https?:\/\//i.test(metaLoc)) {
+          mdHeaders.set("authorization", `Bearer ${bearerToken}`);
+        }
+        const mdRes = await fetchFn(targetUrl, { method: "GET", headers: mdHeaders, ...signalOpt });
+        if (!mdRes.ok) {
+          fail("E-NETWORK", `Iceberg metadata fetch GET ${targetUrl} failed with HTTP ${mdRes.status}.`, {
+            httpStatus: mdRes.status,
+            retryable: mdRes.status >= 500 || mdRes.status === 429,
+          });
+        }
+        const rawBytes = new Uint8Array(await mdRes.arrayBuffer());
+        const jsonBytes =
+          rawBytes.byteLength >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b ? gunzipSync(rawBytes) : rawBytes;
+        md = JSON.parse(new TextDecoder().decode(jsonBytes)) as RestTableMeta;
+      }
       const currentSchemaId = md["current-schema-id"];
       const activeSchema =
         (Array.isArray(md.schemas)

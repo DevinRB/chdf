@@ -47,10 +47,13 @@ import { ChdfError, fail } from "./errors.ts";
 import { literal } from "./expr.ts";
 import { wrapNullableSpec } from "./from-standard-schema.ts";
 import {
+  encodeIcebergRestPrefix,
   mapIcebergType,
+  resolveIcebergStorageHints,
   resolveOAuth2Token,
   signAwsSigV4,
   type IcebergRestAuth,
+  type IcebergStorageCredentialEntry,
 } from "./iceberg-shared.ts";
 import { buildColumn, toLocal } from "./local.ts";
 import { TableImpl, type ColumnInit } from "./result.ts";
@@ -522,9 +525,11 @@ function isGzipBytes(buf: ArrayBuffer): boolean {
   return b[0] === 0x1f && b[1] === 0x8b;
 }
 
+const LAKE_GZIP_MAX_OUT = 256 * 1024 * 1024;
+
 async function decompressGzipBytes(buf: ArrayBuffer): Promise<ArrayBuffer> {
   if (typeof DecompressionStream !== "function") {
-    const inflated = gunzipSync(new Uint8Array(buf));
+    const inflated = gunzipSync(new Uint8Array(buf), { maxOutputBytes: LAKE_GZIP_MAX_OUT });
     return inflated.buffer.slice(inflated.byteOffset, inflated.byteOffset + inflated.byteLength) as ArrayBuffer;
   }
   const stream = new DecompressionStream("gzip");
@@ -532,6 +537,7 @@ async function decompressGzipBytes(buf: ArrayBuffer): Promise<ArrayBuffer> {
   const copy = new Uint8Array(buf.byteLength);
   copy.set(new Uint8Array(buf));
   const writePromise = writer.write(copy).then(() => writer.close());
+  writePromise.catch(() => {});
   const reader = stream.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -539,11 +545,17 @@ async function decompressGzipBytes(buf: ArrayBuffer): Promise<ArrayBuffer> {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (total + value.byteLength > LAKE_GZIP_MAX_OUT) {
+        await reader.cancel().catch(() => {});
+        await writer.abort().catch(() => {});
+        fail("E-VALUE", `Gzipped Iceberg metadata exceeds maxOutputBytes (${LAKE_GZIP_MAX_OUT}).`);
+      }
       chunks.push(value);
       total += value.byteLength;
     }
     await writePromise;
   } catch (err) {
+    if (err instanceof ChdfError) throw err;
     fail("E-STREAM-TRUNCATED", `Failed to decompress gzipped Iceberg metadata: ${err instanceof Error ? err.message : String(err)}`, {
       cause: err,
     });
@@ -1145,32 +1157,46 @@ function wrapIcebergLocalFrame(
     warnings: stats.warnings,
     stats,
     table,
-    then: undefined,
   });
 
-  const proxy = new Proxy(localFrame as unknown as object, {
-    get(target, prop, receiver) {
+  // Use a frozen shadow target with the exact own properties of localFrame + extras (omitting "then")
+  // so Object.keys(), {...lf}, Object.getOwnPropertyDescriptor(), and util.inspect() satisfy ECMA-262 invariants.
+  const shadow = Object.create(Object.getPrototypeOf(localFrame)) as Record<PropertyKey, unknown>;
+  const baseDescs = Object.getOwnPropertyDescriptors(localFrame as unknown as object);
+  for (const key of Reflect.ownKeys(baseDescs)) {
+    if (key === "then") continue;
+    const desc = baseDescs[key as keyof typeof baseDescs]!;
+    if ("value" in desc) {
+      const boundVal = typeof desc.value === "function" ? desc.value.bind(localFrame) : desc.value;
+      Object.defineProperty(shadow, key, { ...desc, value: boundVal });
+    } else {
+      Object.defineProperty(shadow, key, {
+        value: Reflect.get(localFrame as unknown as object, key, localFrame),
+        writable: false,
+        enumerable: Boolean(desc.enumerable),
+        configurable: false,
+      });
+    }
+  }
+  for (const [key, value] of Object.entries(extras)) {
+    Object.defineProperty(shadow, key, { value, writable: false, enumerable: true, configurable: false });
+  }
+  for (const sym of [Symbol.for("nodejs.util.inspect.custom"), Symbol.for("Deno.customInspect"), Symbol.for("Jupyter.display")]) {
+    const fn = Reflect.get(localFrame as unknown as object, sym, localFrame);
+    if (typeof fn === "function") {
+      Object.defineProperty(shadow, sym, { value: fn.bind(localFrame), writable: false, enumerable: false, configurable: false });
+    }
+  }
+  Object.freeze(shadow);
+
+  const proxy = new Proxy(shadow, {
+    get(_target, prop) {
       if (prop === "then") return undefined;
       if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(extras, prop)) {
         return extras[prop];
       }
-      const val = Reflect.get(target, prop, target);
-      return typeof val === "function" ? val.bind(target) : val;
-    },
-    has(target, prop) {
-      if (prop === "then") return false;
-      if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(extras, prop)) return true;
-      return Reflect.has(target, prop);
-    },
-    ownKeys(target) {
-      return [...new Set([...Reflect.ownKeys(target), ...Object.keys(extras).filter((k) => k !== "then")])];
-    },
-    getOwnPropertyDescriptor(target, prop) {
-      if (prop === "then") return undefined;
-      if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(extras, prop)) {
-        return { configurable: true, enumerable: true, writable: false, value: extras[prop] };
-      }
-      return Reflect.getOwnPropertyDescriptor(target, prop);
+      const val = Reflect.get(localFrame as unknown as object, prop, localFrame);
+      return typeof val === "function" ? val.bind(localFrame) : val;
     },
   });
   registerLocalFrameAlias(proxy, localFrame as unknown as object);
@@ -1213,7 +1239,12 @@ async function loadIcebergTableMetadata(
   }
 
   if (norm.kind === "rest") {
-    const restGet = async (endpointUrl: string, allow404 = false): Promise<string | undefined> => {
+    const restGet = async (
+      endpointUrl: string,
+      allow404 = false,
+      extraHeaders?: Readonly<Record<string, string>>,
+    ): Promise<string | undefined> => {
+      const mergedExtra: Record<string, string> = { accept: "application/json", ...extraHeaders };
       const headers = await buildSignedHeaders(
         "GET",
         endpointUrl,
@@ -1222,7 +1253,7 @@ async function loadIcebergTableMetadata(
         catalogBearer,
         now,
         /(^|\.)s3tables\./i.test(new URL(endpointUrl).hostname) ? "s3tables" : "execute-api",
-        { accept: "application/json" },
+        mergedExtra,
       );
       const res = await fetchFn(endpointUrl, { method: "GET", headers, ...signalOpt });
       if (allow404 && (res.status === 404 || res.status === 405)) return undefined;
@@ -1241,41 +1272,44 @@ async function loadIcebergTableMetadata(
     const configText = await restGet(configUrl, true);
     const configObj = configText ? (parseIcebergJson(configText) as { defaults?: Record<string, string>; overrides?: Record<string, string> }) : undefined;
     const rawPrefix = norm.prefix ?? configObj?.overrides?.["prefix"] ?? configObj?.defaults?.["prefix"] ?? "";
-    const cleanPrefix = rawPrefix.replace(/^\/+|\/+$/g, "");
+    const cleanPrefix = encodeIcebergRestPrefix(rawPrefix);
     const apiBase = cleanPrefix ? `${norm.catalogUrl}/v1/${cleanPrefix}` : `${norm.catalogUrl}/v1`;
     const nsKey = encodeURIComponent(norm.namespaceParts!.join("\x1f"));
     const tblKey = encodeURIComponent(norm.table!);
-    const tblText = await restGet(`${apiBase}/namespaces/${nsKey}/tables/${tblKey}`);
+    const hasCustomDelegation = Object.keys(baseHeaders).some((k) => k.toLowerCase() === "x-iceberg-access-delegation");
+    const wantVended = options.preferCatalogConfig !== false && !options.storageAuth && !hasCustomDelegation;
+    const tblText = await restGet(
+      `${apiBase}/namespaces/${nsKey}/tables/${tblKey}`,
+      false,
+      wantVended ? { "X-Iceberg-Access-Delegation": "vended-credentials" } : undefined,
+    );
     const tblResp = parseIcebergJson(tblText!) as {
       readonly "metadata-location"?: string;
       readonly metadata?: Record<string, unknown>;
       readonly config?: Readonly<Record<string, string>>;
+      readonly "storage-credentials"?: readonly IcebergStorageCredentialEntry[];
     };
 
-    if (options.preferCatalogConfig !== false && tblResp.config) {
-      if (!s3Endpoint && typeof tblResp.config["s3.endpoint"] === "string") {
-        s3Endpoint = tblResp.config["s3.endpoint"];
+    const rawLoc =
+      (tblResp.metadata && typeof tblResp.metadata["location"] === "string"
+        ? (tblResp.metadata["location"] as string)
+        : undefined) ?? tblResp["metadata-location"];
+    const hints = resolveIcebergStorageHints(configObj, tblResp.config, tblResp["storage-credentials"], rawLoc);
+
+    if (options.preferCatalogConfig !== false) {
+      if (!s3Endpoint && hints.s3Endpoint) {
+        s3Endpoint = hints.s3Endpoint;
       }
-      if (
-        !options.storageAuth &&
-        typeof tblResp.config["s3.access-key-id"] === "string" &&
-        typeof tblResp.config["s3.secret-access-key"] === "string"
-      ) {
-        storageAuth = {
-          kind: "sigv4",
-          region: tblResp.config["client.region"] ?? tblResp.config["s3.region"] ?? (auth.kind === "sigv4" ? auth.region : "us-east-1"),
-          accessKeyId: tblResp.config["s3.access-key-id"],
-          secretAccessKey: tblResp.config["s3.secret-access-key"],
-          ...(tblResp.config["s3.session-token"] ? { sessionToken: tblResp.config["s3.session-token"] } : {}),
-          service: "s3",
-        };
+      if (!options.storageAuth && hints.vendedSigV4) {
+        const region =
+          hints.s3Region ?? (auth.kind === "sigv4" ? auth.region : "us-east-1");
+        storageAuth = { ...hints.vendedSigV4, region };
         storageBearer = undefined;
       }
     }
 
     const s3Region =
-      tblResp.config?.["client.region"] ??
-      tblResp.config?.["s3.region"] ??
+      (options.preferCatalogConfig !== false ? hints.s3Region : undefined) ??
       (storageAuth.kind === "sigv4" ? storageAuth.region : undefined);
 
     const ctx: RequestContext = {
@@ -1508,6 +1542,71 @@ function parseIsoInstantTicks(text: string, precision: number): bigint | undefin
   return utcSec * scale + (precision > 0 ? BigInt(fracPadded) : 0n);
 }
 
+interface ExactDecimal {
+  readonly __exactDec: true;
+  readonly unscaled: bigint;
+  readonly scale: number;
+}
+
+function isExactDecimal(v: unknown): v is ExactDecimal {
+  return typeof v === "object" && v !== null && (v as { __exactDec?: unknown }).__exactDec === true;
+}
+
+/** Parse a finite decimal string with ZERO rounding/truncation (supports scientific notation). */
+function parseExactDecimal(raw: string): ExactDecimal | undefined {
+  const s = raw.trim();
+  const m = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(s);
+  if (!m) return undefined;
+  const neg = m[1] === "-";
+  const intPart = m[2] ?? "0";
+  const fracPart = m[3] ?? m[4] ?? "";
+  const exp = m[5] ? Number(m[5]) : 0;
+  if (!Number.isSafeInteger(exp)) return undefined;
+  const digits = `${intPart}${fracPart}`.replace(/^0+(?=\d)/, "") || "0";
+  const shift = exp - fracPart.length;
+  let unscaled: bigint;
+  let scale: number;
+  if (shift >= 0) {
+    unscaled = BigInt(digits) * 10n ** BigInt(shift);
+    scale = 0;
+  } else {
+    unscaled = BigInt(digits);
+    scale = -shift;
+  }
+  if (neg && unscaled !== 0n) unscaled = -unscaled;
+  return { __exactDec: true, unscaled, scale };
+}
+
+function compareExactDecimals(a: ExactDecimal, b: ExactDecimal): number {
+  if (a.scale === b.scale) return a.unscaled < b.unscaled ? -1 : a.unscaled > b.unscaled ? 1 : 0;
+  if (a.scale < b.scale) {
+    const sa = a.unscaled * 10n ** BigInt(b.scale - a.scale);
+    return sa < b.unscaled ? -1 : sa > b.unscaled ? 1 : 0;
+  }
+  const sb = b.unscaled * 10n ** BigInt(a.scale - b.scale);
+  return a.unscaled < sb ? -1 : a.unscaled > sb ? 1 : 0;
+}
+
+function cmpBigIntToNumber(bi: bigint, n: number): number | null {
+  if (Number.isNaN(n)) return null;
+  if (!Number.isFinite(n)) return n > 0 ? -1 : 1;
+  const fl = Math.floor(n);
+  const f = BigInt(fl);
+  if (bi < f) return -1;
+  if (bi > f) return 1;
+  return n === fl ? 0 : -1;
+}
+
+const LAKE_UTF8_ENC = new TextEncoder();
+
+function compareUint8Arrays(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.byteLength, b.byteLength);
+  for (let i = 0; i < n; i++) {
+    if (a[i]! !== b[i]!) return a[i]! < b[i]! ? -1 : 1;
+  }
+  return a.byteLength < b.byteLength ? -1 : a.byteLength > b.byteLength ? 1 : 0;
+}
+
 /** Convert a literal to a Parquet/icebird-compatible pruning value, or `undefined` if not safely prunable. */
 function toPruningScalar(val: unknown, dtype: ChDtype, op: "$eq" | "$gt" | "$gte" | "$lt" | "$lte"): unknown {
   if (val === null || val === undefined) return undefined;
@@ -1515,10 +1614,19 @@ function toPruningScalar(val: unknown, dtype: ChDtype, op: "$eq" | "$gt" | "$gte
   switch (base.kind) {
     case "bool":
       return typeof val === "boolean" ? val : undefined;
-    case "int":
+    case "int": {
       if (typeof val === "bigint") return base.bits === 64 ? val : Number(val);
-      if (typeof val === "number" && Number.isFinite(val)) return base.bits === 64 ? BigInt(Math.trunc(val)) : val;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        if (Number.isInteger(val)) return base.bits === 64 ? BigInt(val) : val;
+        if (op === "$eq") return undefined;
+        // Exact integer boundary for fractional bounds:
+        // x < 5.5  <=> x < 6  (ceil); x >= 5.5 <=> x >= 6 (ceil)
+        // x <= 5.5 <=> x <= 5 (floor); x > 5.5 <=> x > 5 (floor)
+        const bound = op === "$lt" || op === "$gte" ? Math.ceil(val) : Math.floor(val);
+        return base.bits === 64 ? BigInt(bound) : bound;
+      }
       return undefined;
+    }
     case "float":
       return typeof val === "number" && !Number.isNaN(val) ? val : undefined;
     case "string":
@@ -1650,15 +1758,35 @@ function coerceFilterComparable(val: unknown, dtype: ChDtype): unknown {
   switch (base.kind) {
     case "bool":
       return Boolean(val);
-    case "int":
+    case "int": {
       if (typeof val === "bigint") return val;
-      if (typeof val === "number") return BigInt(Math.trunc(val));
-      if (typeof val === "string") return BigInt(val.trim());
+      if (typeof val === "number") return Number.isInteger(val) ? BigInt(val) : val;
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (/^[+-]?\d+$/.test(trimmed)) return BigInt(trimmed);
+        const exact = parseExactDecimal(trimmed);
+        if (exact) return exact;
+      }
       return val;
+    }
     case "float":
       return typeof val === "bigint" ? Number(val) : Number(val);
-    case "decimal":
+    case "decimal": {
+      if (isExactDecimal(val)) return val;
+      if (isDecimalValue(val)) return { __exactDec: true, unscaled: val.unscaled, scale: val.scale } as ExactDecimal;
+      if (typeof val === "bigint") return { __exactDec: true, unscaled: val, scale: base.scale } as ExactDecimal;
+      if (val instanceof Uint8Array) {
+        return { __exactDec: true, unscaled: parseSignedBeBigInt(val), scale: base.scale } as ExactDecimal;
+      }
+      if (typeof val === "number") {
+        if (!Number.isFinite(val)) return val;
+        return parseExactDecimal(String(val)) ?? val;
+      }
+      if (typeof val === "string") {
+        return parseExactDecimal(val) ?? val;
+      }
       return normalizeIcebergValue(val, base);
+    }
     case "date": {
       if (typeof val === "string") {
         const d = parseIsoDateDays(val);
@@ -1687,8 +1815,32 @@ function compareComparableValues(a: unknown, b: unknown, dtype: ChDtype): number
     if (Number.isNaN(x) || Number.isNaN(y)) return null;
     return x < y ? -1 : x > y ? 1 : 0;
   }
+  if (isExactDecimal(a) || isExactDecimal(b)) {
+    const toDec = (v: unknown): ExactDecimal | number | null => {
+      if (isExactDecimal(v)) return v;
+      if (typeof v === "bigint") return { __exactDec: true, unscaled: v, scale: 0 };
+      if (typeof v === "number") {
+        if (!Number.isFinite(v)) return v;
+        return parseExactDecimal(String(v)) ?? null;
+      }
+      return null;
+    };
+    const da = toDec(a);
+    const db = toDec(b);
+    if (da === null || db === null) return null;
+    if (typeof da === "number") return Number.isNaN(da) ? null : da > 0 ? 1 : -1;
+    if (typeof db === "number") return Number.isNaN(db) ? null : db > 0 ? -1 : 1;
+    return compareExactDecimals(da, db);
+  }
   if (typeof a === "bigint" && typeof b === "bigint") {
     return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (typeof a === "bigint" && typeof b === "number") {
+    return cmpBigIntToNumber(a, b);
+  }
+  if (typeof a === "number" && typeof b === "bigint") {
+    const d = cmpBigIntToNumber(b, a);
+    return d === null ? null : -d;
   }
   if (typeof a === "number" && typeof b === "number") {
     if (Number.isNaN(a) || Number.isNaN(b)) return null;
@@ -1696,6 +1848,11 @@ function compareComparableValues(a: unknown, b: unknown, dtype: ChDtype): number
   }
   if (typeof a === "boolean" && typeof b === "boolean") {
     return a === b ? 0 : a ? 1 : -1;
+  }
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    const ba = a instanceof Uint8Array ? a : LAKE_UTF8_ENC.encode(String(a));
+    const bb = b instanceof Uint8Array ? b : LAKE_UTF8_ENC.encode(String(b));
+    return compareUint8Arrays(ba, bb);
   }
   if (typeof a === "string" && typeof b === "string") {
     return a < b ? -1 : a > b ? 1 : 0;
@@ -1802,8 +1959,8 @@ function evalCondition3vl(rowVal: unknown, condition: unknown, dtype: ChDtype): 
         } else if (rowVal === null || rowVal === undefined) {
           step = hasNull ? true : null;
         } else {
-          const matched = nonNull.some((v) => compareComparableValues(rowVal, coerceFilterComparable(v, dtype), dtype) === 0);
-          step = matched ? true : hasNull ? null : false;
+          // Matches ClickHouse `(col IN nonNull) OR (col IS NULL)`: for non-null rowVal, IS NULL is false.
+          step = nonNull.some((v) => compareComparableValues(rowVal, coerceFilterComparable(v, dtype), dtype) === 0);
         }
         break;
       }
@@ -1816,8 +1973,8 @@ function evalCondition3vl(rowVal: unknown, condition: unknown, dtype: ChDtype): 
         } else if (rowVal === null || rowVal === undefined) {
           step = hasNull ? false : null;
         } else {
-          const matched = nonNull.some((v) => compareComparableValues(rowVal, coerceFilterComparable(v, dtype), dtype) === 0);
-          step = matched ? false : hasNull ? null : true;
+          // Matches ClickHouse `NOT (col IN nonNull) AND (col IS NOT NULL)` and De Morgan `$not: { $in }`.
+          step = !nonNull.some((v) => compareComparableValues(rowVal, coerceFilterComparable(v, dtype), dtype) === 0);
         }
         break;
       }
@@ -1892,10 +2049,38 @@ function findIcebergFieldById(fields: readonly { readonly id: number; readonly t
 interface ParquetFieldResolution {
   readonly logicalToPhysical: ReadonlyMap<string, string>;
   readonly fieldIdToPhysical: ReadonlyMap<number, string>;
+  readonly rawByFieldId: ReadonlyMap<number, string>;
+  readonly byName: ReadonlyMap<string, string>;
+  readonly hasAnyIds: boolean;
+  readonly nameMappingById: ReadonlyMap<number, readonly string[]>;
   readonly physicalNodeByName: ReadonlyMap<string, SchemaTree>;
   readonly fileFieldById: ReadonlyMap<number, { readonly id: number; readonly name: string; readonly type: unknown }>;
   readonly lineageRowIdColumn?: string;
   readonly lineageSeqColumn?: string;
+}
+
+/** Build lookup of all top-level Iceberg fields across current and historical table schemas (current wins). */
+function buildHistoricalTopFieldById(
+  metadata: TableMetadata,
+  currentFields: readonly IcebergSchemaField[],
+): {
+  readonly fieldsById: ReadonlyMap<number, IcebergSchemaField>;
+  readonly rawById: ReadonlyMap<number, Record<string, unknown>>;
+} {
+  const fieldsById = new Map<number, IcebergSchemaField>();
+  const rawById = new Map<number, Record<string, unknown>>();
+  for (const f of currentFields) fieldsById.set(f.id, f);
+  const schemas = metadata.schemas ?? [];
+  for (let i = schemas.length - 1; i >= 0; i--) {
+    const s = schemas[i]!;
+    const built = buildSchemaFields(s);
+    for (let j = 0; j < s.fields.length; j++) {
+      const rawF = s.fields[j]!;
+      if (!rawById.has(rawF.id)) rawById.set(rawF.id, rawF as unknown as Record<string, unknown>);
+      if (!fieldsById.has(rawF.id)) fieldsById.set(rawF.id, built[j]!);
+    }
+  }
+  return { fieldsById, rawById };
 }
 
 function getParquetTimestampPrecision(el: SchemaElement): 3 | 6 | 9 | undefined {
@@ -2033,6 +2218,10 @@ function resolveParquetFieldMap(
   return {
     logicalToPhysical,
     fieldIdToPhysical,
+    rawByFieldId: byFieldId,
+    byName,
+    hasAnyIds,
+    nameMappingById,
     physicalNodeByName,
     fileFieldById,
     ...(lineageRowIdColumn ? { lineageRowIdColumn } : {}),
@@ -2488,11 +2677,32 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
   const nonParquetDelete = deleteEntries.find(
     (e) => !isDeletionVector(e) && String(e.data_file.file_format ?? "").toUpperCase() !== "PARQUET",
   );
+  const { fieldsById: historicalTopFields } = buildHistoricalTopFieldById(metadata, schemaFields);
+  const findAnySchemaFieldType = (id: number): unknown => {
+    const cur = findIcebergFieldById(schema.fields, id);
+    if (cur !== undefined) return cur;
+    for (let i = (metadata.schemas?.length ?? 0) - 1; i >= 0; i--) {
+      const hit = findIcebergFieldById(metadata.schemas[i]!.fields, id);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  };
   const binaryEqualityDelete = deleteEntries.find((e) => {
     if (e.data_file.content !== 2) return false;
     const eqIds = e.data_file.equality_ids ?? [];
-    return eqIds.some((id) => isBinaryIcebergType(findIcebergFieldById(schema.fields, id)));
+    return eqIds.some((id) => isBinaryIcebergType(findAnySchemaFieldType(id)));
   });
+  let unsupportedEqualityFieldId: number | undefined;
+  for (const e of deleteEntries) {
+    if (e.data_file.content !== 2) continue;
+    for (const id of e.data_file.equality_ids ?? []) {
+      if (!historicalTopFields.has(id)) {
+        unsupportedEqualityFieldId = id;
+        break;
+      }
+    }
+    if (unsupportedEqualityFieldId !== undefined) break;
+  }
 
   const dataWholeFileBytes = retainedDataEntries.reduce((sum, e) => sum + Number(e.data_file.file_size_in_bytes ?? 0), 0);
   const deleteBytes = deleteEntries.reduce((sum, e) => sum + Number(e.data_file.file_size_in_bytes ?? 0), 0);
@@ -2528,6 +2738,12 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
     unsupported = {
       code: "E-CAPABILITY",
       reason: "Iceberg equality deletes over binary/fixed columns require ClickHouse execution for exact byte equality.",
+      estimate: estimateObj,
+    };
+  } else if (unsupportedEqualityFieldId !== undefined) {
+    unsupported = {
+      code: "E-CAPABILITY",
+      reason: `Iceberg equality delete targets nested or unmapped field_id ${unsupportedEqualityFieldId}, which requires ClickHouse execution.`,
       estimate: estimateObj,
     };
   }
@@ -2841,7 +3057,7 @@ interface ExactEqualityDeleteGroup {
 function resolveDeleteColumnNameById(
   meta: FileMetaData,
   equalityIds: readonly number[],
-  schema: IcebergRawSchema,
+  schemaFieldById: ReadonlyMap<number, IcebergSchemaField>,
 ): ReadonlyMap<number, string> {
   const tree = parquetSchema(meta);
   const byId = new Map<number, string>();
@@ -2873,7 +3089,7 @@ function resolveDeleteColumnNameById(
       out.set(id, direct);
       continue;
     }
-    const schemaField = schema.fields.find((f) => f.id === id);
+    const schemaField = schemaFieldById.get(id);
     if (schemaField) {
       const hit = byName.get(schemaField.name) ?? byName.get(sanitize(schemaField.name));
       if (hit) out.set(id, hit);
@@ -2882,9 +3098,25 @@ function resolveDeleteColumnNameById(
   return out;
 }
 
+function resolvePhysicalColForField(fieldMap: ParquetFieldResolution, sf: IcebergSchemaField): string | undefined {
+  const direct = fieldMap.fieldIdToPhysical.get(sf.id) ?? fieldMap.rawByFieldId.get(sf.id);
+  if (direct) return direct;
+  const mappedNames = fieldMap.nameMappingById.get(sf.id);
+  if (mappedNames) {
+    for (const candidate of mappedNames) {
+      const hit = fieldMap.byName.get(candidate) ?? fieldMap.byName.get(sanitize(candidate));
+      if (hit) return hit;
+    }
+  }
+  if (!fieldMap.hasAnyIds && fieldMap.nameMappingById.size === 0) {
+    return fieldMap.byName.get(sf.name) ?? fieldMap.byName.get(sanitize(sf.name));
+  }
+  return undefined;
+}
+
 async function fetchExactDeleteMaps(
   scan: PreparedScan,
-  schemaFieldById: ReadonlyMap<number, IcebergSchemaField>,
+  allFieldById: ReadonlyMap<number, IcebergSchemaField>,
 ): Promise<{
   readonly positionDeletesMap: Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"];
   readonly equalityDeleteGroups: readonly ExactEqualityDeleteGroup[];
@@ -2909,7 +3141,7 @@ async function fetchExactDeleteMaps(
       const tree = parquetSchema(meta);
       const nodeByName = new Map<string, SchemaTree>();
       for (const child of tree.children) nodeByName.set(child.element.name, child);
-      const colById = resolveDeleteColumnNameById(meta, eqIds, scan.schema);
+      const colById = resolveDeleteColumnNameById(meta, eqIds, allFieldById);
       const readCols: string[] = [];
       for (const id of eqIds) {
         const col = colById.get(id);
@@ -2930,7 +3162,7 @@ async function fetchExactDeleteMaps(
         const pred = new Map<number, unknown>();
         for (const id of eqIds) {
           const phys = colById.get(id)!;
-          const sf = schemaFieldById.get(id);
+          const sf = allFieldById.get(id);
           const converted = sf
             ? convertRawParquetValue(rawRow[phys], sf.dtype, nodeByName.get(phys), sf.icebergType)
             : rawRow[phys];
@@ -2965,11 +3197,14 @@ function exactValuesEqual(a: unknown, b: unknown, dtype: ChDtype | undefined): b
 function matchesExactEqualityPredicate(
   rowByFieldId: ReadonlyMap<number, unknown>,
   predicate: ReadonlyMap<number, unknown>,
-  schemaFieldById: ReadonlyMap<number, IcebergSchemaField>,
+  allFieldById: ReadonlyMap<number, IcebergSchemaField>,
 ): boolean {
   for (const [fieldId, expected] of predicate.entries()) {
+    if (!rowByFieldId.has(fieldId)) {
+      fail("E-CAPABILITY", `Equality delete targets unmapped or nested field_id ${fieldId}, which requires ClickHouse execution.`);
+    }
     const actual = rowByFieldId.get(fieldId);
-    const sf = schemaFieldById.get(fieldId);
+    const sf = allFieldById.get(fieldId);
     if (!exactValuesEqual(actual, expected, sf?.dtype)) return false;
   }
   return true;
@@ -2981,7 +3216,8 @@ async function readExactIcebergDataFile(opts: {
   readonly fileRowStart: number;
   readonly fileRowEnd: number;
   readonly neededFields: readonly IcebergSchemaField[];
-  readonly schemaFieldById: ReadonlyMap<number, IcebergSchemaField>;
+  readonly allFieldById: ReadonlyMap<number, IcebergSchemaField>;
+  readonly rawSchemaFieldById: ReadonlyMap<number, Record<string, unknown>>;
   readonly positionDeletesMap: Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"];
   readonly equalityDeleteGroups: readonly ExactEqualityDeleteGroup[];
   readonly rowGroupConcurrency: number;
@@ -2993,7 +3229,8 @@ async function readExactIcebergDataFile(opts: {
     fileRowStart,
     fileRowEnd,
     neededFields,
-    schemaFieldById,
+    allFieldById,
+    rawSchemaFieldById,
     positionDeletesMap,
     equalityDeleteGroups,
     rowGroupConcurrency,
@@ -3013,30 +3250,37 @@ async function readExactIcebergDataFile(opts: {
     deleteFileAppliesToDataEntry(dataEntry, g.deleteEntry, scan.metadata, "equality"),
   );
 
-  // Build union of fields we must decode for output, exact 3VL filter, and equality delete matching.
+  // Build union of fields we must decode for output, exact 3VL filter, and equality delete matching
+  // (including dropped historical top-level columns without adding them to output `mapped`).
+  const neededIds = new Set<number>();
   const fieldIdsToDecode = new Map<number, IcebergSchemaField>();
-  for (const f of neededFields) fieldIdsToDecode.set(f.id, f);
+  for (const f of neededFields) {
+    neededIds.add(f.id);
+    fieldIdsToDecode.set(f.id, f);
+  }
   for (const g of applicableEqGroups) {
     for (const id of g.equalityIds) {
-      const sf = schemaFieldById.get(id);
-      if (sf) fieldIdsToDecode.set(id, sf);
+      const sf = allFieldById.get(id);
+      if (!sf) {
+        fail("E-CAPABILITY", `Iceberg equality delete targets nested or unmapped field_id ${id}, which requires ClickHouse execution.`);
+      }
+      if (!fieldIdsToDecode.has(id)) fieldIdsToDecode.set(id, sf);
     }
   }
 
+  const physById = new Map<number, string>();
   const readColsSet = new Set<string>();
   for (const sf of fieldIdsToDecode.values()) {
-    const phys = fieldMap.fieldIdToPhysical.get(sf.id);
-    if (phys) readColsSet.add(phys);
+    const phys = resolvePhysicalColForField(fieldMap, sf);
+    if (phys) {
+      physById.set(sf.id, phys);
+      readColsSet.add(phys);
+    }
   }
   const readColumns =
     readColsSet.size > 0
       ? [...readColsSet]
       : [...fieldMap.logicalToPhysical.values()].slice(0, 1);
-
-  const rawSchemaFieldById = new Map<number, Record<string, unknown>>();
-  for (const rawF of scan.schema.fields) {
-    rawSchemaFieldById.set(rawF.id, rawF as unknown as Record<string, unknown>);
-  }
 
   const physPruningFilter = scan.pruningFilter
     ? remapPruningFilterToPhysical(scan.pruningFilter, fieldMap.logicalToPhysical)
@@ -3077,7 +3321,7 @@ async function readExactIcebergDataFile(opts: {
 
   const fallbacks = new Map<number, unknown>();
   for (const sf of fieldIdsToDecode.values()) {
-    if (!fieldMap.fieldIdToPhysical.has(sf.id)) {
+    if (!physById.has(sf.id)) {
       fallbacks.set(sf.id, resolveFieldFallback(sf));
     }
   }
@@ -3103,7 +3347,7 @@ async function readExactIcebergDataFile(opts: {
       const rowByFieldId = new Map<number, unknown>();
       const mapped: Record<string, unknown> = {};
       for (const sf of fieldIdsToDecode.values()) {
-        const phys = fieldMap.fieldIdToPhysical.get(sf.id);
+        const phys = physById.get(sf.id);
         let val: unknown;
         if (phys !== undefined) {
           val = convertRawParquetValue(
@@ -3117,12 +3361,12 @@ async function readExactIcebergDataFile(opts: {
           val = fallbacks.get(sf.id) ?? null;
         }
         rowByFieldId.set(sf.id, val);
-        mapped[sf.name] = val;
+        if (neededIds.has(sf.id)) mapped[sf.name] = val;
       }
       if (
         applicableEqGroups.length > 0 &&
         applicableEqGroups.some((g) =>
-          g.rows.some((pred) => matchesExactEqualityPredicate(rowByFieldId, pred, schemaFieldById)),
+          g.rows.some((pred) => matchesExactEqualityPredicate(rowByFieldId, pred, allFieldById)),
         )
       ) {
         continue;
@@ -3198,8 +3442,10 @@ async function materializePreparedScan(
     }
   }
   const neededFields = [...neededFieldMap.values()];
-  const schemaFieldById = new Map<number, IcebergSchemaField>();
-  for (const f of scan.schemaFields) schemaFieldById.set(f.id, f);
+  const { fieldsById: allFieldById, rawById: rawSchemaFieldById } = buildHistoricalTopFieldById(
+    scan.metadata,
+    scan.schemaFields,
+  );
 
   const rowGroupConcurrency = options.rowGroupConcurrency ?? DEFAULT_ROW_GROUP_CONCURRENCY;
   const allRows: Record<string, unknown>[] = [];
@@ -3208,7 +3454,7 @@ async function materializePreparedScan(
     try {
       const hasDeletes = scan.deleteEntries.length > 0;
       const { positionDeletesMap, equalityDeleteGroups } = hasDeletes
-        ? await fetchExactDeleteMaps(scan, schemaFieldById)
+        ? await fetchExactDeleteMaps(scan, allFieldById)
         : {
             positionDeletesMap: new Map() as Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"],
             equalityDeleteGroups: [] as readonly ExactEqualityDeleteGroup[],
@@ -3251,7 +3497,8 @@ async function materializePreparedScan(
             fileRowStart,
             fileRowEnd,
             neededFields,
-            schemaFieldById,
+            allFieldById,
+            rawSchemaFieldById,
             positionDeletesMap,
             equalityDeleteGroups,
             rowGroupConcurrency,
@@ -3398,12 +3645,135 @@ function normalizeEscalationLiteral(val: unknown, dtype: ChDtype): unknown {
   }
 }
 
+type EscalationBound =
+  | { readonly kind: "exact"; readonly lit: unknown }
+  | { readonly kind: "between"; readonly floorLit: unknown }
+  | { readonly kind: "belowMin" }
+  | { readonly kind: "aboveMax" };
+
+function intBounds(bits: number, signed: boolean): readonly [bigint, bigint] {
+  if (signed) {
+    const half = 1n << BigInt(bits - 1);
+    return [-half, half - 1n];
+  }
+  return [0n, (1n << BigInt(bits)) - 1n];
+}
+
+function classifyEscalationBound(val: unknown, dtype: ChDtype): EscalationBound {
+  const base = dtype.kind === "nullable" ? dtype.inner : dtype;
+  if (base.kind === "int") {
+    const [minB, maxB] = intBounds(base.bits, base.signed);
+    const toIntLit = (b: bigint): unknown => (base.bits === 64 ? b : Number(b));
+    let exactDec: ExactDecimal | undefined;
+    if (typeof val === "bigint") {
+      if (val < minB) return { kind: "belowMin" };
+      if (val > maxB) return { kind: "aboveMax" };
+      return { kind: "exact", lit: toIntLit(val) };
+    }
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) {
+        if (Number.isNaN(val)) return { kind: "exact", lit: normalizeEscalationLiteral(val, dtype) };
+        return val < 0 ? { kind: "belowMin" } : { kind: "aboveMax" };
+      }
+      if (Number.isInteger(val)) {
+        const bi = BigInt(val);
+        if (bi < minB) return { kind: "belowMin" };
+        if (bi > maxB) return { kind: "aboveMax" };
+        return { kind: "exact", lit: toIntLit(bi) };
+      }
+      const fl = BigInt(Math.floor(val));
+      if (fl < minB) return { kind: "belowMin" };
+      if (fl >= maxB) return { kind: "aboveMax" };
+      return { kind: "between", floorLit: toIntLit(fl) };
+    }
+    if (typeof val === "string") {
+      exactDec = parseExactDecimal(val);
+      if (exactDec) {
+        if (exactDec.scale === 0) {
+          if (exactDec.unscaled < minB) return { kind: "belowMin" };
+          if (exactDec.unscaled > maxB) return { kind: "aboveMax" };
+          return { kind: "exact", lit: toIntLit(exactDec.unscaled) };
+        }
+        const div = 10n ** BigInt(exactDec.scale);
+        const rem = exactDec.unscaled % div;
+        const fl = exactDec.unscaled >= 0n ? exactDec.unscaled / div : rem === 0n ? exactDec.unscaled / div : exactDec.unscaled / div - 1n;
+        if (rem === 0n) {
+          if (fl < minB) return { kind: "belowMin" };
+          if (fl > maxB) return { kind: "aboveMax" };
+          return { kind: "exact", lit: toIntLit(fl) };
+        }
+        if (fl < minB) return { kind: "belowMin" };
+        if (fl >= maxB) return { kind: "aboveMax" };
+        return { kind: "between", floorLit: toIntLit(fl) };
+      }
+    }
+    return { kind: "exact", lit: normalizeEscalationLiteral(val, dtype) };
+  }
+  if (base.kind === "decimal") {
+    let dec: ExactDecimal | undefined;
+    if (isDecimalValue(val)) dec = { __exactDec: true, unscaled: val.unscaled, scale: val.scale };
+    else if (typeof val === "bigint") dec = { __exactDec: true, unscaled: val, scale: base.scale };
+    else if (typeof val === "number" && Number.isFinite(val)) dec = parseExactDecimal(String(val));
+    else if (typeof val === "string") dec = parseExactDecimal(val);
+    if (dec) {
+      const maxAbs = 10n ** BigInt(base.precision) - 1n;
+      const minB = -maxAbs;
+      if (dec.scale <= base.scale) {
+        const scaled = dec.unscaled * 10n ** BigInt(base.scale - dec.scale);
+        if (scaled < minB) return { kind: "belowMin" };
+        if (scaled > maxAbs) return { kind: "aboveMax" };
+        return { kind: "exact", lit: formatDecimal(scaled, base.scale) };
+      }
+      const div = 10n ** BigInt(dec.scale - base.scale);
+      const rem = dec.unscaled % div;
+      const fl = dec.unscaled >= 0n ? dec.unscaled / div : rem === 0n ? dec.unscaled / div : dec.unscaled / div - 1n;
+      if (rem === 0n) {
+        if (fl < minB) return { kind: "belowMin" };
+        if (fl > maxAbs) return { kind: "aboveMax" };
+        return { kind: "exact", lit: formatDecimal(fl, base.scale) };
+      }
+      if (fl < minB) return { kind: "belowMin" };
+      if (fl >= maxAbs) return { kind: "aboveMax" };
+      return { kind: "between", floorLit: formatDecimal(fl, base.scale) };
+    }
+  }
+  return { kind: "exact", lit: normalizeEscalationLiteral(val, dtype) };
+}
+
+function buildEscalationCmp(colExpr: any, dtype: ChDtype, op: "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte", target: unknown): any {
+  const b = classifyEscalationBound(target, dtype);
+  if (b.kind === "exact") {
+    if (op === "$eq") return colExpr.eq(b.lit);
+    if (op === "$ne") return colExpr.ne(b.lit);
+    if (op === "$gt") return colExpr.gt(b.lit);
+    if (op === "$gte") return colExpr.ge(b.lit);
+    if (op === "$lt") return colExpr.lt(b.lit);
+    return colExpr.le(b.lit);
+  }
+  // 3VL-safe always-false / always-true on non-null rows (returns NULL on NULL rows).
+  const false3vl = () => colExpr.ne(colExpr);
+  const true3vl = () => colExpr.eq(colExpr);
+  if (b.kind === "between") {
+    if (op === "$eq") return false3vl();
+    if (op === "$ne") return true3vl();
+    if (op === "$lt" || op === "$lte") return colExpr.le(b.floorLit);
+    return colExpr.gt(b.floorLit);
+  }
+  if (b.kind === "belowMin") {
+    if (op === "$gt" || op === "$gte" || op === "$ne") return true3vl();
+    return false3vl();
+  }
+  // aboveMax
+  if (op === "$lt" || op === "$lte" || op === "$ne") return true3vl();
+  return false3vl();
+}
+
 function buildIcebergConditionExpr(colExpr: any, dtype: ChDtype, condition: unknown, fieldPath: string): any {
   if (condition === null || condition === undefined) {
     return colExpr.isNull();
   }
   if (isScalarFilterLiteral(condition)) {
-    return colExpr.eq(normalizeEscalationLiteral(condition, dtype));
+    return buildEscalationCmp(colExpr, dtype, "$eq", condition);
   }
   const entries = Object.entries(condition as Record<string, unknown>);
   if (entries.length === 0) return literal(true);
@@ -3414,52 +3784,52 @@ function buildIcebergConditionExpr(colExpr: any, dtype: ChDtype, condition: unkn
         parts.push(
           target === null || target === undefined
             ? colExpr.isNull()
-            : colExpr.eq(normalizeEscalationLiteral(target, dtype)),
+            : buildEscalationCmp(colExpr, dtype, "$eq", target),
         );
         break;
       case "$ne":
         parts.push(
           target === null || target === undefined
             ? colExpr.isNotNull()
-            : colExpr.ne(normalizeEscalationLiteral(target, dtype)),
+            : buildEscalationCmp(colExpr, dtype, "$ne", target),
         );
         break;
       case "$gt":
-        parts.push(colExpr.gt(normalizeEscalationLiteral(target, dtype)));
-        break;
       case "$gte":
-        parts.push(colExpr.ge(normalizeEscalationLiteral(target, dtype)));
-        break;
       case "$lt":
-        parts.push(colExpr.lt(normalizeEscalationLiteral(target, dtype)));
-        break;
       case "$lte":
-        parts.push(colExpr.le(normalizeEscalationLiteral(target, dtype)));
+        parts.push(buildEscalationCmp(colExpr, dtype, op, target));
         break;
       case "$in": {
         if (!Array.isArray(target)) fail("E-TYPE", `Iceberg filter $in on ${JSON.stringify(fieldPath)} requires an array.`);
-        const nonNull = target
-          .filter((v) => v !== null && v !== undefined)
-          .map((v) => normalizeEscalationLiteral(v, dtype));
-        const hasNull = nonNull.length !== target.length;
-        if (nonNull.length === 0) {
-          parts.push(hasNull ? colExpr.isNull() : literal(false));
+        const rawNonNull = target.filter((v) => v !== null && v !== undefined);
+        const hasNull = rawNonNull.length !== target.length;
+        const exactLits: unknown[] = [];
+        for (const v of rawNonNull) {
+          const b = classifyEscalationBound(v, dtype);
+          if (b.kind === "exact") exactLits.push(b.lit);
+        }
+        if (exactLits.length === 0) {
+          parts.push(hasNull ? colExpr.isNull() : rawNonNull.length > 0 ? colExpr.ne(colExpr) : literal(false));
         } else {
-          const inExpr = colExpr.isIn(nonNull);
+          const inExpr = colExpr.isIn(exactLits);
           parts.push(hasNull ? inExpr.or(colExpr.isNull()) : inExpr);
         }
         break;
       }
       case "$nin": {
         if (!Array.isArray(target)) fail("E-TYPE", `Iceberg filter $nin on ${JSON.stringify(fieldPath)} requires an array.`);
-        const nonNull = target
-          .filter((v) => v !== null && v !== undefined)
-          .map((v) => normalizeEscalationLiteral(v, dtype));
-        const hasNull = nonNull.length !== target.length;
-        if (nonNull.length === 0) {
-          parts.push(hasNull ? colExpr.isNotNull() : literal(true));
+        const rawNonNull = target.filter((v) => v !== null && v !== undefined);
+        const hasNull = rawNonNull.length !== target.length;
+        const exactLits: unknown[] = [];
+        for (const v of rawNonNull) {
+          const b = classifyEscalationBound(v, dtype);
+          if (b.kind === "exact") exactLits.push(b.lit);
+        }
+        if (exactLits.length === 0) {
+          parts.push(hasNull ? colExpr.isNotNull() : rawNonNull.length > 0 ? colExpr.eq(colExpr) : literal(true));
         } else {
-          const notInExpr = colExpr.isIn(nonNull).not();
+          const notInExpr = colExpr.isIn(exactLits).not();
           parts.push(hasNull ? notInExpr.and(colExpr.isNotNull()) : notInExpr);
         }
         break;
@@ -3553,7 +3923,13 @@ function resolveEscalationAuth(options: AdaptiveExecuteOptions, scan: PreparedSc
   if (storageAuth.kind === "none") {
     return { kind: "nosign" };
   }
-  if (storageAuth.kind === "sigv4" && !storageAuth.sessionToken) {
+  if (storageAuth.kind === "sigv4") {
+    if (storageAuth.sessionToken) {
+      fail("E-CAPABILITY", "ClickHouse icebergS3() escalation does not accept inline AWS STS sessionToken credentials.", {
+        suggestion:
+          "Pass `namedCollection`, `chAuth` (e.g. `{ kind: 'iamRole', roleArn }` or `{ kind: 'hostChain' }`), or `clickhouseDatabase` (DataLakeCatalog) when escalating with temporary STS/vended credentials.",
+      });
+    }
     return {
       kind: "staticKeys",
       accessKeyId: storageAuth.accessKeyId,
@@ -3589,9 +3965,7 @@ async function escalateToClickHouse(
     })) as unknown as Frame<DynamicSchema>;
   } else {
     const chAuth = resolveEscalationAuth(options, scan);
-    const chUrl = scan.ctx.s3Endpoint
-      ? translateStorageUrl(scan.tableUrl, scan.ctx.s3Endpoint, scan.ctx.s3Region)
-      : scan.tableUrl;
+    const chUrl = translateStorageUrl(scan.tableUrl, scan.ctx.s3Endpoint, scan.ctx.s3Region);
     chFrame = (await icebergS3(conn, {
       url: chUrl,
       auth: chAuth,

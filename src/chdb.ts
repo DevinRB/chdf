@@ -430,15 +430,28 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
   };
 
   const resetSettingsBestEffort = (session: ChdbSessionLike, applied: readonly string[]): void => {
-    if (!applied.length) return;
-    try {
-      for (const name of applied) {
+    for (const name of applied) {
+      try {
         const prev = baseSettings[name];
         session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
+      } catch {
+        // Never mask an upstream query error or abort resetting remaining settings.
       }
-    } catch {
-      // Never mask an upstream query error with cleanup SET failure.
     }
+  };
+
+  const applyPerQuerySettings = (session: ChdbSessionLike, extra: Readonly<Record<string, string>>): string[] => {
+    const applied: string[] = [];
+    try {
+      for (const name of Object.keys(extra)) {
+        session.query(`SET ${name} = ${formatSettingLiteral(extra[name]!)}`, "Null");
+        applied.push(name);
+      }
+    } catch (err) {
+      resetSettingsBestEffort(session, applied);
+      throw err;
+    }
+    return applied;
   };
 
   const getSession = async (): Promise<ChdbSessionLike> => {
@@ -701,12 +714,10 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     enqueue(async () => {
       if (signal?.aborted) throw signal.reason ?? new DOMException("Query was aborted.", "AbortError");
       const session = await getSession();
-      const applied = Object.keys(extraSettings);
-      for (const name of applied) {
-        session.query(`SET ${name} = ${formatSettingLiteral(extraSettings[name]!)}`, "Null");
-      }
-      const mounted = await mountExternalTables(session, sqlText, extTables);
+      const applied = applyPerQuerySettings(session, extraSettings);
+      let mounted: Awaited<ReturnType<typeof mountExternalTables>> | undefined;
       try {
+        mounted = await mountExternalTables(session, sqlText, extTables);
         const opts = signal ? { format, signal } : { format };
         const res = Object.keys(params).length
           ? await session.queryBindAsync(mounted.sql, params, opts)
@@ -718,7 +729,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
           bytesRead: res.bytesRead,
         };
       } finally {
-        mounted.cleanup();
+        mounted?.cleanup();
         resetSettingsBestEffort(session, applied);
       }
     });
@@ -817,12 +828,12 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
             const session = await getSession();
             const canStream =
               typeof session.queryStream === "function" && (!hasParams || typeof session.queryStreamBind === "function");
-            const applied = Object.keys(perQuery);
-            for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
-            const mounted = await mountExternalTables(session, execSql, query.externalTables);
+            const applied = applyPerQuerySettings(session, perQuery);
+            let mounted: Awaited<ReturnType<typeof mountExternalTables>> | undefined;
             let stream: ChdbQueryStreamLike | undefined;
             let completed = false;
             try {
+              mounted = await mountExternalTables(session, execSql, query.externalTables);
               if (!canStream) {
                 const opts = request.signal ? { format, signal: request.signal } : { format };
                 const res = hasParams
@@ -848,7 +859,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               if (error instanceof ChdfError) throw error;
               if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
               const exc = parseServerException(error instanceof Error ? error.message : String(error));
-              const loc = mapServerErrorLocation(exc.message, query, mounted.sql);
+              const loc = mapServerErrorLocation(exc.message, query, mounted?.sql ?? execSql);
               throw new ChdfError("E-SERVER", exc.message, {
                 server: { code: exc.code, message: exc.message, queryId: request.queryId },
                 ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
@@ -858,7 +869,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               if (stream && !stream.closed) {
                 try { stream.cancel(); } catch { /* ignore */ }
               }
-              mounted.cleanup();
+              mounted?.cleanup();
               resetSettingsBestEffort(session, applied);
             }
             if (completed) {
@@ -1025,8 +1036,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       return await enqueue(async () => {
         if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
         const session = await getSession();
-        const applied = Object.keys(perQuery);
-        for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+        const applied = applyPerQuerySettings(session, perQuery);
         try {
           const opts = req.signal ? { format: "Null", signal: req.signal } : { format: "Null" };
           if (Object.keys(params).length > 0) {
@@ -1084,8 +1094,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               elapsedMs: Number.isFinite(summary.elapsed) ? summary.elapsed * 1000 : Math.max(0, Date.now() - startMs),
             };
           }
-          const applied = Object.keys(perQuery);
-          for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+          const applied = applyPerQuerySettings(session, perQuery);
           try {
             const sqlPayload = `${req.insertSql}\n${new TextDecoder().decode(req.body)}`;
             const opts = req.signal ? { format: "Null", signal: req.signal } : { format: "Null" };
@@ -1798,6 +1807,9 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         }
       }
 
+      if (targetDb !== undefined && (trackedDbs.size > 0 || introspectDbs !== undefined)) {
+        trackedDbs.add(targetDb);
+      }
       await refreshInternal({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: tblName });
 
       const dbMap = currentConn.db as unknown as Record<string, Record<string, Frame<Schema>>>;

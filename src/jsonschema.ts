@@ -508,6 +508,7 @@ interface TableSchemaScope {
   readonly canCompare: boolean;
   readonly canEmitTotals: boolean;
   readonly relDimInfos: ReadonlyMap<string, RelDimInfo>;
+  readonly fanoutMeasureInfos: ReadonlyMap<string, { readonly hint?: ModelMeasureSchemaHint; readonly description?: string }>;
 }
 
 function buildSemanticModelJsonSchema(
@@ -607,6 +608,7 @@ function buildSemanticModelJsonSchema(
         const curHint = modelHints?.get(item.curFull);
         for (const rel of item.cur.relations) {
           if (visitedNodes >= MAX_SCHEMA_REL_NODES) break;
+          if (rel.cardinality === "1:m" || rel.cardinality === "m:n") continue;
           const nextPrefix = item.prefix ? `${item.prefix}.${rel.name}` : rel.name;
           if (allowRelSet && !allowRelSet.has(nextPrefix)) continue;
           const target = byFull.get(rel.to);
@@ -635,16 +637,37 @@ function buildSemanticModelJsonSchema(
       }
     }
 
+    const fanoutMeasureInfos = new Map<string, { readonly hint?: ModelMeasureSchemaHint; readonly description?: string }>();
+    const rawDeclaredMeasures: string[] = tb.measures.map((m) => m.name);
+    if (hopLimit >= 1) {
+      for (const rel of tb.relations) {
+        if (rel.cardinality !== "1:m" && rel.cardinality !== "m:n") continue;
+        if (allowRelSet && !allowRelSet.has(rel.name)) continue;
+        const target = byFull.get(rel.to);
+        if (!target) continue;
+        const targetHint = modelHints?.get(rel.to);
+        for (const tm of target.measures) {
+          if (tm.kind !== "base") continue;
+          const dottedName = `${rel.name}.${tm.name}`;
+          rawDeclaredMeasures.push(dottedName);
+          fanoutMeasureInfos.set(dottedName, {
+            ...(targetHint?.measures.get(tm.name) ? { hint: targetHint.measures.get(tm.name)! } : {}),
+            ...(tm.description ? { description: tm.description } : {}),
+          });
+        }
+      }
+    }
+
     const selectDims = filterList(dims, allowDimSet);
     const groupDims = filterList(dims, allowDimSet, allowGroupSet);
     const filterDims = filterList(dims, allowDimSet, allowFilterSet);
-    const declaredMeasures = filterList(tb.measures.map((m) => m.name), allowMeasureSet);
+    const declaredMeasures = filterList(rawDeclaredMeasures, allowMeasureSet);
     const rollupCols = filterList(rawRollupCols, allowMeasureSet);
     const allOutputMeasures = dedupePreserveOrder([...declaredMeasures, ...rollupCols]) as string[];
 
     const numericOutputMeasures = new Set<string>();
     for (const m of allOutputMeasures) {
-      const mHint = tableHint?.measures.get(m) ?? tableHint?.rollupRoles.get(m);
+      const mHint = tableHint?.measures.get(m) ?? fanoutMeasureInfos.get(m)?.hint ?? tableHint?.rollupRoles.get(m);
       if (!mHint || mHint.numeric) numericOutputMeasures.add(m);
     }
 
@@ -711,6 +734,7 @@ function buildSemanticModelJsonSchema(
       canCompare,
       canEmitTotals,
       relDimInfos,
+      fanoutMeasureInfos,
     };
   };
 
@@ -1101,6 +1125,7 @@ function buildSemanticModelJsonSchema(
           canCompare: tableScopes.some((s) => s.canCompare),
           canEmitTotals: tableScopes.some((s) => s.canEmitTotals),
           relDimInfos: new Map(),
+          fanoutMeasureInfos: new Map(),
         };
 
   const topScoped = buildScopedProps(unionScope, "WhereExpr", "HavingExpr", true);
@@ -1296,10 +1321,24 @@ function buildSemanticModelJsonSchema(
       setProp(props, m.name, m.name in props ? mergeSchemaBranches(props[m.name]!, mSchema) : mSchema);
     }
 
+    for (const [mName, info] of scope.fanoutMeasureInfos) {
+      if (allowMeasureSet && !allowMeasureSet.has(mName)) continue;
+      const mHint = info.hint;
+      let mSchema: JsonSchema;
+      if (mHint?.typeText) {
+        const parsed = parseDtype(mHint.typeText);
+        mSchema = schemaFromTypeText(mHint.typeText, mHint.nullable || isScalarDtype(parsed), bigintAsString, draft).schema;
+      } else {
+        mSchema = { anyOf: [{ type: "number" }, { type: "string" }, { type: "boolean" }, { type: "array" }, { type: "null" }] };
+      }
+      if (info.description) mSchema = { ...mSchema, description: info.description };
+      setProp(props, mName, mName in props ? mergeSchemaBranches(props[mName]!, mSchema) : mSchema);
+    }
+
     const measurePrevSchemas: JsonSchema[] = [];
     if (scope.canCompare) {
       for (const mName of scope.allOutputMeasures) {
-        const mHint = tableHint?.measures.get(mName) ?? tableHint?.rollupRoles.get(mName);
+        const mHint = tableHint?.measures.get(mName) ?? scope.fanoutMeasureInfos.get(mName)?.hint ?? tableHint?.rollupRoles.get(mName);
         let prevSchema: JsonSchema;
         if (mHint?.typeText) {
           const parsed = parseDtype(mHint.typeText);

@@ -46,7 +46,7 @@ import {
   isValidUtf8,
   parseDtype,
 } from "./dtype.ts";
-import { fail } from "./errors.ts";
+import { ChdfError, fail } from "./errors.ts";
 import { buildColumn, toLocal } from "./local.ts";
 import {
   TableImpl,
@@ -223,23 +223,55 @@ export interface ParquetWriteOptions {
  * Built-in `UNCOMPRESSED` and `SNAPPY` are supplied by `hyparquet`; `ZSTD`, `LZ4_RAW`,
  * `LZ4`, and `GZIP` (RFC 1952) are decoded synchronously via `src/compress.ts`.
  */
+const GZIP_MAX_OUT = 256 * 1024 * 1024;
+
 export const PARQUET_COMPRESSORS: ParquetCompressors = Object.freeze({
   ZSTD: (input: Uint8Array, outputLength: number): Uint8Array => decodeZstd(input, outputLength),
   LZ4_RAW: (input: Uint8Array, outputLength: number): Uint8Array => decodeLz4Block(input, outputLength),
   LZ4: (input: Uint8Array, outputLength: number): Uint8Array => decodeLz4Hadoop(input, outputLength),
-  GZIP: (input: Uint8Array, outputLength: number): Uint8Array => gunzipSync(input, { maxOutputBytes: outputLength }),
+  GZIP: (input: Uint8Array, outputLength: number): Uint8Array => {
+    const out = gunzipSync(input, { maxOutputBytes: outputLength });
+    if (out.byteLength !== outputLength) {
+      fail("E-STREAM-TRUNCATED", `GZIP Parquet page decompressed to ${out.byteLength} bytes, expected ${outputLength}.`);
+    }
+    return out;
+  },
 });
 
+export interface DecompressGzipOptions {
+  readonly maxOutputBytes?: number;
+  readonly expectedUncompressedSize?: number;
+}
+
 /** Decompress a GZIP byte stream using Web `DecompressionStream("gzip")` with pure-JS `gunzipSync` fallback. */
-export async function decompressGzipAsync(bytes: Uint8Array): Promise<Uint8Array> {
+export async function decompressGzipAsync(bytes: Uint8Array, options?: DecompressGzipOptions): Promise<Uint8Array> {
+  const maxOut = options?.maxOutputBytes ?? GZIP_MAX_OUT;
+  if (!Number.isSafeInteger(maxOut) || maxOut < 0) {
+    fail("E-VALUE", `Invalid maxOutputBytes ${String(options?.maxOutputBytes)}.`);
+  }
+  const expected = options?.expectedUncompressedSize;
+  if (expected !== undefined) {
+    if (!Number.isSafeInteger(expected) || expected < 0) {
+      fail("E-STREAM-TRUNCATED", `Invalid expectedUncompressedSize ${String(expected)}.`);
+    }
+    if (expected > maxOut) {
+      fail("E-VALUE", `GZIP expectedUncompressedSize (${expected}) exceeds maxOutputBytes (${maxOut}).`);
+    }
+  }
+  const limit = expected !== undefined ? Math.min(maxOut, expected) : maxOut;
   if (typeof DecompressionStream !== "function") {
-    return gunzipSync(bytes);
+    const out = gunzipSync(bytes, { maxOutputBytes: limit });
+    if (expected !== undefined && out.byteLength !== expected) {
+      fail("E-STREAM-TRUNCATED", `GZIP Parquet page decompressed to ${out.byteLength} bytes, expected ${expected}.`);
+    }
+    return out;
   }
   const stream = new DecompressionStream("gzip");
   const writer = stream.writable.getWriter();
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const writePromise = writer.write(copy).then(() => writer.close());
+  writePromise.catch(() => {});
   const reader = stream.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -247,15 +279,29 @@ export async function decompressGzipAsync(bytes: Uint8Array): Promise<Uint8Array
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (total + value.byteLength > limit) {
+        const over = total + value.byteLength;
+        await reader.cancel().catch(() => {});
+        await writer.abort().catch(() => {});
+        if (expected !== undefined && over <= maxOut) {
+          fail("E-STREAM-TRUNCATED", `GZIP Parquet page exceeded expected uncompressed size (${expected}).`);
+        }
+        fail("E-VALUE", `GZIP output exceeds maxOutputBytes (${maxOut}).`);
+      }
       chunks.push(value);
       total += value.byteLength;
     }
     await writePromise;
   } catch (err) {
+    if (err instanceof ChdfError) throw err;
     fail("E-STREAM-TRUNCATED", `GZIP Parquet page decompression failed: ${err instanceof Error ? err.message : String(err)}`, {
       cause: err,
     });
   }
+  if (expected !== undefined && total !== expected) {
+    fail("E-STREAM-TRUNCATED", `GZIP Parquet page decompressed to ${total} bytes, expected ${expected}.`);
+  }
+  if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) return chunks[0]!;
   const out = new Uint8Array(total);
   let off = 0;
@@ -277,15 +323,20 @@ function isAsyncBuffer(value: unknown): value is AsyncBuffer {
   );
 }
 
+function normalizeSliceBounds(len: number, s: number, e?: number): readonly [number, number] {
+  const lo = s < 0 ? Math.max(len + s, 0) : Math.min(s, len);
+  const rawHi = e === undefined ? len : e < 0 ? Math.max(len + e, 0) : Math.min(e, len);
+  return [lo, Math.max(lo, rawHi)];
+}
+
 function bufferFromView(view: ArrayBufferView): AsyncBuffer {
   const start = view.byteOffset;
-  const end = start + view.byteLength;
+  const len = view.byteLength;
   return {
-    byteLength: view.byteLength,
+    byteLength: len,
     slice(s: number, e?: number): ArrayBuffer {
-      const lo = start + Math.max(0, s);
-      const hi = e === undefined ? end : Math.min(end, start + e);
-      return view.buffer.slice(lo, Math.max(lo, hi)) as ArrayBuffer;
+      const [relLo, relHi] = normalizeSliceBounds(len, s, e);
+      return view.buffer.slice(start + relLo, start + relHi) as ArrayBuffer;
     },
   };
 }
@@ -323,11 +374,15 @@ async function httpAsyncBuffer(url: string, options: ParquetFetchOptions): Promi
       const parsed = Number(rawLen.trim());
       if (Number.isSafeInteger(parsed) && parsed >= 0) byteLength = parsed;
     }
+    await headRes.body?.cancel().catch(() => {});
   } else if (headRes.status !== 403 && headRes.status !== 405 && headRes.status !== 501) {
+    await headRes.body?.cancel().catch(() => {});
     fail("E-NETWORK", `HEAD request for Parquet URL failed with HTTP ${headRes.status}.`, {
       httpStatus: headRes.status,
       retryable: headRes.status >= 500 || headRes.status === 429,
     });
+  } else {
+    await headRes.body?.cancel().catch(() => {});
   }
 
   let fullBufferPromise: Promise<ArrayBuffer> | undefined;
@@ -336,6 +391,7 @@ async function httpAsyncBuffer(url: string, options: ParquetFetchOptions): Promi
     probeHeaders.set("Range", "bytes=0-0");
     const probeRes = await fetchFn(url, { method: "GET", headers: probeHeaders, ...signalOpt });
     if (!probeRes.ok) {
+      await probeRes.body?.cancel().catch(() => {});
       fail("E-NETWORK", `Range probe for Parquet URL failed with HTTP ${probeRes.status}.`, {
         httpStatus: probeRes.status,
         retryable: probeRes.status >= 500 || probeRes.status === 429,
@@ -343,10 +399,13 @@ async function httpAsyncBuffer(url: string, options: ParquetFetchOptions): Promi
     }
     if (probeRes.status === 206) {
       byteLength = parseTotalFromContentRange(probeRes.headers.get("content-range"));
+      await probeRes.body?.cancel().catch(() => {});
     } else if (probeRes.status === 200) {
       const buf = await probeRes.arrayBuffer();
       fullBufferPromise = Promise.resolve(buf);
       byteLength = buf.byteLength;
+    } else {
+      await probeRes.body?.cancel().catch(() => {});
     }
     if (byteLength === undefined) {
       fail("E-NETWORK", `Server did not expose Content-Length or Content-Range for ${url}.`);
@@ -357,8 +416,7 @@ async function httpAsyncBuffer(url: string, options: ParquetFetchOptions): Promi
   return {
     byteLength: totalBytes,
     async slice(start: number, end?: number): Promise<ArrayBuffer> {
-      const lo = Math.max(0, start);
-      const hi = end === undefined ? totalBytes : Math.min(totalBytes, end);
+      const [lo, hi] = normalizeSliceBounds(totalBytes, start, end);
       if (hi <= lo) return new ArrayBuffer(0);
       if (fullBufferPromise) {
         const buf = await fullBufferPromise;
@@ -368,6 +426,7 @@ async function httpAsyncBuffer(url: string, options: ParquetFetchOptions): Promi
       headers.set("Range", `bytes=${lo}-${hi - 1}`);
       const res = await fetchFn(url, { method: "GET", headers, ...signalOpt });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         fail("E-NETWORK", `HTTP Range request (${lo}-${hi - 1}) failed with status ${res.status}.`, {
           httpStatus: res.status,
           retryable: res.status >= 500 || res.status === 429,
@@ -489,7 +548,10 @@ async function decompressGzipChunkBytes(chunkBuffer: ArrayBuffer): Promise<Array
     const pageType = Number(rawHeader["field_1"]);
     const uncompressedSize = Number(rawHeader["field_2"]);
     const compressedSize = Number(rawHeader["field_3"]);
-    if (compressedSize < 0 || reader.offset + compressedSize > bytes.byteLength) {
+    if (!Number.isSafeInteger(uncompressedSize) || uncompressedSize < 0 || uncompressedSize > GZIP_MAX_OUT) {
+      fail("E-VALUE", `GZIP Parquet page uncompressed_page_size (${uncompressedSize}) is invalid or exceeds safety limit.`);
+    }
+    if (!Number.isSafeInteger(compressedSize) || compressedSize < 0 || reader.offset + compressedSize > bytes.byteLength) {
       fail("E-STREAM-TRUNCATED", "GZIP Parquet page extends past column chunk.");
     }
     const payload = bytes.subarray(reader.offset, reader.offset + compressedSize);
@@ -501,9 +563,23 @@ async function decompressGzipChunkBytes(chunkBuffer: ArrayBuffer): Promise<Array
       const defLen = Number(h2["field_5"] ?? 0);
       const repLen = Number(h2["field_6"] ?? 0);
       const prefixLen = defLen + repLen;
+      if (
+        !Number.isSafeInteger(defLen) ||
+        defLen < 0 ||
+        !Number.isSafeInteger(repLen) ||
+        repLen < 0 ||
+        prefixLen > payload.byteLength ||
+        prefixLen > uncompressedSize
+      ) {
+        fail("E-STREAM-TRUNCATED", "GZIP Parquet DATA_PAGE_V2 level prefix exceeds page bounds.");
+      }
       const isCompressed = h2["field_7"] === undefined ? true : Boolean(h2["field_7"]);
       if (isCompressed && uncompressedSize > prefixLen && payload.byteLength > prefixLen) {
-        const inflated = await decompressGzipAsync(payload.subarray(prefixLen));
+        const expectedInflated = uncompressedSize - prefixLen;
+        const inflated = await decompressGzipAsync(payload.subarray(prefixLen), {
+          maxOutputBytes: GZIP_MAX_OUT,
+          expectedUncompressedSize: expectedInflated,
+        });
         outPayload = new Uint8Array(prefixLen + inflated.byteLength);
         outPayload.set(payload.subarray(0, prefixLen), 0);
         outPayload.set(inflated, prefixLen);
@@ -511,14 +587,23 @@ async function decompressGzipChunkBytes(chunkBuffer: ArrayBuffer): Promise<Array
         outPayload = payload;
       }
     } else if (pageType === 0 || pageType === 2) {
-      outPayload = uncompressedSize === 0 && payload.byteLength === 0 ? payload : await decompressGzipAsync(payload);
+      outPayload =
+        uncompressedSize === 0 && payload.byteLength === 0
+          ? payload
+          : await decompressGzipAsync(payload, {
+              maxOutputBytes: GZIP_MAX_OUT,
+              expectedUncompressedSize: uncompressedSize,
+            });
     } else {
       outPayload = payload;
     }
 
     const newHeader = buildRewrittenPageHeader(rawHeader, outPayload.byteLength, pageType === 3);
-    parts.push(newHeader, outPayload);
     total += newHeader.byteLength + outPayload.byteLength;
+    if (total > GZIP_MAX_OUT) {
+      fail("E-VALUE", `GZIP Parquet column chunk exceeds maxOutputBytes (${GZIP_MAX_OUT}).`);
+    }
+    parts.push(newHeader, outPayload);
   }
 
   const out = new Uint8Array(total);
@@ -618,35 +703,50 @@ function mapLeafDtype(el: SchemaElement): ChDtype {
 }
 
 /** Recursively map a `hyparquet` `SchemaTree` node to ClickHouse `ChDtype` (`LIST`→`Array`, `MAP`→`Map`, `STRUCT`→named `Tuple`). */
-function mapTreeDtype(node: SchemaTree): ChDtype {
+function mapTreeDtype(node: SchemaTree, ignoreRepeated = false): ChDtype {
   const el = node.element;
-  if (isListLike(node)) {
+  let dtype: ChDtype;
+  if (node.children.length === 1 && isListLike(node)) {
     const repeated = node.children[0]!;
-    const itemNode = repeated.children.length === 1 ? repeated.children[0]! : repeated;
-    return { kind: "array", item: mapTreeDtype(itemNode) };
-  }
-  if (isMapLike(node)) {
+    if (repeated.children.length === 1) {
+      dtype = { kind: "array", item: mapTreeDtype(repeated.children[0]!) };
+    } else {
+      // 2-level Parquet LIST: `repeated` IS the element (suppress REPEATED double-wrapping).
+      dtype = { kind: "array", item: mapTreeDtype(repeated, true) };
+    }
+  } else if (node.children.length === 1 && isMapLike(node)) {
     const entry = node.children[0]!;
-    const keyNode = entry.children.find((c) => c.element.name === "key") ?? entry.children[0]!;
-    const valNode = entry.children.find((c) => c.element.name === "value") ?? entry.children[1]!;
-    const keyRaw = mapTreeDtype(keyNode);
-    const keyDtype = keyRaw.kind === "nullable" ? keyRaw.inner : keyRaw;
-    return { kind: "map", key: keyDtype, value: mapTreeDtype(valNode) };
-  }
-  if (node.children.length > 0) {
-    return {
+    const keyNode =
+      entry.children.find((c) => c.element.name === "key") ??
+      entry.children.find((c) => c.element.name !== "value") ??
+      entry.children[0];
+    const valNode =
+      entry.children.find((c) => c.element.name === "value" && c !== keyNode) ??
+      entry.children.find((c) => c !== keyNode);
+    if (keyNode && valNode) {
+      const keyRaw = mapTreeDtype(keyNode);
+      const keyDtype = keyRaw.kind === "nullable" ? keyRaw.inner : keyRaw;
+      dtype = { kind: "map", key: keyDtype, value: mapTreeDtype(valNode) };
+    } else if (keyNode) {
+      dtype = { kind: "array", item: mapTreeDtype(keyNode) };
+    } else {
+      dtype = { kind: "string" };
+    }
+  } else if (node.children.length > 0) {
+    dtype = {
       kind: "tuple",
       elements: node.children.map((ch) => ({
         name: ch.element.name,
         dtype: mapTreeDtype(ch),
       })),
     };
+  } else {
+    dtype = mapLeafDtype(el);
   }
-  const leaf = mapLeafDtype(el);
-  if (el.repetition_type === "REPEATED") {
-    return { kind: "array", item: leaf };
+  if (!ignoreRepeated && el.repetition_type === "REPEATED") {
+    return { kind: "array", item: dtype };
   }
-  return leaf;
+  return dtype;
 }
 
 function kvToRecord(kv: readonly KeyValue[] | undefined): Readonly<Record<string, string>> | undefined {
@@ -764,21 +864,30 @@ function toPublicBoundingBox(raw: Record<string, unknown> | undefined): ParquetB
   const ymax = raw["ymax"];
   if (
     typeof xmin !== "number" ||
+    !Number.isFinite(xmin) ||
     typeof xmax !== "number" ||
+    !Number.isFinite(xmax) ||
     typeof ymin !== "number" ||
-    typeof ymax !== "number"
+    !Number.isFinite(ymin) ||
+    typeof ymax !== "number" ||
+    !Number.isFinite(ymax) ||
+    ymin > ymax
   ) {
     return undefined;
   }
+  const zmin = raw["zmin"];
+  const zmax = raw["zmax"];
+  const mmin = raw["mmin"];
+  const mmax = raw["mmax"];
   return Object.freeze({
     xmin,
     xmax,
     ymin,
     ymax,
-    ...(typeof raw["zmin"] === "number" ? { zmin: raw["zmin"] } : {}),
-    ...(typeof raw["zmax"] === "number" ? { zmax: raw["zmax"] } : {}),
-    ...(typeof raw["mmin"] === "number" ? { mmin: raw["mmin"] } : {}),
-    ...(typeof raw["mmax"] === "number" ? { mmax: raw["mmax"] } : {}),
+    ...(typeof zmin === "number" && Number.isFinite(zmin) ? { zmin } : {}),
+    ...(typeof zmax === "number" && Number.isFinite(zmax) ? { zmax } : {}),
+    ...(typeof mmin === "number" && Number.isFinite(mmin) ? { mmin } : {}),
+    ...(typeof mmax === "number" && Number.isFinite(mmax) ? { mmax } : {}),
   });
 }
 
@@ -911,11 +1020,38 @@ function bboxOverlaps(
   query: readonly [number, number, number, number],
 ): boolean {
   const [qMinX, qMinY, qMaxX, qMaxY] = query;
-  if (!Number.isFinite(qMinX) || !Number.isFinite(qMinY) || !Number.isFinite(qMaxX) || !Number.isFinite(qMaxY)) {
+  if (
+    !Number.isFinite(qMinX) ||
+    !Number.isFinite(qMinY) ||
+    !Number.isFinite(qMaxX) ||
+    !Number.isFinite(qMaxY) ||
+    !Number.isFinite(box.xmin) ||
+    !Number.isFinite(box.xmax) ||
+    !Number.isFinite(box.ymin) ||
+    !Number.isFinite(box.ymax) ||
+    box.ymin > box.ymax ||
+    qMinY > qMaxY
+  ) {
     return true;
   }
   if (box.ymax < qMinY || box.ymin > qMaxY) return false;
   return lonRangesOverlap(box.xmin, box.xmax, qMinX, qMaxX);
+}
+
+function resolveGeoColumn(fileMeta: ParquetFileMetadata, geoColumn: string | undefined): string | undefined {
+  if (geoColumn) return geoColumn;
+  if (fileMeta.geo?.primaryColumn) return fileMeta.geo.primaryColumn;
+  const nativeCols = fileMeta.columns.filter(
+    (c) => c.logicalType === "GEOMETRY" || c.logicalType === "GEOGRAPHY",
+  );
+  if (nativeCols.length === 1) return nativeCols[0]!.name;
+  if (nativeCols.length > 1) return undefined;
+  const statCols = new Set<string>();
+  for (const rg of fileMeta.rowGroups) {
+    if (!rg.geospatialStatistics) continue;
+    for (const k of Object.keys(rg.geospatialStatistics)) statCols.add(k);
+  }
+  return statCols.size === 1 ? [...statCols][0] : undefined;
 }
 
 function rowGroupBbox(
@@ -923,7 +1059,7 @@ function rowGroupBbox(
   fileMeta: ParquetFileMetadata,
   geoColumn: string | undefined,
 ): ParquetBoundingBox | undefined {
-  const targetCol = geoColumn ?? fileMeta.geo?.primaryColumn;
+  const targetCol = resolveGeoColumn(fileMeta, geoColumn);
   if (!targetCol) return undefined;
   // 1. Native Parquet geospatial_statistics takes precedence.
   const nativeBox = rg.geospatialStatistics?.[targetCol]?.bbox;
@@ -931,12 +1067,28 @@ function rowGroupBbox(
   // 2. GeoParquet 1.1 covering.bbox resolved strictly by named field path (never struct ordinal).
   const cov = fileMeta.geo?.columns[targetCol]?.covering?.bbox;
   if (!cov || !rg.statistics) return undefined;
-  const xmin = statNum(rg.statistics[cov.xmin.join(".")], "min");
-  const ymin = statNum(rg.statistics[cov.ymin.join(".")], "min");
-  const xmax = statNum(rg.statistics[cov.xmax.join(".")], "max");
-  const ymax = statNum(rg.statistics[cov.ymax.join(".")], "max");
-  if (xmin === undefined || ymin === undefined || xmax === undefined || ymax === undefined) return undefined;
-  return { xmin, ymin, xmax, ymax };
+  const xminStat = rg.statistics[cov.xmin.join(".")];
+  const xmaxStat = rg.statistics[cov.xmax.join(".")];
+  const yminStat = rg.statistics[cov.ymin.join(".")];
+  const ymaxStat = rg.statistics[cov.ymax.join(".")];
+  const minXmin = statNum(xminStat, "min");
+  const maxXmin = statNum(xminStat, "max");
+  const minXmax = statNum(xmaxStat, "min");
+  const maxXmax = statNum(xmaxStat, "max");
+  const ymin = statNum(yminStat, "min");
+  const ymax = statNum(ymaxStat, "max");
+  if (minXmin === undefined || maxXmax === undefined || ymin === undefined || ymax === undefined || ymin > ymax) {
+    return undefined;
+  }
+  if (minXmin > maxXmax) {
+    // Pure antimeridian-crossing row group: exact wrapping interval [minXmin, 180] U [-180, maxXmax].
+    return { xmin: minXmin, ymin, xmax: maxXmax, ymax };
+  }
+  if (maxXmin === undefined || minXmax === undefined || maxXmin > maxXmax || minXmax < minXmin) {
+    // Mixed normal + antimeridian row group (e.g. Fiji + Hawaii): fail open on X while keeping exact Y pruning.
+    return { xmin: -180, ymin, xmax: 180, ymax };
+  }
+  return { xmin: minXmin, ymin, xmax: maxXmax, ymax };
 }
 
 function selectRowRanges(
@@ -1261,15 +1413,22 @@ export async function readParquet(
   const allCols = fileMeta.columns;
 
   const selectedCols: readonly ParquetColumnMeta[] = opts.columns
-    ? opts.columns.map((name) => {
-        const found = allCols.find((c) => c.name === name);
-        if (!found) {
-          fail("E-NAME", `Parquet file does not contain column ${JSON.stringify(name)}.`, {
-            suggestion: `Available columns: ${allCols.map((c) => c.name).join(", ")}`,
-          });
-        }
-        return found;
-      })
+    ? (() => {
+        const seen = new Set<string>();
+        return opts.columns.map((name) => {
+          if (seen.has(name)) {
+            fail("E-DUPCOL", `readParquet({ columns }) contains duplicate column ${JSON.stringify(name)}.`);
+          }
+          seen.add(name);
+          const found = allCols.find((c) => c.name === name);
+          if (!found) {
+            fail("E-NAME", `Parquet file does not contain column ${JSON.stringify(name)}.`, {
+              suggestion: `Available columns: ${allCols.map((c) => c.name).join(", ")}`,
+            });
+          }
+          return found;
+        });
+      })()
     : allCols;
 
   const rowStart = opts.rowStart ?? 0;
@@ -1807,6 +1966,12 @@ export function writeParquet(
     fail("E-CAPABILITY", `Unsupported Parquet write codec ${JSON.stringify(codec)}; expected "UNCOMPRESSED" or "SNAPPY".`);
   }
   const binarySet = new Set(options.binaryColumns ?? []);
+  const geoMeta = options.geo ?? parseGeoMetadata(options.kvMetadata);
+  if (geoMeta) {
+    for (const [colName, colMeta] of Object.entries(geoMeta.columns)) {
+      if (colMeta.encoding.toUpperCase() === "WKB") binarySet.add(colName);
+    }
+  }
 
   let colSpecs: readonly { readonly name: string; readonly dtype: ChDtype; readonly values: readonly unknown[]; readonly isBinary: boolean }[];
   if (isTableLike(input)) {
